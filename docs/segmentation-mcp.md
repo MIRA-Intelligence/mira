@@ -1,6 +1,6 @@
 # Segmentation MCP 现状与计划
 
-> 最后更新：2026-11-04
+> 最后更新：2026-11-06
 > 涉及仓库：`mira`（引擎）、`mira-ui`（前端）、`mira-mcps`（新建的 MCP 服务器仓库）
 
 ---
@@ -33,7 +33,7 @@
 mira-mcps/（新仓库）                    mira/（引擎）                      mira-ui/
   mira_mcps.core           <── 无依赖    依赖 mira-mcps，           通用 MCP 配置页
   mira_mcps.segmentation                 不再包含 segmentation 实现  （无 Runs 标签页）
-    server.py（21 个工具 + prompt）      mcp/servers.py 只做注册/状态
+    server.py（23 个工具 + prompt）      mcp/servers.py 只做注册/状态
     setup / environment / operations     channels/ui.py 只留 setup/fs
     cli.py / __main__.py                 skills/.../segmentation
 ```
@@ -75,7 +75,7 @@ src/mira_mcps/
   core/venvs.py                # 项目 .venv 的 python 探测
   segmentation/                # 从引擎迁移（约 4.9k 行）
     __main__.py                # python -m mira_mcps.segmentation [--run|--setup-worker]
-    server.py                  # 21 个工具 + segmentation_workflow prompt
+    server.py                  # 23 个工具 + segmentation_workflow prompt
     workflow.md                # 唯一的流程说明（skill 与 prompt 共用）
     cli.py                     # mira-segmentation setup/status/uninstall/doctor
     setup.py / environment.py / operations.py / runner.py / ...
@@ -92,7 +92,7 @@ README.md                      # 安装、uvx、mcpServers 配置片段
 
 验证过：
 
-- 独立启动并完成 MCP 握手，列出 21 个工具和 `segmentation_workflow` prompt；
+- 独立启动并完成 MCP 握手，列出 23 个工具和 `segmentation_workflow` prompt；
 - `uvx --from /homes/dxli/Code/MIRA/mira-mcps mira-segmentation-mcp` 能启动并列出工具；
 - 包内没有 `mira_engine` 依赖（有专门测试断言）。
 
@@ -179,8 +179,18 @@ UI：
 | 短会话实现 | `mira_engine/mcp/servers.py` 的 `list_tools` / `call_tool` | 每次调用起一个 stdio 会话，长任务由工具自身返回 job id |
 | UI 运行面板 | `mira-ui/src/components/mcp/McpToolRunner.tsx` | 工具列表 + schema 表单 + JSON 兜底 + 结果渲染（text/image/resource） |
 | 测试夹具 | `mira/tests/fixtures/echo_mcp.py` | `echo/add/slow_job/big_output/fail`，覆盖成功、错误、大输出、超时 |
+| UI manifest | `GET /api/mcp/servers/{name}/manifest` | 可选 `mira.ui.json`：角色（inventory/preview/execute）、主字段、中英标签、任务解释、区域预设、路径推荐 |
+| 交互原语 | `ask_user` / `present_mcp_form` | 模型决定问什么；UI 渲染通用问答卡、schema 表单卡和危险操作确认卡 |
+| 权限策略 | `permission: auto / confirm / blocked` | 服务器级 + 工具级覆盖；`destructiveHint` 默认 `confirm`，`blocked` 不注册 |
+| 分割专属接口 | 已迁移 | 向导的 options/tasks/discover/plan/submit 改为调用通用 MCP 工具；旧 `/api/segmentation/{options,discover,plan,submit,...}` 已删除，只保留 host-level setup |
 
-下一步是把 `ask_user` 和“通用表单卡”接到这条通道上，再让分割的专属接口退化成薄封装。
+### 3.9 通用交互与 manifest（本次收尾）
+
+- `mira_engine/agent/interactions.py` 提供进程内 broker；`ask_user`、MCP 表单和确认卡都阻塞等待同一个 `POST /api/interactions/{id}/answer`。
+- `McpUiManifest` 让服务器自带 UI 元数据，但前端不写任何 server-specific 分支；服务器没有 manifest 时自动退化为 schema 表单。
+- 分割向导的 `options/tasks/discover/plan/submit` 已经走 `POST /api/mcp/servers/segmentation/tools/{tool}/call`，分别对应 `workflow_options`、`task_classes`、`discover_inputs`、`plan_batch`、`submit_batch`。
+- 仍然保留的 `/api/segmentation/setup*` 是宿主机安装器，不是 MCP 工具调用；它负责创建/删除工具环境，和任何具体 server 的业务参数无关。
+- MCP 页精简为「名称 / transport / 注册与就绪 / 工具入口 / ⋯」；能力扫描、安装计划、环境变量和卸载收进「详情」。
 
 ---
 
@@ -292,7 +302,7 @@ output: ~/.mira/workspace/PRJ-0001/outputs/segmentation/seg-20261104-2043-totals
 | 文件 | 作用 |
 |---|---|
 | `src/mira_mcps/core/{paths,uv,venvs}.py` | 引擎无关的路径、uv、项目 venv 工具 |
-| `src/mira_mcps/segmentation/server.py` | 21 个 MCP 工具 + workflow prompt |
+| `src/mira_mcps/segmentation/server.py` | 23 个 MCP 工具 + workflow prompt |
 | `src/mira_mcps/segmentation/workflow.md` | 唯一的流程说明 |
 | `src/mira_mcps/segmentation/setup.py` | 安装/卸载/状态机/progress |
 | `src/mira_mcps/segmentation/environment.py` | 环境探测、权重/license/磁盘 |

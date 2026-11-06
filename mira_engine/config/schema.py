@@ -654,6 +654,9 @@ class MCPServerConfig(Base):
     headers: dict[str, str] = Field(default_factory=dict)  # HTTP/SSE: custom headers
     tool_timeout: int = 30  # seconds before a tool call is cancelled
     enabled_tools: list[str] = Field(default_factory=lambda: ["*"])  # Only register these tools; accepts raw MCP names or wrapped mcp_<server>_<tool> names; ["*"] = all tools; [] = no tools
+    permission: Literal["auto", "confirm", "blocked"] = "auto"  # auto: call directly; confirm: ask in the UI; blocked: never register
+    permission_overrides: dict[str, Literal["auto", "confirm", "blocked"]] = Field(default_factory=dict)  # raw or wrapped tool name -> policy
+    manifest: dict[str, Any] | str | None = None  # inline mira.ui.json, or a path to one
 
 class KnowledgeConfig(Base):
     """User-level knowledge bases (~/.mira/knowledge) searchable by the agent."""

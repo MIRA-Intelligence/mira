@@ -1,0 +1,202 @@
+"""The generic question/form channel shared by every UI conversation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiohttp import web
+
+from mira_engine.agent.interactions import INTERACTIONS
+from mira_engine.agent.tools.interactions import AskUserTool, PresentMcpFormTool
+from mira_engine.channels.ui import UiChannel
+from mira_engine.mcp import servers as mcp_servers
+from test_segmentation_http import ui_channel  # noqa: F401 - shared fixture
+
+
+@pytest.fixture(autouse=True)
+def clean_broker() -> None:
+    INTERACTIONS.cancel_session("session-1")
+    yield
+    INTERACTIONS.cancel_session("session-1")
+
+
+async def _wait_for_frame(sent: list, timeout: float = 2.0) -> dict:
+    for _ in range(200):
+        if sent:
+            return sent[0].metadata["_user_interaction"]
+        await asyncio.sleep(0.01)
+    raise AssertionError("the tool never emitted an interaction frame")
+
+
+async def test_ask_user_waits_for_the_answer() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    tool = AskUserTool(send_callback=send)
+    tool.set_context("ui", "session-1")
+    task = asyncio.create_task(
+        tool.execute(
+            questions=[
+                {
+                    "id": "task",
+                    "header": "Task",
+                    "question": "Which task?",
+                    "kind": "single",
+                    "options": [
+                        {"label": "MR total", "value": "total_mr"},
+                        {"label": "CT total", "value": "total"},
+                    ],
+                }
+            ],
+            context="Choose the model family.",
+        )
+    )
+
+    frame = await _wait_for_frame(sent)
+    assert frame["kind"] == "question"
+    assert frame["questions"][0]["options"][1]["value"] == "total"
+    assert INTERACTIONS.resolve(
+        frame["interaction_id"], {"answers": {"task": "total_mr"}, "custom": {}}
+    )
+
+    result = json.loads(await task)
+    assert result == {"status": "answered", "answers": {"task": "total_mr"}, "custom": {}}
+
+
+async def test_ask_user_normalizes_strings_and_custom_answers() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    tool = AskUserTool(send_callback=send)
+    tool.set_context("ui", "session-1")
+    task = asyncio.create_task(
+        tool.execute(questions=[{"question": "Anything else?", "kind": "text"}])
+    )
+    frame = await _wait_for_frame(sent)
+    assert frame["questions"][0]["id"] == "q1"
+    assert frame["questions"][0]["kind"] == "text"
+    INTERACTIONS.resolve(frame["interaction_id"], {"answers": {"q1": "custom note"}})
+
+    result = json.loads(await task)
+    assert result["answers"]["q1"] == "custom note"
+
+
+async def test_non_ui_channels_do_not_hang() -> None:
+    tool = AskUserTool(send_callback=AsyncMock())
+    tool.set_context("telegram", "chat-1")
+
+    result = await tool.execute(questions=[{"question": "Pick", "kind": "text"}])
+
+    assert result.startswith("Error: interactive questions are only available")
+
+
+async def test_present_mcp_form_filters_schema_and_returns_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        mcp_servers,
+        "list_tools",
+        lambda name: {
+            "ok": True,
+            "server": name,
+            "tools": [
+                {
+                    "name": "prepare",
+                    "description": "Prepare data",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "input": {"type": "string"},
+                            "mode": {"type": "string", "enum": ["link", "copy"]},
+                            "verbose": {"type": "boolean"},
+                        },
+                        "required": ["input", "mode"],
+                    },
+                    "annotations": {"readOnlyHint": True},
+                }
+            ],
+        },
+    )
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    tool = PresentMcpFormTool(send_callback=send)
+    tool.set_context("ui", "session-1")
+    task = asyncio.create_task(
+        tool.execute(
+            server="echo",
+            tool="prepare",
+            prefill={"input": "/data"},
+            schema_subset=["input", "mode"],
+        )
+    )
+
+    frame = await _wait_for_frame(sent)
+    assert frame["kind"] == "mcp_form"
+    assert list(frame["schema"]["properties"]) == ["input", "mode"]
+    assert frame["schema"]["required"] == ["input", "mode"]
+    INTERACTIONS.resolve(
+        frame["interaction_id"], {"arguments": {"input": "/data", "mode": "copy"}}
+    )
+
+    result = json.loads(await task)
+    assert result["mcp_tool"] == "mcp_echo_prepare"
+    assert result["arguments"] == {"input": "/data", "mode": "copy"}
+
+
+async def test_present_mcp_form_rejects_unknown_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        mcp_servers,
+        "list_tools",
+        lambda name: {"ok": True, "server": name, "tools": []},
+    )
+    tool = PresentMcpFormTool(send_callback=AsyncMock())
+    tool.set_context("ui", "session-1")
+
+    result = await tool.execute(server="echo", tool="missing")
+
+    assert result.startswith("Error: MCP server 'echo' does not expose")
+
+
+def _answer_request(interaction_id: str, body: dict | None):
+    request = MagicMock(spec=web.Request)
+    request.match_info = {"interaction_id": interaction_id}
+    request.json = AsyncMock(return_value=body)
+    return request
+
+
+async def test_answer_endpoint_resolves_the_waiting_future(ui_channel: UiChannel) -> None:
+    pending = INTERACTIONS.create(
+        kind="question", session_id="session-1", payload={"questions": []}
+    )
+    waiter = asyncio.create_task(INTERACTIONS.wait(pending.id, timeout=2))
+
+    response = await ui_channel._handle_interaction_answer(
+        _answer_request(pending.id, {"response": {"answers": {"q1": "yes"}}})
+    )
+
+    assert response.status == 200
+    assert await waiter == {"answers": {"q1": "yes"}}
+
+
+async def test_answer_endpoint_rejects_unknown_or_missing_body(ui_channel: UiChannel) -> None:
+    missing = await ui_channel._handle_interaction_answer(
+        _answer_request("does-not-exist", {"response": "x"})
+    )
+    assert missing.status == 404
+
+    no_response = await ui_channel._handle_interaction_answer(
+        _answer_request("does-not-exist", {})
+    )
+    assert no_response.status == 400

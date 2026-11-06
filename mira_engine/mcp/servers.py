@@ -14,6 +14,7 @@ decision.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -283,6 +284,55 @@ def _bundled_spec(name: str) -> dict[str, str] | None:
     return next((item for item in BUNDLED_SERVERS if item["name"] == name), None)
 
 
+def ui_manifest(name: str) -> dict[str, Any]:
+    """Return a server's optional ``mira.ui.json`` descriptor.
+
+    A manifest lets a server publish roles (inventory/preview/execute), primary
+    fields and bilingual labels without MIRA hard-coding that server in the UI.
+    Bundled servers read the file from their Python package; user servers may
+    store an inline object or a path in their config entry.
+    """
+    spec = _bundled_spec(name)
+    entry = _config_entry(name)
+    if spec is None and entry is None:
+        raise ValueError(f"MCP server '{name}' is not configured")
+
+    raw: Any = None
+    source = "config"
+    if spec is not None and name == "segmentation":
+        try:
+            import mira_mcps.segmentation as package
+
+            path = Path(package.__file__).resolve().parent / "mira.ui.json"
+            if path.is_file():
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                source = str(path)
+        except Exception as exc:  # noqa: BLE001 - a missing manifest is not fatal
+            logger.warning("MCP '{}': could not read bundled manifest: {}", name, exc)
+    if raw is None and entry is not None:
+        raw = entry.get("manifest")
+
+    if raw is None:
+        return {"ok": True, "server": name, "manifest": None, "source": None}
+    if isinstance(raw, str):
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = config_path().parent / path
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "server": name, "manifest": None, "error": str(exc)[:400]}
+        source = str(path)
+    if not isinstance(raw, dict):
+        return {
+            "ok": False,
+            "server": name,
+            "manifest": None,
+            "error": "manifest must be a JSON object or a path to one",
+        }
+    return {"ok": True, "server": name, "manifest": raw, "source": source}
+
+
 def _resolve_transport(entry: Any) -> str:
     """Explicit type, else the same inference the agent uses."""
     if entry.type:
@@ -300,7 +350,8 @@ def _validated_entry(payload: dict[str, Any]) -> Any:
 
     allowed = {
         "type", "command", "args", "env", "url", "headers", "tool_timeout", "enabled_tools",
-        "toolTimeout", "enabledTools",
+        "permission", "permission_overrides", "manifest",
+        "toolTimeout", "enabledTools", "permissionOverrides",
     }
     entry = MCPServerConfig.model_validate(
         {key: value for key, value in payload.items() if key in allowed}

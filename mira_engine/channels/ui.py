@@ -1561,19 +1561,18 @@ class UiChannel(BaseChannel):
         self._app.router.add_post(
             "/api/segmentation/setup/uninstall", self._handle_segmentation_setup_uninstall
         )
-        self._app.router.add_get("/api/segmentation/options", self._handle_segmentation_options)
-        self._app.router.add_get(
-            "/api/segmentation/tasks/{task}/classes", self._handle_segmentation_task_classes
-        )
-        self._app.router.add_post("/api/segmentation/discover", self._handle_segmentation_discover)
-        self._app.router.add_post("/api/segmentation/plan", self._handle_segmentation_plan)
-        self._app.router.add_post("/api/segmentation/submit", self._handle_segmentation_submit)
         self._app.router.add_put("/api/mcp/servers/{name}", self._handle_mcp_server_update)
         self._app.router.add_delete("/api/mcp/servers/{name}", self._handle_mcp_server_delete)
         self._app.router.add_post("/api/mcp/servers/{name}/test", self._handle_mcp_server_test)
         self._app.router.add_get("/api/mcp/servers/{name}/tools", self._handle_mcp_server_tools)
+        self._app.router.add_get(
+            "/api/mcp/servers/{name}/manifest", self._handle_mcp_server_manifest
+        )
         self._app.router.add_post(
             "/api/mcp/servers/{name}/tools/{tool}/call", self._handle_mcp_server_tool_call
+        )
+        self._app.router.add_post(
+            "/api/interactions/{interaction_id}/answer", self._handle_interaction_answer
         )
         return self._app
 
@@ -1777,6 +1776,21 @@ class UiChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         metadata = msg.metadata or {}
+        if metadata.get("_user_interaction"):
+            # A blocking question/form from an agent tool. This is a control
+            # frame; the answer comes back over POST /api/interactions/{id}/answer.
+            ws = self._clients.get(msg.chat_id) if msg.chat_id else None
+            if ws is not None and not ws.closed:
+                try:
+                    await ws.send_json({
+                        "type": "user_interaction",
+                        "session_id": msg.chat_id,
+                        "content": "",
+                        "metadata": {"user_interaction": metadata["_user_interaction"]},
+                    })
+                except Exception as exc:  # noqa: BLE001 - the tool waits for its own timeout
+                    logger.debug("User interaction event delivery failed: {}", exc)
+            return
         if metadata.get("_segmentation_wizard"):
             # The segmentation wizard tool hands its draft to the open UI. This is
             # a control frame, not a chat message: never persist it in history.
@@ -4666,6 +4680,17 @@ class UiChannel(BaseChannel):
             return web.json_response({"error": str(exc)}, status=404)
         return web.json_response(result, status=200 if result.get("ok") else 502)
 
+    async def _handle_mcp_server_manifest(self, request: web.Request) -> web.Response:
+        """Optional UI descriptor for a server (roles, primary fields, labels)."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        try:
+            result = await asyncio.to_thread(mcp_servers.ui_manifest, name)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result, status=200 if result.get("ok") else 502)
+
     async def _handle_mcp_server_tool_call(self, request: web.Request) -> web.Response:
         """Call one tool on any configured server and normalize its result.
 
@@ -4705,68 +4730,25 @@ class UiChannel(BaseChannel):
             return web.json_response({"error": str(exc)}, status=404)
         return web.json_response(result, status=200 if result.get("ok") else 502)
 
-    async def _handle_segmentation_options(self, request: web.Request) -> web.Response:
-        """The TotalSegmentator option surface, as data for the UI wizard.
+    async def _handle_interaction_answer(self, request: web.Request) -> web.Response:
+        """Resolve one pending ask_user / MCP form / confirmation."""
+        from mira_engine.agent.interactions import INTERACTIONS
 
-        The form is generated from ``totalseg.option_schema()`` so it cannot drift
-        from the flags the MCP server actually accepts. Read-only: this endpoint
-        never starts a run or writes a file.
-        """
-        from mira_mcps.segmentation import environment, setup, totalseg
-
-        report = await asyncio.to_thread(environment.scan)
-        catalog = await asyncio.to_thread(environment.task_catalog)
-        state = await asyncio.to_thread(setup.read_state, tail=0)
-        tasks = catalog.get("tasks") or {}
-        rows = []
-        for name in sorted(tasks):
-            info = tasks[name] if isinstance(tasks[name], dict) else {}
-            classes = info.get("classes")
-            rows.append(
-                {
-                    "task": name,
-                    "modality": info.get("modality"),
-                    "license_required": bool(info.get("license_required")),
-                    "class_count": len(classes) if isinstance(classes, dict) else None,
-                }
+        interaction_id = request.match_info.get("interaction_id", "").strip()
+        if not interaction_id:
+            return web.json_response({"error": "interaction_id is required"}, status=400)
+        body, error = await self._segmentation_body(request)
+        if error is not None:
+            return error
+        assert body is not None
+        if "response" not in body:
+            return web.json_response({"error": "response is required"}, status=400)
+        if not INTERACTIONS.resolve(interaction_id, body["response"]):
+            return web.json_response(
+                {"error": "interaction is not pending (expired or already answered)"},
+                status=404,
             )
-        return web.json_response(
-            {
-                "available": report.installed,
-                "version": report.version,
-                "summary": report.summary(),
-                "schema": totalseg.option_schema(),
-                "defaults": totalseg.normalize_options({}),
-                "tasks": rows,
-                "device": report.device,
-                "hardware": report.hardware,
-                "weights": report.weights,
-                "license": report.license,
-                "disk": report.disk,
-                "install": {
-                    key: state.get(key)
-                    for key in ("status", "progress", "error", "provider", "installed", "managed")
-                },
-            }
-        )
-
-    async def _handle_segmentation_task_classes(self, request: web.Request) -> web.Response:
-        """Class names for one task (``roi_subset`` takes these names)."""
-        from mira_mcps.segmentation import environment
-
-        task = (request.match_info.get("task") or "").strip()
-        catalog = await asyncio.to_thread(environment.task_catalog)
-        info = (catalog.get("tasks") or {}).get(task)
-        if not isinstance(info, dict):
-            return web.json_response({"error": f"unknown task {task!r}"}, status=404)
-        return web.json_response(
-            {
-                "task": task,
-                "modality": info.get("modality"),
-                "license_required": bool(info.get("license_required")),
-                "classes": info.get("classes") or {},
-            }
-        )
+        return web.json_response({"ok": True, "interaction_id": interaction_id})
 
     @staticmethod
     async def _segmentation_body(request: web.Request) -> tuple[dict[str, Any] | None, web.Response | None]:
@@ -4777,131 +4759,6 @@ class UiChannel(BaseChannel):
         if not isinstance(body, dict):
             return None, web.json_response({"error": "the body must be an object"}, status=400)
         return body, None
-
-    async def _handle_segmentation_discover(self, request: web.Request) -> web.Response:
-        """Inventory an input tree without writing anything.
-
-        Returns both the raw discovery units (what ``discover`` can run) and,
-        for a directory, the DICOM preparation dry-run (grouped units, skipped
-        series and ambiguous studies). This is the ``数据清点`` step's source.
-        """
-        from mira_mcps.segmentation import discovery, operations
-
-        body, error = await self._segmentation_body(request)
-        if error is not None:
-            return error
-        assert body is not None
-        raw_input = str(body.get("input") or "").strip()
-        if not raw_input:
-            return web.json_response({"error": "input is required"}, status=400)
-        project_dir = str(body.get("project_dir") or "").strip() or None
-        mode = str(body.get("mode") or "link").strip()
-        if mode not in ("link", "copy", "convert"):
-            return web.json_response({"error": "mode must be one of: link, copy, convert"}, status=400)
-
-        try:
-            found = await asyncio.to_thread(discovery.discover, raw_input)
-        except (FileNotFoundError, ValueError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        except OSError as exc:
-            return web.json_response({"error": str(exc)}, status=500)
-
-        resolved_input = str(Path(raw_input).expanduser().resolve())
-        if project_dir is None:
-            # The wizard may only know the input path; infer the enclosing MIRA
-            # project the same way plan/submit do (nearest task_plan.json).
-            try:
-                project_dir = str(await asyncio.to_thread(operations.resolve_project, None, resolved_input))
-            except ValueError:
-                project_dir = None
-
-        payload: dict[str, Any] = {
-            "input": resolved_input,
-            "subjects": [
-                {"key": subject.key, "path": str(subject.path), "kind": subject.kind}
-                for subject in found.subjects
-            ],
-            "skipped": list(found.skipped),
-            "warnings": list(found.warnings),
-            "project_dir": project_dir,
-        }
-
-        # The DICOM preparation step groups by SeriesInstanceUID and reports the
-        # decisions a raw hospital tree needs. It is only meaningful for a folder.
-        if Path(payload["input"]).is_dir():
-            try:
-                prepared = await asyncio.to_thread(
-                    operations.prepare_inputs,
-                    input=payload["input"],
-                    project_dir=project_dir,
-                    dry_run=True,
-                    mode=mode,
-                    min_instances=int(body.get("min_instances") or 5),
-                    include=body.get("include") or None,
-                    exclude=body.get("exclude") or None,
-                )
-            except Exception as exc:  # noqa: BLE001 - reported to the wizard
-                payload["prepare_error"] = str(exc)
-            else:
-                payload["prepare"] = prepared
-                payload["project_dir"] = prepared.get("project_dir") or project_dir
-        return web.json_response(payload)
-
-    async def _handle_segmentation_plan(self, request: web.Request) -> web.Response:
-        """Dry-run a batch: subjects, command preview, estimates and warnings."""
-        from mira_mcps.segmentation import operations
-
-        body, error = await self._segmentation_body(request)
-        if error is not None:
-            return error
-        assert body is not None
-        raw_input = str(body.get("input") or "").strip()
-        if not raw_input:
-            return web.json_response({"error": "input is required"}, status=400)
-        try:
-            max_parallel = body.get("max_parallel")
-            planned = await asyncio.to_thread(
-                operations.plan,
-                input=raw_input,
-                project_dir=str(body.get("project_dir") or "").strip() or None,
-                experiment=str(body.get("experiment") or "").strip() or None,
-                options=body.get("options") if isinstance(body.get("options"), dict) else {},
-                max_parallel=int(max_parallel) if max_parallel not in (None, "") else None,
-            )
-        except (FileNotFoundError, ValueError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        except Exception as exc:  # noqa: BLE001 - the wizard shows the reason
-            logger.exception("segmentation plan failed")
-            return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
-        return web.json_response(planned)
-
-    async def _handle_segmentation_submit(self, request: web.Request) -> web.Response:
-        """Queue a batch from the wizard and return its run id immediately."""
-        from mira_mcps.segmentation import operations
-
-        body, error = await self._segmentation_body(request)
-        if error is not None:
-            return error
-        assert body is not None
-        raw_input = str(body.get("input") or "").strip()
-        if not raw_input:
-            return web.json_response({"error": "input is required"}, status=400)
-        try:
-            max_parallel = body.get("max_parallel")
-            submitted = await asyncio.to_thread(
-                operations.submit,
-                input=raw_input,
-                project_dir=str(body.get("project_dir") or "").strip() or None,
-                experiment=str(body.get("experiment") or "").strip() or None,
-                options=body.get("options") if isinstance(body.get("options"), dict) else {},
-                max_parallel=int(max_parallel) if max_parallel not in (None, "") else None,
-            )
-        except (FileNotFoundError, ValueError) as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        except Exception as exc:  # noqa: BLE001 - the wizard shows the reason
-            logger.exception("segmentation submit failed")
-            return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
-        return web.json_response(submitted, status=202)
 
     async def _handle_segmentation_setup_uninstall(self, request: web.Request) -> web.Response:
         """Remove the MIRA-managed install; the weights and license are opt-in.

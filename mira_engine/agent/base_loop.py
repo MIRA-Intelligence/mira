@@ -54,6 +54,7 @@ from mira_engine.agent.tools.filesystem import (
 from mira_engine.agent.tools.message import MessageTool
 from mira_engine.agent.tools.plan import SetPlanTool
 from mira_engine.agent.tools.segmentation import OpenSegmentationWizardTool
+from mira_engine.agent.tools.interactions import AskUserTool, PresentMcpFormTool
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
@@ -510,6 +511,8 @@ class BaseAgentLoop:
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
         self.tools.register(OpenSegmentationWizardTool(send_callback=self.bus.publish_outbound))
+        self.tools.register(AskUserTool(send_callback=self.bus.publish_outbound))
+        self.tools.register(PresentMcpFormTool(send_callback=self.bus.publish_outbound))
         self.tools.register(WorkflowInteractionTool())
         self.tools.register(InitiationResearchResultTool())
         self.tools.register(WorkflowArtifactTool())
@@ -561,7 +564,12 @@ class BaseAgentLoop:
         try:
             self._mcp_stack = AsyncExitStack()
             await self._mcp_stack.__aenter__()
-            await connect_mcp_servers(self._mcp_servers, self.tools, self._mcp_stack)
+            await connect_mcp_servers(
+                self._mcp_servers,
+                self.tools,
+                self._mcp_stack,
+                send_callback=self.bus.publish_outbound,
+            )
             self._mcp_connected = True
         except Exception as e:
             logger.error("Failed to connect MCP servers (will retry next message): {}", e)
@@ -674,6 +682,9 @@ class BaseAgentLoop:
         chat_dir: Path | None = None,
     ) -> None:
         """Update context for all tools that need routing info."""
+        from mira_engine.agent.tools.mcp import set_mcp_turn_context
+
+        set_mcp_turn_context(channel, chat_id)
         if project_ref is not None:
             allowed_dir = project_ref.project_dir if self.restrict_to_workspace else None
             extra_allowed_dirs = self._skill_access_dirs_for_workspace(project_ref.project_dir)
@@ -698,7 +709,14 @@ class BaseAgentLoop:
                 if hasattr(exec_tool, "set_default_cwd"):
                     exec_tool.set_default_cwd(chat_dir)
 
-        for name in ("message", "spawn", "cron", "open_segmentation_wizard"):
+        for name in (
+            "message",
+            "spawn",
+            "cron",
+            "open_segmentation_wizard",
+            "ask_user",
+            "present_mcp_form",
+        ):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))

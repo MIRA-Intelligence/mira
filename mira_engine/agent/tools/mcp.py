@@ -2,13 +2,46 @@
 
 import asyncio
 from contextlib import AsyncExitStack
-from typing import Any
+from contextvars import ContextVar
+from typing import Any, Awaitable, Callable
 
 import httpx
 from loguru import logger
 
+from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.agent.tools.base import Tool
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.bus.events import OutboundMessage
+
+
+_MCP_CHANNEL: ContextVar[str] = ContextVar("mcp_tool_channel", default="")
+_MCP_CHAT_ID: ContextVar[str] = ContextVar("mcp_tool_chat_id", default="")
+
+
+def set_mcp_turn_context(channel: str, chat_id: str) -> None:
+    """Bind the current turn so a confirmation can be shown in the right chat."""
+    _MCP_CHANNEL.set(channel)
+    _MCP_CHAT_ID.set(chat_id)
+
+
+def _annotation_value(annotations: Any, key: str) -> Any:
+    if annotations is None:
+        return None
+    if isinstance(annotations, dict):
+        return annotations.get(key)
+    return getattr(annotations, key, None)
+
+
+def resolve_permission(server_name: str, tool_def: Any, cfg: Any) -> str:
+    """Resolve one tool's policy from config, with destructive tools opt-in."""
+    overrides = getattr(cfg, "permission_overrides", {}) or {}
+    for key in (tool_def.name, f"mcp_{server_name}_{tool_def.name}"):
+        if key in overrides:
+            return str(overrides[key])
+    annotations = getattr(tool_def, "annotations", None)
+    if _annotation_value(annotations, "destructiveHint") is True:
+        return "confirm"
+    return str(getattr(cfg, "permission", "auto") or "auto")
 
 
 def _extract_nullable_branch(options: Any) -> tuple[dict[str, Any], bool] | None:
@@ -70,14 +103,26 @@ def _normalize_schema_for_openai(schema: Any) -> dict[str, Any]:
 class MCPToolWrapper(Tool):
     """Wraps a single MCP server tool as a mira Tool."""
 
-    def __init__(self, session, server_name: str, tool_def, tool_timeout: int = 30):
+    def __init__(
+        self,
+        session,
+        server_name: str,
+        tool_def,
+        tool_timeout: int = 30,
+        *,
+        permission: str = "auto",
+        send_callback: Callable[[OutboundMessage], Awaitable[None]] | None = None,
+    ):
         self._session = session
+        self._server_name = server_name
         self._original_name = tool_def.name
         self._name = f"mcp_{server_name}_{tool_def.name}"
         self._description = tool_def.description or tool_def.name
         raw_schema = tool_def.inputSchema or {"type": "object", "properties": {}}
         self._parameters = _normalize_schema_for_openai(raw_schema)
         self._tool_timeout = tool_timeout
+        self._permission = permission
+        self._send_callback = send_callback
 
     @property
     def name(self) -> str:
@@ -93,6 +138,13 @@ class MCPToolWrapper(Tool):
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
+
+        if self._permission == "blocked":
+            return "(MCP tool call blocked by the server's permission policy)"
+        if self._permission == "confirm":
+            approved = await self._confirm(kwargs)
+            if not approved:
+                return "(MCP tool call was denied by the user)"
 
         try:
             result = await asyncio.wait_for(
@@ -126,6 +178,54 @@ class MCPToolWrapper(Tool):
             else:
                 parts.append(str(block))
         return "\n".join(parts) or "(no output)"
+
+    async def _confirm(self, arguments: dict[str, Any]) -> bool:
+        if self._send_callback is None:
+            logger.warning("MCP tool '{}' needs confirmation but no UI callback is available", self._name)
+            return False
+        chat_id = _MCP_CHAT_ID.get()
+        channel = _MCP_CHANNEL.get()
+        if channel != "ui" or not chat_id:
+            logger.warning("MCP tool '{}' needs confirmation but this channel cannot show one", self._name)
+            return False
+
+        payload: dict[str, Any] = {
+            "kind": "confirmation",
+            "title": f"Allow {self._server_name}/{self._original_name}?",
+            "question": (
+                "This MCP tool is marked as potentially destructive. "
+                "Review the arguments and allow it once, or deny the call."
+            ),
+            "server": self._server_name,
+            "tool": self._original_name,
+            "arguments": arguments,
+            "locale": "en",
+        }
+        pending = INTERACTIONS.create(kind="confirmation", session_id=chat_id, payload=payload)
+        payload["interaction_id"] = pending.id
+        payload["created_at"] = pending.created_at
+        timeout = max(30.0, min(float(self._tool_timeout), 600.0))
+        try:
+            await self._send_callback(
+                OutboundMessage(
+                    channel=channel,
+                    chat_id=chat_id,
+                    content="",
+                    metadata={"_user_interaction": payload},
+                )
+            )
+            answer = await INTERACTIONS.wait(pending.id, timeout=timeout)
+        except asyncio.TimeoutError:
+            INTERACTIONS.discard(pending.id)
+            return False
+        except asyncio.CancelledError:
+            INTERACTIONS.discard(pending.id)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            INTERACTIONS.discard(pending.id)
+            logger.warning("MCP confirmation delivery failed for '{}': {}", self._name, exc)
+            return False
+        return isinstance(answer, dict) and answer.get("approved") is True
 
 
 class MCPResourceWrapper(Tool):
@@ -289,7 +389,11 @@ class MCPPromptWrapper(Tool):
 
 
 async def connect_mcp_servers(
-    mcp_servers: dict, registry: ToolRegistry, stack: AsyncExitStack
+    mcp_servers: dict,
+    registry: ToolRegistry,
+    stack: AsyncExitStack,
+    *,
+    send_callback: Callable[[OutboundMessage], Awaitable[None]] | None = None,
 ) -> None:
     """Connect to configured MCP servers and register tools/resources/prompts."""
     from mcp import ClientSession, StdioServerParameters
@@ -374,7 +478,22 @@ async def connect_mcp_servers(
                         name,
                     )
                     continue
-                wrapper = MCPToolWrapper(session, name, tool_def, tool_timeout=cfg.tool_timeout)
+                permission = resolve_permission(name, tool_def, cfg)
+                if permission == "blocked":
+                    logger.info(
+                        "MCP: skipping tool '{}' from server '{}' (blocked by permission policy)",
+                        wrapped_name,
+                        name,
+                    )
+                    continue
+                wrapper = MCPToolWrapper(
+                    session,
+                    name,
+                    tool_def,
+                    tool_timeout=cfg.tool_timeout,
+                    permission=permission,
+                    send_callback=send_callback,
+                )
                 registry.register(wrapper)
                 logger.debug("MCP: registered tool '{}' from server '{}'", wrapper.name, name)
                 registered_count += 1

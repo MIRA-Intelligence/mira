@@ -68,6 +68,24 @@ bg(action="wait", job_id="bg-1a2b3c4d", timeout=600)   # keep waiting
 - When updating MEMORY.md, preserve existing entries — append or edit, don't overwrite
 - Experiment scripts should be self-contained and runnable independently
 
+## MCP — Generic Servers and Interaction
+
+- Any configured server is callable through `mcp_<server>_<tool>`. Start with a
+  read-only tool or `list_tools`; never assume a server has a particular tool.
+- Use `ask_user` for choices the user must make. Prefer 2–5 concrete options plus
+  a free-text answer; ask only when the result cannot be inferred and the choice
+  materially changes the next action. Keep the question in the user's language.
+- Use `present_mcp_form` for multi-field MCP arguments. It reads the live tool
+  schema, supports `prefill` and `schema_subset`, and returns the user's values.
+- Permission policy: `auto` runs immediately, `confirm` shows a confirmation card,
+  and `blocked` tools are hidden from the agent. Servers can set `permission` and
+  per-tool `permissionOverrides`; `destructiveHint: true` defaults to `confirm`.
+- An optional `mira.ui.json` manifest supplies display labels, primary fields,
+  role hints and recommendations. Use it to present choices naturally, but call
+  the tool with the real schema/parameter names.
+- Do not submit a long-running job twice after the user confirms it in an
+  interaction card; continue from the returned result or job id.
+
 ## segmentation — TotalSegmentator MCP
 
 - Everything goes through the `segmentation` MCP server (`mcp_segmentation_*`).

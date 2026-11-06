@@ -227,3 +227,18 @@ Always write the **full** JSON (not a patch).
 - If proposing a new experiment batch after prior experiments completed, keep
   old entries, append new sequential IDs, and set top-level `status` to
   `in_progress`
+
+## MCP Interaction Patterns
+
+- MCP tools are named `mcp_<server>_<tool>`. Read the schema before calling and
+  prefer read-only tools while exploring.
+- When a choice is genuinely the user's (task type, segmentation region, output
+  format, or a destructive action), call `ask_user` with focused options. Do not
+  ask about values you can infer from the project or the user's message.
+- For several structured MCP parameters, call `present_mcp_form` so the UI can
+  render the real schema; use `prefill` for known values.
+- A server may provide `mira.ui.json` labels, primary fields and recommendations.
+  They are presentation hints only — always call the tool with real parameters.
+- `permission: "auto"` runs immediately, `"confirm"` asks first, and `"blocked"`
+  tools are not available. Continue from the user's interaction answer instead
+  of repeating the question in chat.

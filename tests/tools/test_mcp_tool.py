@@ -12,8 +12,11 @@ from mira_engine.agent.tools.mcp import (
     MCPPromptWrapper,
     MCPToolWrapper,
     connect_mcp_servers,
+    resolve_permission,
+    set_mcp_turn_context,
 )
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.config.schema import MCPServerConfig
 
 
@@ -113,6 +116,85 @@ def _make_wrapper(session: object, *, timeout: float = 0.1) -> MCPToolWrapper:
         inputSchema={"type": "object", "properties": {}},
     )
     return MCPToolWrapper(session, "test", tool_def, tool_timeout=timeout)
+
+
+def test_destructive_tools_default_to_confirm_and_overrides_win() -> None:
+    tool_def = SimpleNamespace(
+        name="delete",
+        description="delete",
+        inputSchema={"type": "object", "properties": {}},
+        annotations=SimpleNamespace(destructiveHint=True, readOnlyHint=False),
+    )
+    cfg = MCPServerConfig(command="fake")
+
+    assert resolve_permission("test", tool_def, cfg) == "confirm"
+    cfg.permission_overrides = {"delete": "auto"}
+    assert resolve_permission("test", tool_def, cfg) == "auto"
+    cfg.permission_overrides = {"mcp_test_delete": "blocked"}
+    assert resolve_permission("test", tool_def, cfg) == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_blocked_tool_is_not_called() -> None:
+    called = False
+
+    async def call_tool(_name: str, arguments: dict) -> object:
+        nonlocal called
+        called = True
+        return SimpleNamespace(content=[])
+
+    tool_def = SimpleNamespace(
+        name="demo",
+        description="demo",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    wrapper = MCPToolWrapper(
+        SimpleNamespace(call_tool=call_tool), "test", tool_def, permission="blocked"
+    )
+
+    result = await wrapper.execute()
+
+    assert "blocked by the server's permission policy" in result
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_confirm_policy_waits_for_the_ui_answer() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    async def call_tool(_name: str, arguments: dict) -> object:
+        assert arguments == {"value": 3}
+        return SimpleNamespace(content=[_FakeTextContent("done")])
+
+    tool_def = SimpleNamespace(
+        name="demo",
+        description="demo",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    wrapper = MCPToolWrapper(
+        SimpleNamespace(call_tool=call_tool),
+        "test",
+        tool_def,
+        permission="confirm",
+        send_callback=send,
+    )
+    set_mcp_turn_context("ui", "chat-1")
+    task = asyncio.create_task(wrapper.execute(value=3))
+
+    for _ in range(100):
+        if sent:
+            break
+        await asyncio.sleep(0.01)
+    frame = sent[0].metadata["_user_interaction"]
+    assert frame["kind"] == "confirmation"
+    assert frame["server"] == "test"
+    assert frame["tool"] == "demo"
+    assert INTERACTIONS.resolve(frame["interaction_id"], {"approved": True})
+
+    assert await task == "done"
 
 
 def test_wrapper_preserves_non_nullable_unions() -> None:
