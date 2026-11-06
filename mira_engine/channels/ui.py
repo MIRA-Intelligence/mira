@@ -38,22 +38,26 @@ from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir
 from mira_engine.channels.base import BaseChannel
+from mira_engine.chats import chat_workdir, ensure_chat_workdir
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
 from mira_engine.config import team_layer
 from mira_engine.config.paths import get_runtime_subdir, get_workspace_path
-from mira_engine.config.schema import Config, KnowledgeConfig, UiChannelConfig, is_custom_provider_id
-from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
-from mira_engine.knowledge.api import KnowledgeHttpApi
-from mira_engine.knowledge.service import KnowledgeService
-from mira_engine.utils.slide_decks import deck_response, is_deck_file
+from mira_engine.config.schema import (
+    Config,
+    KnowledgeConfig,
+    UiChannelConfig,
+    is_custom_provider_id,
+)
 from mira_engine.config.ui_runtime import (
     apply_ui_runtime_update,
     build_ui_runtime_payload,
     save_ui_runtime_update,
 )
+from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
+from mira_engine.knowledge.api import KnowledgeHttpApi
+from mira_engine.knowledge.service import KnowledgeService
 from mira_engine.modules import module_system_instructions
 from mira_engine.organization import ORGANIZATION_FILENAME, OrganizationStore
 from mira_engine.projects import (
@@ -80,6 +84,8 @@ from mira_engine.providers.model_fetch import (
 from mira_engine.providers.registry import find_by_name
 from mira_engine.security.gateway_auth import (
     EXEMPT_PATHS as GATEWAY_EXEMPT_PATHS,
+)
+from mira_engine.security.gateway_auth import (
     allowed_origins,
     origin_allowed,
     presented_token,
@@ -99,6 +105,7 @@ from mira_engine.task_plan.guardrails import (
     guard_task_plan_file,
     reconcile_task_plan_data,
 )
+from mira_engine.utils.slide_decks import deck_response, is_deck_file
 from mira_engine.workflows.auto_decide import AUTO_DECIDE_SECONDS, AutoDecider
 from mira_engine.workflows.http import WorkflowHttpApi
 from mira_engine.workflows.input_paths import resolve_input_path
@@ -986,6 +993,20 @@ def _attachment_disposition(filename: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename)}"
 
 
+def _query_int(
+    request: web.Request, name: str, *, default: int, minimum: int, maximum: int
+) -> int:
+    """Parse a bounded integer query parameter, falling back to ``default``."""
+    raw = (request.query.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
 def _next_available_dir(base_dir: Path, dirname: str) -> Path:
     """Return a non-colliding directory path inside *base_dir*."""
     candidate = base_dir / dirname
@@ -1502,6 +1523,8 @@ class UiChannel(BaseChannel):
         self._app.router.add_patch("/api/organization/chats/{chat_id}", self._handle_update_chat)
         self._app.router.add_delete("/api/organization/chats/{chat_id}", self._handle_delete_chat)
         self._app.router.add_post("/api/data-path/validate", self._handle_validate_data_path)
+        self._app.router.add_get("/api/fs/list", self._handle_fs_list)
+        self._app.router.add_post("/api/fs/mkdir", self._handle_fs_mkdir)
         self._app.router.add_patch("/api/projects/{session_id}/meta", self._handle_project_meta)
         self._app.router.add_post("/api/projects/{session_id}/remove", self._handle_remove_project)
         self._app.router.add_delete("/api/projects", self._handle_delete_project)
@@ -1525,6 +1548,32 @@ class UiChannel(BaseChannel):
             self._knowledge_api.add_routes(self._app)
             self._app.router.add_get("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
             self._app.router.add_put("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
+        self._app.router.add_get("/api/mcp/servers", self._handle_mcp_servers)
+        self._app.router.add_post("/api/mcp/servers", self._handle_mcp_server_create)
+        self._app.router.add_post("/api/mcp/servers/{name}/register", self._handle_mcp_server_register)
+        self._app.router.add_post("/api/mcp/servers/{name}/unregister", self._handle_mcp_server_unregister)
+        self._app.router.add_get("/api/segmentation/setup", self._handle_segmentation_setup_state)
+        self._app.router.add_post("/api/segmentation/setup", self._handle_segmentation_setup_start)
+        self._app.router.add_post(
+            "/api/segmentation/setup/cancel", self._handle_segmentation_setup_cancel
+        )
+        self._app.router.add_post(
+            "/api/segmentation/setup/uninstall", self._handle_segmentation_setup_uninstall
+        )
+        self._app.router.add_get("/api/segmentation/options", self._handle_segmentation_options)
+        self._app.router.add_get(
+            "/api/segmentation/tasks/{task}/classes", self._handle_segmentation_task_classes
+        )
+        self._app.router.add_post("/api/segmentation/discover", self._handle_segmentation_discover)
+        self._app.router.add_post("/api/segmentation/plan", self._handle_segmentation_plan)
+        self._app.router.add_post("/api/segmentation/submit", self._handle_segmentation_submit)
+        self._app.router.add_put("/api/mcp/servers/{name}", self._handle_mcp_server_update)
+        self._app.router.add_delete("/api/mcp/servers/{name}", self._handle_mcp_server_delete)
+        self._app.router.add_post("/api/mcp/servers/{name}/test", self._handle_mcp_server_test)
+        self._app.router.add_get("/api/mcp/servers/{name}/tools", self._handle_mcp_server_tools)
+        self._app.router.add_post(
+            "/api/mcp/servers/{name}/tools/{tool}/call", self._handle_mcp_server_tool_call
+        )
         return self._app
 
     async def start(self) -> None:
@@ -1727,6 +1776,21 @@ class UiChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         metadata = msg.metadata or {}
+        if metadata.get("_segmentation_wizard"):
+            # The segmentation wizard tool hands its draft to the open UI. This is
+            # a control frame, not a chat message: never persist it in history.
+            ws = self._clients.get(msg.chat_id) if msg.chat_id else None
+            if ws is not None and not ws.closed:
+                try:
+                    await ws.send_json({
+                        "type": "segmentation_wizard",
+                        "session_id": msg.chat_id,
+                        "content": "",
+                        "metadata": {"segmentation_wizard": metadata["_segmentation_wizard"]},
+                    })
+                except Exception as exc:  # noqa: BLE001 - the tool already returned
+                    logger.debug("Segmentation wizard event delivery failed: {}", exc)
+            return
         if metadata.get("_turn_event"):
             await self._send_turn_event(msg)
             return
@@ -3572,6 +3636,109 @@ class UiChannel(BaseChannel):
                 return None, f"path is outside workspace: {root}"
         return resolved, None
 
+    # --- the directory picker --------------------------------------------------
+    #
+    # Two roots, both inside MIRA: ``mira`` (the MIRA home) for tool/config
+    # paths, ``workspace`` (the projects root) for data. That is the whole
+    # policy — the picker is a convenience, not a general file browser, and a
+    # path outside its root is refused rather than silently clamped.
+
+    def _fs_root(self, name: str) -> Path | None:
+        from mira_engine.config.loader import get_home_dir
+        from mira_engine.config.paths import get_workspace_path
+
+        if name == "workspace":
+            # The channel's own workspace when it has one (the projects root),
+            # else the configured default. Creating it is what the rest of the
+            # engine does too, and an empty root is a valid starting place.
+            base = self.workspace if getattr(self, "workspace", None) else get_workspace_path()
+            root = Path(base).expanduser()
+            root.mkdir(parents=True, exist_ok=True)
+            return root.resolve()
+        if name == "mira":
+            return get_home_dir().resolve()
+        return None
+
+    def _fs_resolve(self, root: Path, raw: str) -> tuple[Path | None, str | None]:
+        """Resolve ``raw`` and require it to stay inside ``root``.
+
+        ``Path.resolve`` follows symlinks, so a link inside the tree that points
+        outside fails this check — which is the point.
+        """
+        if not raw or not raw.strip():
+            return root, None
+        try:
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError) as exc:
+            return None, f"invalid path: {exc}"
+        if resolved != root and root not in resolved.parents:
+            return None, f"path is outside {root}"
+        return resolved, None
+
+    @staticmethod
+    def _fs_hint(directory: Path, entry: Path, *, is_dir: bool) -> str | None:
+        """A cheap guess at what an entry is, so browsing is not blind."""
+        if not is_dir:
+            name = entry.name.lower()
+            return "nifti" if name.endswith((".nii", ".nii.gz")) else None
+        try:
+            if (entry / "task_plan.json").is_file() or (entry / "data").is_dir():
+                return "project"
+            inspected = 0
+            for child in entry.iterdir():
+                if not child.is_file():
+                    continue
+                name = child.name.lower()
+                if name.endswith((".nii", ".nii.gz")):
+                    return "nifti"
+                if inspected < 8:
+                    try:
+                        with child.open("rb") as handle:
+                            head = handle.read(132)
+                        if head[128:132] == b"DICM":
+                            return "dicom"
+                    except OSError:
+                        pass
+                    inspected += 1
+        except OSError:
+            return None
+        return None
+
+    async def _handle_fs_mkdir(self, request: web.Request) -> web.Response:
+        """Create one directory inside a picker root (the dialog's "new folder")."""
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "body must be an object"}, status=400)
+
+        root_name = str(body.get("root") or "workspace").strip()
+        root = self._fs_root(root_name)
+        if root is None:
+            return web.json_response({"error": f"unknown root '{root_name}'"}, status=400)
+        parent, error = self._fs_resolve(root, str(body.get("path") or ""))
+        if error or parent is None:
+            return web.json_response({"error": error}, status=400)
+        name = str(body.get("name") or "").strip()
+        if not name or "/" in name or name in {".", ".."} or name.startswith("."):
+            return web.json_response({"error": "name must be a single visible directory name"}, status=400)
+        if not parent.is_dir():
+            return web.json_response({"error": "parent is not a directory"}, status=400)
+        target = (parent / name).resolve()
+        if parent not in target.parents:
+            return web.json_response({"error": "invalid name"}, status=400)
+        try:
+            target.mkdir()
+        except FileExistsError:
+            return web.json_response({"error": "already exists", "path": str(target)}, status=409)
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"path": str(target)})
+
     async def _handle_validate_data_path(self, request: web.Request) -> web.Response:
         """Validate whether a server-side data path is visible to the agent."""
         try:
@@ -4377,6 +4544,402 @@ class UiChannel(BaseChannel):
             details={"dir": str(directory), "count": len(uploaded), "files": [item["path"] for item in uploaded]},
         )
         return web.json_response({"dir": str(directory), "uploaded": uploaded})
+    # ------------------------------------------------------------------
+    # Batch segmentation — thin HTTP adapters over the same operations the
+    # MCP server exposes, so the UI and the agent share one queue.
+    # ------------------------------------------------------------------
+
+    async def _handle_mcp_servers(self, request: web.Request) -> web.Response:
+        """Bundled MCP servers with their registration, backend and install status.
+
+        ``?refresh=1`` rescans the environment, so "backend ready" flips as soon as
+        an install finishes instead of waiting out the 600 s cache.
+        """
+        from mira_engine.mcp import servers as mcp_servers
+
+        refresh = (request.query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
+        # Opening the page is also when a config written by an older build gets
+        # its now-redundant entries folded away.
+        await asyncio.to_thread(mcp_servers.migrate_legacy_servers)
+        servers = await asyncio.to_thread(mcp_servers.list_servers, refresh=refresh)
+        return web.json_response({"servers": servers})
+
+    async def _handle_mcp_server_register(self, request: web.Request) -> web.Response:
+        """Register a bundled MCP server in the engine config (needs an engine restart to connect)."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        force = False
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                force = bool(body.get("force"))
+        except Exception:
+            pass
+        try:
+            result = await asyncio.to_thread(mcp_servers.register, name, force=force)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result)
+
+    async def _handle_mcp_server_unregister(self, request: web.Request) -> web.Response:
+        """Remove a bundled MCP server's config entry."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        try:
+            result = await asyncio.to_thread(mcp_servers.unregister, name)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result)
+
+    async def _handle_mcp_server_create(self, request: web.Request) -> web.Response:
+        """Add a user-configured MCP server (stdio, SSE or streamable HTTP)."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "the body must be an object"}, status=400)
+        name = str(body.get("name") or "").strip()
+        try:
+            result = await asyncio.to_thread(mcp_servers.create_server, name, body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result, status=201)
+
+    async def _handle_mcp_server_update(self, request: web.Request) -> web.Response:
+        """Edit a server: the full entry for user servers, env/timeout for bundled ones."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        try:
+            result = await asyncio.to_thread(mcp_servers.update_server, name, body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result)
+
+    async def _handle_mcp_server_delete(self, request: web.Request) -> web.Response:
+        """Delete a user-configured server (bundled ones can only be unregistered)."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        try:
+            result = await asyncio.to_thread(mcp_servers.delete_server, name)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result)
+
+    async def _handle_mcp_server_test(self, request: web.Request) -> web.Response:
+        """Launch the server, list its tools, and report — the config page's connection test."""
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        try:
+            result = await asyncio.to_thread(mcp_servers.test_server, name)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result, status=200 if result.get("ok") else 502)
+
+    async def _handle_mcp_server_tools(self, request: web.Request) -> web.Response:
+        """Tool definitions for any configured server, schema included.
+
+        This is the generic counterpart to the segmentation-only endpoints: the
+        UI renders third-party tools from ``input_schema`` instead of a table
+        MIRA has to know about.
+        """
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        try:
+            result = await asyncio.to_thread(mcp_servers.list_tools, name)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result, status=200 if result.get("ok") else 502)
+
+    async def _handle_mcp_server_tool_call(self, request: web.Request) -> web.Response:
+        """Call one tool on any configured server and normalize its result.
+
+        Short calls only. Tools that hand back a job id stay non-blocking by
+        design (the segmentation batch tools already behave that way).
+        """
+        from mira_engine.mcp import servers as mcp_servers
+
+        name = request.match_info.get("name", "").strip()
+        tool = request.match_info.get("tool", "").strip()
+        body, error = await self._segmentation_body(request)
+        if error is not None:
+            return error
+        assert body is not None
+        arguments = body.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            return web.json_response({"error": "arguments must be an object"}, status=400)
+        try:
+            timeout = float(body.get("timeout") or 120.0)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "timeout must be a number"}, status=400)
+        try:
+            result = await asyncio.to_thread(
+                mcp_servers.call_tool, name, tool, arguments, timeout=timeout
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        return web.json_response(result, status=200 if result.get("ok") else 502)
+
+    async def _handle_segmentation_options(self, request: web.Request) -> web.Response:
+        """The TotalSegmentator option surface, as data for the UI wizard.
+
+        The form is generated from ``totalseg.option_schema()`` so it cannot drift
+        from the flags the MCP server actually accepts. Read-only: this endpoint
+        never starts a run or writes a file.
+        """
+        from mira_mcps.segmentation import environment, setup, totalseg
+
+        report = await asyncio.to_thread(environment.scan)
+        catalog = await asyncio.to_thread(environment.task_catalog)
+        state = await asyncio.to_thread(setup.read_state, tail=0)
+        tasks = catalog.get("tasks") or {}
+        rows = []
+        for name in sorted(tasks):
+            info = tasks[name] if isinstance(tasks[name], dict) else {}
+            classes = info.get("classes")
+            rows.append(
+                {
+                    "task": name,
+                    "modality": info.get("modality"),
+                    "license_required": bool(info.get("license_required")),
+                    "class_count": len(classes) if isinstance(classes, dict) else None,
+                }
+            )
+        return web.json_response(
+            {
+                "available": report.installed,
+                "version": report.version,
+                "summary": report.summary(),
+                "schema": totalseg.option_schema(),
+                "defaults": totalseg.normalize_options({}),
+                "tasks": rows,
+                "device": report.device,
+                "hardware": report.hardware,
+                "weights": report.weights,
+                "license": report.license,
+                "disk": report.disk,
+                "install": {
+                    key: state.get(key)
+                    for key in ("status", "progress", "error", "provider", "installed", "managed")
+                },
+            }
+        )
+
+    async def _handle_segmentation_task_classes(self, request: web.Request) -> web.Response:
+        """Class names for one task (``roi_subset`` takes these names)."""
+        from mira_mcps.segmentation import environment
+
+        task = (request.match_info.get("task") or "").strip()
+        catalog = await asyncio.to_thread(environment.task_catalog)
+        info = (catalog.get("tasks") or {}).get(task)
+        if not isinstance(info, dict):
+            return web.json_response({"error": f"unknown task {task!r}"}, status=404)
+        return web.json_response(
+            {
+                "task": task,
+                "modality": info.get("modality"),
+                "license_required": bool(info.get("license_required")),
+                "classes": info.get("classes") or {},
+            }
+        )
+
+    @staticmethod
+    async def _segmentation_body(request: web.Request) -> tuple[dict[str, Any] | None, web.Response | None]:
+        try:
+            body = await request.json()
+        except Exception:
+            return None, web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return None, web.json_response({"error": "the body must be an object"}, status=400)
+        return body, None
+
+    async def _handle_segmentation_discover(self, request: web.Request) -> web.Response:
+        """Inventory an input tree without writing anything.
+
+        Returns both the raw discovery units (what ``discover`` can run) and,
+        for a directory, the DICOM preparation dry-run (grouped units, skipped
+        series and ambiguous studies). This is the ``数据清点`` step's source.
+        """
+        from mira_mcps.segmentation import discovery, operations
+
+        body, error = await self._segmentation_body(request)
+        if error is not None:
+            return error
+        assert body is not None
+        raw_input = str(body.get("input") or "").strip()
+        if not raw_input:
+            return web.json_response({"error": "input is required"}, status=400)
+        project_dir = str(body.get("project_dir") or "").strip() or None
+        mode = str(body.get("mode") or "link").strip()
+        if mode not in ("link", "copy", "convert"):
+            return web.json_response({"error": "mode must be one of: link, copy, convert"}, status=400)
+
+        try:
+            found = await asyncio.to_thread(discovery.discover, raw_input)
+        except (FileNotFoundError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+
+        resolved_input = str(Path(raw_input).expanduser().resolve())
+        if project_dir is None:
+            # The wizard may only know the input path; infer the enclosing MIRA
+            # project the same way plan/submit do (nearest task_plan.json).
+            try:
+                project_dir = str(await asyncio.to_thread(operations.resolve_project, None, resolved_input))
+            except ValueError:
+                project_dir = None
+
+        payload: dict[str, Any] = {
+            "input": resolved_input,
+            "subjects": [
+                {"key": subject.key, "path": str(subject.path), "kind": subject.kind}
+                for subject in found.subjects
+            ],
+            "skipped": list(found.skipped),
+            "warnings": list(found.warnings),
+            "project_dir": project_dir,
+        }
+
+        # The DICOM preparation step groups by SeriesInstanceUID and reports the
+        # decisions a raw hospital tree needs. It is only meaningful for a folder.
+        if Path(payload["input"]).is_dir():
+            try:
+                prepared = await asyncio.to_thread(
+                    operations.prepare_inputs,
+                    input=payload["input"],
+                    project_dir=project_dir,
+                    dry_run=True,
+                    mode=mode,
+                    min_instances=int(body.get("min_instances") or 5),
+                    include=body.get("include") or None,
+                    exclude=body.get("exclude") or None,
+                )
+            except Exception as exc:  # noqa: BLE001 - reported to the wizard
+                payload["prepare_error"] = str(exc)
+            else:
+                payload["prepare"] = prepared
+                payload["project_dir"] = prepared.get("project_dir") or project_dir
+        return web.json_response(payload)
+
+    async def _handle_segmentation_plan(self, request: web.Request) -> web.Response:
+        """Dry-run a batch: subjects, command preview, estimates and warnings."""
+        from mira_mcps.segmentation import operations
+
+        body, error = await self._segmentation_body(request)
+        if error is not None:
+            return error
+        assert body is not None
+        raw_input = str(body.get("input") or "").strip()
+        if not raw_input:
+            return web.json_response({"error": "input is required"}, status=400)
+        try:
+            max_parallel = body.get("max_parallel")
+            planned = await asyncio.to_thread(
+                operations.plan,
+                input=raw_input,
+                project_dir=str(body.get("project_dir") or "").strip() or None,
+                experiment=str(body.get("experiment") or "").strip() or None,
+                options=body.get("options") if isinstance(body.get("options"), dict) else {},
+                max_parallel=int(max_parallel) if max_parallel not in (None, "") else None,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001 - the wizard shows the reason
+            logger.exception("segmentation plan failed")
+            return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+        return web.json_response(planned)
+
+    async def _handle_segmentation_submit(self, request: web.Request) -> web.Response:
+        """Queue a batch from the wizard and return its run id immediately."""
+        from mira_mcps.segmentation import operations
+
+        body, error = await self._segmentation_body(request)
+        if error is not None:
+            return error
+        assert body is not None
+        raw_input = str(body.get("input") or "").strip()
+        if not raw_input:
+            return web.json_response({"error": "input is required"}, status=400)
+        try:
+            max_parallel = body.get("max_parallel")
+            submitted = await asyncio.to_thread(
+                operations.submit,
+                input=raw_input,
+                project_dir=str(body.get("project_dir") or "").strip() or None,
+                experiment=str(body.get("experiment") or "").strip() or None,
+                options=body.get("options") if isinstance(body.get("options"), dict) else {},
+                max_parallel=int(max_parallel) if max_parallel not in (None, "") else None,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001 - the wizard shows the reason
+            logger.exception("segmentation submit failed")
+            return web.json_response({"error": f"{type(exc).__name__}: {exc}"}, status=500)
+        return web.json_response(submitted, status=202)
+
+    async def _handle_segmentation_setup_uninstall(self, request: web.Request) -> web.Response:
+        """Remove the MIRA-managed install; the weights and license are opt-in.
+
+        Synchronous on purpose — deleting an environment takes seconds, and the
+        page shows its busy state while it waits.
+        """
+        from mira_mcps.segmentation import setup
+
+        remove_weights = False
+        remove_license = False
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                remove_weights = bool(body.get("remove_weights"))
+                remove_license = bool(body.get("remove_license"))
+        except Exception:
+            pass
+        result = await asyncio.to_thread(
+            setup.uninstall, remove_weights=remove_weights, remove_license=remove_license
+        )
+        return web.json_response(result, status=200 if result.get("ok") else 409)
+
+    async def _handle_segmentation_setup_state(self, request: web.Request) -> web.Response:
+        """Installer state for TotalSegmentator (host level, not per project)."""
+        from mira_mcps.segmentation import setup
+
+        tail = _query_int(request, "tail", default=40, minimum=1, maximum=4000)
+        return web.json_response(await asyncio.to_thread(setup.read_state, tail=tail))
+
+    async def _handle_segmentation_setup_start(self, request: web.Request) -> web.Response:
+        """Start the background installer (downloads PyTorch and the model weights)."""
+        from mira_mcps.segmentation import setup
+
+        force = False
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                force = bool(body.get("force"))
+        except Exception:
+            pass
+        result = await asyncio.to_thread(setup.start, force=force)
+        return web.json_response(result, status=202 if result.get("started") else 200)
+
+    async def _handle_segmentation_setup_cancel(self, request: web.Request) -> web.Response:
+        """Stop the running installer."""
+        from mira_mcps.segmentation import setup
+
+        return web.json_response(await asyncio.to_thread(setup.cancel))
 
     async def _handle_upload_project_files(self, request: web.Request) -> web.Response:
         """Upload files into projects_root/<session_id>/data for web clients.
@@ -4653,28 +5216,64 @@ class UiChannel(BaseChannel):
         })
 
     async def _handle_fs_list(self, request: web.Request) -> web.Response:
-        """List one folder under the user's home (or the workspace) for the explorer."""
-        directory, error = self._resolve_browse_path(request.query.get("path", ""))
-        if error is not None:
-            return error
+        """List one folder for the explorer or the path picker.
+
+        With ``root`` the path is strictly contained in that root (the picker
+        uses ``workspace`` / ``mira``); without it the explorer's home and
+        workspace browsing rules apply.
+        """
+        root_name = (request.query.get("root") or "").strip()
+        hidden = request.query.get("show_hidden") or request.query.get("hidden") or ""
+        show_hidden = hidden.strip().lower() in {"1", "true", "yes"}
+
+        root: Path | None = None
+        if root_name:
+            root = self._fs_root(root_name)
+            if root is None:
+                return web.json_response({"error": f"unknown root '{root_name}'"}, status=400)
+            directory, error = self._fs_resolve(root, request.query.get("path") or "")
+            if error or directory is None:
+                return web.json_response({"error": error or "invalid path"}, status=400)
+        else:
+            directory, error = self._resolve_browse_path(request.query.get("path", ""))
+            if error is not None:
+                return error
+            assert directory is not None
+
+        if not directory.exists():
+            return web.json_response({"error": "directory not found", "path": str(directory)}, status=404)
         if not directory.is_dir():
-            return web.json_response({"error": "directory not found"}, status=404)
+            return web.json_response({"error": "not a directory"}, status=400)
         try:
             entries, truncated = await asyncio.to_thread(
-                _list_directory, directory, show_hidden=request.query.get("hidden") == "1"
+                _list_directory, directory, show_hidden=show_hidden
             )
         except PermissionError:
             return web.json_response({"error": "permission denied"}, status=403)
         except OSError as exc:
             return web.json_response({"error": str(exc)}, status=500)
+
+        for row in entries:
+            is_dir = bool(row.get("is_dir"))
+            row["kind"] = "dir" if is_dir else "file"
+            row["hint"] = self._fs_hint(directory, Path(str(row["path"])), is_dir=is_dir)
+
         roots = self._browse_roots()
-        return web.json_response({
+        if root is not None:
+            parent = str(directory.parent) if directory != root else None
+        else:
+            parent = None if directory in roots else str(directory.parent)
+        payload: dict[str, Any] = {
             "path": str(directory),
-            "parent": None if directory in roots else str(directory.parent),
+            "parent": parent,
             "home": str(roots[0]),
             "entries": entries,
             "truncated": truncated,
-        })
+        }
+        if root is not None:
+            payload["root"] = root_name
+            payload["root_path"] = str(root)
+        return web.json_response(payload)
 
     async def _handle_fs_file(self, request: web.Request) -> web.StreamResponse:
         """Serve a file under the user's home (or the workspace) for preview or download."""

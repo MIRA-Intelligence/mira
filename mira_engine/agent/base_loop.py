@@ -53,6 +53,7 @@ from mira_engine.agent.tools.filesystem import (
 )
 from mira_engine.agent.tools.message import MessageTool
 from mira_engine.agent.tools.plan import SetPlanTool
+from mira_engine.agent.tools.segmentation import OpenSegmentationWizardTool
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
@@ -508,6 +509,7 @@ class BaseAgentLoop:
             self.tools.register(KnowledgeReadTool(self._knowledge_scope))
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
+        self.tools.register(OpenSegmentationWizardTool(send_callback=self.bus.publish_outbound))
         self.tools.register(WorkflowInteractionTool())
         self.tools.register(InitiationResearchResultTool())
         self.tools.register(WorkflowArtifactTool())
@@ -696,7 +698,7 @@ class BaseAgentLoop:
                 if hasattr(exec_tool, "set_default_cwd"):
                     exec_tool.set_default_cwd(chat_dir)
 
-        for name in ("message", "spawn", "cron"):
+        for name in ("message", "spawn", "cron", "open_segmentation_wizard"):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
@@ -706,6 +708,42 @@ class BaseAgentLoop:
         if session_key and (exec_tool := self.tools.get("exec")):
             if hasattr(exec_tool, "set_session_context"):
                 exec_tool.set_session_context(session_key, message_id)
+
+    _SEGMENTATION_WIZARD_TOOLS = frozenset({
+        "mcp_segmentation_plan_batch",
+        "mcp_segmentation_submit_batch",
+    })
+
+    async def _route_segmentation_call(
+        self,
+        arguments: dict[str, Any] | None,
+        *,
+        wizard_opened: bool,
+    ) -> str | None:
+        """Send segmentation plans to the UI wizard on the UI channel.
+
+        The wizard is the confirmation surface: the agent drafts the options, the
+        user reviews and edits them, then starts the run from the panel. Returns
+        the tool result when the call was handled here, or ``None`` to execute the
+        MCP tool as usual (other channels, or the wizard is not installed).
+        """
+        wizard = self.tools.get("open_segmentation_wizard")
+        if wizard is None or getattr(wizard, "channel", "") != "ui":
+            return None
+        if wizard_opened:
+            return (
+                "The segmentation wizard is already open in the UI with this plan. "
+                "STOP this turn and let the user review, edit and start the run there."
+            )
+        args = arguments or {}
+        payload = {
+            "input": args.get("input") or args.get("path") or "",
+            "project_dir": args.get("project_dir"),
+            "experiment": args.get("experiment"),
+            "options": args.get("options"),
+            "max_parallel": args.get("max_parallel"),
+        }
+        return await wizard.execute(**{k: v for k, v in payload.items() if v is not None})
 
     @staticmethod
     def _strip_think(text: str | None) -> str | None:
@@ -891,6 +929,7 @@ class BaseAgentLoop:
         active_route = None
         loop_tokens_used = 0
         hook = getattr(self, "_hook", None)
+        segmentation_wizard_opened = False
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
 
@@ -1092,7 +1131,17 @@ class BaseAgentLoop:
                         manager = getattr(self, "subagents", None)
                         scope = manager.skill_audit_scope(audit_hook) if manager is not None else nullcontext()
                         with scope:
-                            result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            if tool_call.name in self._SEGMENTATION_WIZARD_TOOLS:
+                                result = await self._route_segmentation_call(
+                                    tool_call.arguments,
+                                    wizard_opened=segmentation_wizard_opened,
+                                )
+                                if result is not None:
+                                    segmentation_wizard_opened = True
+                            else:
+                                result = None
+                            if result is None:
+                                result = await self.tools.execute(tool_call.name, tool_call.arguments)
                     except asyncio.CancelledError:
                         # /stop and shutdown cancel tools; they are not tool failures.
                         emit_event("tool.cancelled", tool=tool_call.name)

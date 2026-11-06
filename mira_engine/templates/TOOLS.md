@@ -67,3 +67,35 @@ bg(action="wait", job_id="bg-1a2b3c4d", timeout=600)   # keep waiting
 - After writing a script, re-read to verify correctness before execution
 - When updating MEMORY.md, preserve existing entries — append or edit, don't overwrite
 - Experiment scripts should be self-contained and runnable independently
+
+## segmentation — TotalSegmentator MCP
+
+- Everything goes through the `segmentation` MCP server (`mcp_segmentation_*`).
+  Never call `TotalSegmentator` directly and never install it with pip/conda:
+  `install_tool` / `uninstall_tool` own the environment, weights and license
+  under `~/.mira/tools/segmentation/`.
+- **Before the first segmentation call, load the skill guidance**:
+  `mcp_segmentation_prompt_segmentation_workflow` is the canonical, versioned
+  workflow (the `segmentation` skill points at it). It covers, in order:
+  environment check → data preparation → modality/body part → plan → confirm →
+  run → results.
+- Input must be **one unit per subject**: a NIfTI file, one DICOM series of one
+  patient, or a zip of that folder. For a raw hospital tree run
+  `prepare_inputs(dry_run=true)` first and let the user resolve ambiguous series
+  (`include`/`exclude`).
+- Pick the task from the image, not from habit: `recommend_task(input, body_part)`
+  predicts CT/MR, chooses `total` / `total_mr`, and returns matching
+  `roi_subset` classes; `list_tasks` / `task_classes` show the full catalogue.
+- `plan_batch` → **in the desktop UI call `open_segmentation_wizard` with the
+  same input/options instead of `submit_batch`**, and set `locale` to the
+  language the user wrote in (`zh`/`en`) so the inline card explains each task
+  and region in that language → the user confirms the path, task, regions,
+  output format and preview image there, previews the plan and starts the run.
+  Do not submit the same batch yourself after opening it; STOP the turn.
+  Only on non-UI channels (CLI, Telegram) or when the user explicitly says to
+  skip the wizard: show the plan in chat, wait for confirmation, then
+  `submit_batch` → poll `run_status` → `run_results`.
+  `segment_image` is the one-subject version of the same queue.
+- A task's weights download on its **first** run and look like a stall;
+  `environment_status` says which tasks are cached. Results live in
+  `<project>/outputs/segmentation/<run_id>/`.

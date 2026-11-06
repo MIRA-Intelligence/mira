@@ -25,6 +25,7 @@ if sys.platform == "win32":
             pass
 
 import typer
+from loguru import logger
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document as PtDocument
@@ -35,9 +36,9 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape as markup_escape
 from rich.table import Table
 from rich.text import Text
-from loguru import logger
 
 from mira_engine import __logo__, __version__
 from mira_engine.cli.remote import remote_app
@@ -2651,7 +2652,11 @@ def models_list(
     refresh: bool = typer.Option(False, "--refresh", help="Fetch before listing"),
 ):
     """List cached provider models."""
-    from mira_engine.providers.model_fetch import fetch_models_to_cache, read_all_model_caches, read_model_cache
+    from mira_engine.providers.model_fetch import (
+        fetch_models_to_cache,
+        read_all_model_caches,
+        read_model_cache,
+    )
 
     cfg, config_path = _load_models_command_config(config)
     caches = []
@@ -3038,6 +3043,226 @@ channels_app = typer.Typer(help="Manage channels")
 app.add_typer(channels_app, name="channels")
 
 
+# ============================================================================
+# MCP servers
+# ============================================================================
+
+mcp_app = typer.Typer(help="Run the MCP servers bundled with the engine.")
+app.add_typer(mcp_app, name="mcp")
+
+
+@mcp_app.command("segmentation")
+def mcp_segmentation(
+    run: str | None = typer.Option(None, "--run", help="Worker mode: drive this run id to completion."),
+    project: str | None = typer.Option(None, "--project", help="Project directory (worker mode)."),
+):
+    """Serve the batch-segmentation MCP server over stdio (or run one batch as a worker)."""
+    if run:
+        from mira_mcps.segmentation import runner
+
+        if not project:
+            console.print("[red]Error: --project is required together with --run[/red]")
+            raise typer.Exit(2)
+        code = runner.run_batch(project_dir=Path(project).expanduser().resolve(), run_id=run)
+        raise typer.Exit(code)
+
+    from mira_mcps.segmentation.server import main as serve_segmentation
+
+    serve_segmentation()
+
+
+@mcp_app.command("doctor")
+def mcp_doctor(
+    refresh: bool = typer.Option(False, "--refresh", help="Rescan instead of using the cached probe."),
+):
+    """Report what TotalSegmentator can do on this machine, and how to install it."""
+    from mira_mcps.segmentation import environment
+
+    report = environment.scan(refresh=refresh)
+    state = "[green]installed[/green]" if report.installed else "[yellow]not installed[/yellow]"
+    console.print(f"TotalSegmentator: {state}")
+    if report.version:
+        console.print(f"  version: {report.version}")
+    if report.python:
+        managed = "[green]MIRA-managed[/green]" if report.managed else "[yellow]outside MIRA[/yellow]"
+        console.print(f"  python: {report.python} [dim]({report.source})[/dim] {managed}")
+    console.print(f"  MIRA tool directory: {environment.tool_dir()}")
+    device = report.device or {}
+    if device:
+        gpu = device.get("gpu_name")
+        console.print(
+            f"  device: [bold]{device.get('preferred')}[/bold]"
+            + (f" ({gpu}, {round((device.get('gpu_vram_bytes') or 0) / 2**30, 1)} GB)" if gpu else "")
+        )
+    hardware = report.hardware or {}
+    if hardware.get("cpu_count"):
+        ram = hardware.get("ram_bytes")
+        console.print(
+            f"  cpu: {hardware['cpu_count']} cores"
+            + (f", ram {round(ram / 2**30)} GB" if ram else "")
+        )
+    weights = report.weights or {}
+    console.print(
+        f"  weights: {weights.get('tasks_cached', 0)} task(s) cached in {weights.get('dir')}"
+        + (f" ({round((weights.get('bytes') or 0) / 2**30, 1)} GB)" if weights.get("bytes") else "")
+    )
+    license_info = report.license or {}
+    console.print(f"  license: {'set' if license_info.get('set') else '[yellow]not set[/yellow]'}")
+    if report.disk.get("free_bytes"):
+        console.print(f"  disk free: {round(report.disk['free_bytes'] / 2**30, 1)} GB")
+    usage = report.usage or {}
+    if usage.get("env_bytes"):
+        console.print(
+            f"  MIRA install on disk: {round(usage['env_bytes'] / 2**30, 2)} GB"
+            + (f" + {round(usage['optional_bytes'] / 2**30, 2)} GB weights/license" if usage.get("optional_bytes") else "")
+        )
+    for warning in report.warnings:
+        console.print(f"  [yellow]warning: {warning}[/yellow]")
+
+
+@mcp_app.command("setup")
+def mcp_setup(
+    server: str = typer.Argument("segmentation", help="Which bundled server to prepare."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only print what would run."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
+    background: bool = typer.Option(
+        False, "--background", help="Start the installer as a detached job (what the UI does)."
+    ),
+    worker: bool = typer.Option(False, "--worker", help="Internal: run the installer in the foreground."),
+    status: bool = typer.Option(False, "--status", help="Print the installer state and log tail."),
+    reuse_existing: bool = typer.Option(
+        False, "--reuse", help="Copy weights and the license from an install outside MIRA."
+    ),
+    uninstall: bool = typer.Option(False, "--uninstall", help="Remove the MIRA-managed install."),
+    keep_weights: bool = typer.Option(
+        False, "--keep-weights", help="With --uninstall: keep the downloaded model weights."
+    ),
+    keep_license: bool = typer.Option(
+        False, "--keep-license", help="With --uninstall: keep the license configuration."
+    ),
+):
+    """Install or remove TotalSegmentator, inside MIRA's own tool directory.
+
+    Everything lands under ``~/.mira/tools/segmentation`` so nothing is written to
+    the home root and the whole install can be removed again.
+    """
+    from mira_mcps.segmentation import environment, setup
+
+    if server != "segmentation":
+        console.print(f"[red]Error: unknown bundled server '{server}'[/red]")
+        raise typer.Exit(2)
+
+    if worker:
+        raise typer.Exit(setup.run_worker())
+
+    if status:
+        state = setup.read_state()
+        console.print(f"status: [bold]{state.get('status')}[/bold]")
+        console.print(f"target: {state.get('tool_dir') or state.get('venv')}")
+        if state.get("error"):
+            console.print(f"[red]{state['error']}[/red]")
+        progress = state.get("progress") or {}
+        if progress.get("percent") is not None:
+            console.print(f"progress: {progress['percent']}% [{progress.get('phase')}]")
+        console.print(state.get("log") or "(no log)")
+        return
+
+    if uninstall:
+        report = environment.scan()
+        if not report.installed:
+            console.print("[yellow]Nothing is installed.[/yellow]")
+            return
+        if not report.managed:
+            console.print(
+                f"[yellow]The install in use is outside MIRA ({report.source}); this command only "
+                f"removes MIRA's own copy under {environment.tool_dir()}.[/yellow]"
+            )
+        if not yes and not typer.confirm("Remove the MIRA-managed install?"):
+            raise typer.Exit(1)
+        result = setup.uninstall(remove_weights=not keep_weights, remove_license=not keep_license)
+        if result.get("removed"):
+            console.print(f"[green]✓[/green] Removed: {', '.join(result['removed'])}")
+        for warning in result.get("warnings") or []:
+            console.print(f"[yellow]warning: {warning}[/yellow]")
+        if not result.get("ok"):
+            raise typer.Exit(1)
+        return
+
+    plan = setup.create_managed_env(dry_run=True)
+    console.print(f"Target: [bold]{plan['target']}[/bold]  (provider: {plan.get('provider') or 'none'})")
+    if plan.get("note"):
+        console.print(f"  [dim]{plan['note']}[/dim]")
+    for key, value in (plan.get("env") or {}).items():
+        console.print(f"  [dim]{key}={value}[/dim]")
+    for command in plan["commands"]:
+        rendered = command if isinstance(command, str) else " ".join(command)
+        console.print(f"  $ {markup_escape(rendered)}")
+    if dry_run:
+        return
+    if not plan.get("ready"):
+        console.print(f"[red]{plan.get('note')}[/red]")
+        raise typer.Exit(1)
+
+    console.print(
+        "[yellow]This installs PyTorch and the TotalSegmentator weights (several GB) "
+        "and can take a while.[/yellow]"
+    )
+    if not yes and not typer.confirm("Continue?"):
+        raise typer.Exit(1)
+
+    if background:
+        result = setup.start(reuse_existing=reuse_existing)
+        if not result["started"]:
+            console.print(f"[yellow]{result['reason']}[/yellow]")
+            return
+        console.print(f"[green]✓[/green] Installer started (pid {result['state'].get('pid')}).")
+        console.print("Follow it with: [bold]mira-engine mcp setup --status[/bold]")
+        return
+
+    result = setup.create_managed_env(reuse_existing=reuse_existing)
+    if not result.get("ok"):
+        console.print("[red]Install failed.[/red]")
+        console.print(result.get("log", ""))
+        raise typer.Exit(1)
+    console.print(f"[green]✓[/green] Installed TotalSegmentator {result.get('version') or ''}")
+    console.print(
+        "Register it with [bold]mira-engine mcp install segmentation[/bold] so the agent can use it."
+    )
+
+
+@mcp_app.command("install")
+def mcp_install(
+    server: str = typer.Argument("segmentation", help="Which bundled server to register."),
+    config: str | None = typer.Option(None, "--config", "-c", help="Path to config.json"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing entry."),
+):
+    """Register the Segmentation MCP server in config.json so the agent can use it.
+
+    Installing the TotalSegmentator tool environment is part of the same server:
+    `mira-engine mcp setup segmentation`.
+    """
+    from mira_engine.mcp import servers
+
+    known = ", ".join(item["name"] for item in servers.BUNDLED_SERVERS)
+    if server not in {item["name"] for item in servers.BUNDLED_SERVERS}:
+        console.print(f"[red]Error: unknown server '{server}' (known: {known})[/red]")
+        raise typer.Exit(2)
+    try:
+        result = servers.register(server, force=force)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(1) from exc
+    if not result["changed"]:
+        console.print(f"[yellow]{result['reason']}[/yellow]")
+        return
+    console.print(f"[green]\u2713[/green] Registered '{server}' in {result['config_path']}")
+    console.print(f"  command: {result['entry']['command']} {' '.join(result['entry']['args'])}")
+    if result["entry"].get("env"):
+        console.print(f"  env: {result['entry']['env']}")
+    console.print("[dim]Restart the engine (or reload settings) to connect the server.[/dim]")
+
+
+
 @channels_app.command("status")
 def channels_status(
     config: str | None = typer.Option(None, "--config", help="Path to config.json"),
@@ -3185,7 +3410,9 @@ def _oauth_login_status(provider_name: str) -> tuple[bool, str | None]:
 
             token = get_token()
         elif provider_name == "github_copilot":
-            from mira_engine.providers.github_copilot_provider import get_github_copilot_login_status
+            from mira_engine.providers.github_copilot_provider import (
+                get_github_copilot_login_status,
+            )
 
             token = get_github_copilot_login_status()
         else:
@@ -3214,8 +3441,8 @@ def status():
     console.print(f"Workspace: {workspace} {'[green]✓[/green]' if workspace.exists() else '[red]✗[/red]'}")
 
     if config_path.exists():
-        from mira_engine.providers.registry import PROVIDERS
         from mira_engine.providers.model_fetch import is_cache_stale, read_model_cache
+        from mira_engine.providers.registry import PROVIDERS
 
         console.print(f"Model: {_format_model_selection(config.agents.defaults.model)}")
         active_provider = (
