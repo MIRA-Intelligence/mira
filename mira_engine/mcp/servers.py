@@ -525,6 +525,20 @@ def _content_payload(blocks: Any) -> list[dict[str, Any]]:
     return payload
 
 
+def default_timeout(name: str) -> float:
+    """The server's configured tool timeout, or a sensible fallback.
+
+    The generic UI must not invent its own 120 s limit: a bundled server with a
+    long preparation step (segmentation allows an hour) would be cut off before
+    the tool itself gives up.
+    """
+    entry = _config_entry(name) or {}
+    value = entry.get("toolTimeout") or entry.get("tool_timeout")
+    if value:
+        return float(value)
+    return 3600.0 if _bundled_spec(name) is not None else 30.0
+
+
 def list_tools(name: str, *, timeout: float = 60.0) -> dict[str, Any]:
     """Tool definitions for one server, through a short-lived session."""
     import asyncio
@@ -542,6 +556,7 @@ def list_tools(name: str, *, timeout: float = 60.0) -> dict[str, Any]:
             "ok": True,
             "server": name,
             "transport": connection["transport"],
+            "timeout": default_timeout(name),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "tools": [_tool_payload(tool) for tool in tools.tools],
         }
@@ -579,15 +594,27 @@ def call_tool(
             session = await _open_session(connection, stack)
             result = await session.call_tool(tool, arguments=arguments or {})
         is_error = bool(getattr(result, "isError", False))
-        return {
+        content = _content_payload(getattr(result, "content", []))
+        payload = {
             "ok": not is_error,
             "server": name,
             "tool": tool,
             "is_error": is_error,
-            "content": _content_payload(getattr(result, "content", [])),
+            "content": content,
             "structured": getattr(result, "structuredContent", None),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }
+        if is_error:
+            message = next(
+                (
+                    block["text"]
+                    for block in content
+                    if block.get("type") == "text" and block.get("text")
+                ),
+                "",
+            )
+            payload["error"] = (message or "tool returned an error")[:800]
+        return payload
 
     try:
         return asyncio.run(asyncio.wait_for(_run(), timeout=timeout))

@@ -11,6 +11,7 @@ import time
 
 import base64
 
+from mcp import types
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
@@ -66,6 +67,36 @@ async def async_echo(text: str, delay_ms: int = 0) -> str:
     if delay_ms:
         await asyncio.sleep(delay_ms / 1000)
     return text
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def resources():
+    """Return one of every resource-shaped content block."""
+    return [
+        types.TextContent(type="text", text="resource bundle"),
+        types.ResourceLink(
+            type="resource_link",
+            uri="file:///tmp/sample.txt",
+            name="sample",
+            mimeType="text/plain",
+        ),
+        types.EmbeddedResource(
+            type="resource",
+            resource=types.TextResourceContents(
+                uri="file:///tmp/embedded.txt",
+                mimeType="text/plain",
+                text="embedded body",
+            ),
+        ),
+        types.EmbeddedResource(
+            type="resource",
+            resource=types.BlobResourceContents(
+                uri="file:///tmp/blob.bin",
+                mimeType="application/octet-stream",
+                blob="AAEC",
+            ),
+        ),
+    ]
 
 
 if __name__ == "__main__":

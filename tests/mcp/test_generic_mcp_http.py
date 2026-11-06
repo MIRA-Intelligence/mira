@@ -138,3 +138,99 @@ async def test_timeout_must_be_numeric(
     )
 
     assert response.status == 400
+
+
+async def test_timeout_must_be_positive_and_finite(
+    ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called = []
+    monkeypatch.setattr(mcp_servers, "call_tool", lambda *a, **k: called.append(1))
+
+    for value in (0, -1, True, float("nan"), float("inf")):
+        response = await ui_channel._handle_mcp_server_tool_call(
+            _request(tool="add", body={"arguments": {}, "timeout": value})
+        )
+        assert response.status == 400, value
+    assert called == []
+
+
+async def test_call_defaults_arguments_to_an_empty_object(
+    ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict = {}
+
+    def fake_call(name, tool, arguments, *, timeout):
+        seen.update({"arguments": arguments, "timeout": timeout})
+        return {"ok": True, "server": name, "tool": tool, "is_error": False, "content": []}
+
+    monkeypatch.setattr(mcp_servers, "call_tool", fake_call)
+
+    response = await ui_channel._handle_mcp_server_tool_call(
+        _request(tool="image", body={"timeout": "7"})
+    )
+
+    assert response.status == 200
+    assert seen == {"arguments": {}, "timeout": 7.0}
+
+
+async def test_call_uses_the_server_timeout_when_omitted(
+    ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict = {}
+    monkeypatch.setattr(mcp_servers, "default_timeout", lambda name: 3600.0)
+
+    def fake_call(name, tool, arguments, *, timeout):
+        seen.update({"timeout": timeout})
+        return {"ok": True, "server": name, "tool": tool, "is_error": False, "content": []}
+
+    monkeypatch.setattr(mcp_servers, "call_tool", fake_call)
+
+    response = await ui_channel._handle_mcp_server_tool_call(
+        _request(tool="add", body={"arguments": {}})
+    )
+
+    assert response.status == 200
+    assert seen == {"timeout": 3600.0}
+
+
+async def test_call_unknown_server_is_404(
+    ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(*args, **kwargs):
+        raise ValueError("MCP server 'missing' is not configured")
+
+    monkeypatch.setattr(mcp_servers, "call_tool", missing)
+
+    response = await ui_channel._handle_mcp_server_tool_call(
+        _request(name="missing", tool="add", body={"arguments": {}})
+    )
+
+    assert response.status == 404
+    assert json.loads(response.text)["error"].startswith("MCP server 'missing'")
+
+
+async def test_invalid_json_body_is_400(ui_channel: UiChannel) -> None:
+    from unittest.mock import AsyncMock
+
+    request = _request(tool="add")
+    request.json = AsyncMock(side_effect=ValueError("not json"))
+
+    response = await ui_channel._handle_mcp_server_tool_call(request)
+
+    assert response.status == 400
+    assert json.loads(response.text)["error"] == "invalid JSON body"
+
+
+async def test_tools_startup_failure_is_502(
+    ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        mcp_servers,
+        "list_tools",
+        lambda name: {"ok": False, "server": name, "tools": [], "error": "no such command"},
+    )
+
+    response = await ui_channel._handle_mcp_server_tools(_request())
+
+    assert response.status == 502
+    assert json.loads(response.text)["error"] == "no such command"

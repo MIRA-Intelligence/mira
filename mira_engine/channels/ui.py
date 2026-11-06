@@ -15,6 +15,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -4682,10 +4683,20 @@ class UiChannel(BaseChannel):
         arguments = body.get("arguments") or {}
         if not isinstance(arguments, dict):
             return web.json_response({"error": "arguments must be an object"}, status=400)
-        try:
-            timeout = float(body.get("timeout") or 120.0)
-        except (TypeError, ValueError):
-            return web.json_response({"error": "timeout must be a number"}, status=400)
+        raw_timeout = body.get("timeout")
+        if raw_timeout is None:
+            timeout = mcp_servers.default_timeout(name)
+        else:
+            if isinstance(raw_timeout, bool):
+                return web.json_response({"error": "timeout must be a number"}, status=400)
+            try:
+                timeout = float(raw_timeout)
+            except (TypeError, ValueError):
+                return web.json_response({"error": "timeout must be a number"}, status=400)
+            if not math.isfinite(timeout) or timeout <= 0:
+                return web.json_response(
+                    {"error": "timeout must be a positive finite number"}, status=400
+                )
         try:
             result = await asyncio.to_thread(
                 mcp_servers.call_tool, name, tool, arguments, timeout=timeout
