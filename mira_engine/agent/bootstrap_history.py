@@ -57,6 +57,7 @@ SHIPPED_TEMPLATE_DIGESTS: dict[str, frozenset[str]] = {
         "58e333d05b570fe2",
         "81c83707aa9a0ebb",
         "a4c1d12a4d66f585",
+        "d4e61954425ca7b5",
     }),
     "SOUL.md": frozenset({
         "0a52e844770a7d66",

@@ -64,6 +64,7 @@ from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
+from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -520,6 +521,7 @@ class BaseAgentLoop:
         self.tools.register(WorkflowCompletionTool())
         self.tools.register(WorkflowExperimentTool())
         self.tools.register(SpawnTool(manager=self.subagents))
+        self.tools.register(WaitSubagentsTool(manager=self.subagents))
         self.tools.register(ConsultRoleTool(manager=self.subagents))
         if self.cron_service:
             cron_tool = CronTool(self.cron_service)
@@ -725,7 +727,7 @@ class BaseAgentLoop:
                 if hasattr(exec_tool, "set_default_cwd"):
                     exec_tool.set_default_cwd(chat_dir)
 
-        for name in ("message", "spawn", "cron"):
+        for name in ("message", "spawn", "wait_subagents", "cron"):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
@@ -1683,6 +1685,9 @@ class BaseAgentLoop:
                                 else ("cli", msg.chat_id))
             logger.info("Processing system message from {}", msg.sender_id)
             meta = msg.metadata or {}
+            if (task_id := meta.get("subagent_task_id")) and self.subagents.is_collected(task_id):
+                # The coordinator already got this result from wait_subagents.
+                return None
             project_ref = self._project_ref_from_metadata(meta)
             chat_dir = None if project_ref else self._chat_dir_from_metadata(meta)
             raw_key = f"{channel}:{chat_id}"

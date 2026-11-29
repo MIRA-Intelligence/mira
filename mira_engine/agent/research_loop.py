@@ -1226,6 +1226,9 @@ class ResearchAgentLoop(BaseAgentLoop):
                                 else ("cli", msg.chat_id))
             logger.info("Processing system message from {}", msg.sender_id)
             meta = msg.metadata or {}
+            if (task_id := meta.get("subagent_task_id")) and self.subagents.is_collected(task_id):
+                # The coordinator already got this result from wait_subagents.
+                return None
             project_ref = self._project_ref_from_metadata(meta)
             raw_key = f"{channel}:{chat_id}"
             key = self._scoped_session_key(project_ref, raw_key)
