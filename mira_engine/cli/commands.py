@@ -1627,6 +1627,7 @@ def gateway(
             timezone=next_tz,
             channels_config=next_config.channels,
             context_window_tokens=next_config.agents.defaults.context_window_tokens,
+            mcp_servers=next_config.tools.mcp_servers,
         )
 
         heartbeat.provider = next_provider

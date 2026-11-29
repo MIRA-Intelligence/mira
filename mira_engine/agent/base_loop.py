@@ -304,6 +304,7 @@ class BaseAgentLoop:
         context_window_tokens: int | None = None,
         temperature: float | None | object = _KEEP,
         auto_max_rounds: int | None = None,
+        mcp_servers: dict | None = None,
     ) -> None:
         """Apply UI-saved runtime config to the live agent loop.
 
@@ -337,6 +338,7 @@ class BaseAgentLoop:
                 timezone=timezone,
                 channels_config=channels_config,
                 context_window_tokens=context_window_tokens,
+                mcp_servers=mcp_servers,
             )
 
         idle = not self._processing_lock.locked() and (
@@ -405,6 +407,7 @@ class BaseAgentLoop:
         timezone: str | None,
         channels_config: ChannelsConfig | None,
         context_window_tokens: int | None,
+        mcp_servers: dict | None = None,
     ) -> None:
         """Replace provider, workspace, tools and MCP connections (caller holds the lock)."""
         next_workspace = workspace.expanduser()
@@ -417,6 +420,12 @@ class BaseAgentLoop:
                 self._mcp_stack = None
                 self._mcp_connected = False
                 self._mcp_connecting = False
+        if mcp_servers is not None:
+            from mira_engine.agent.tools.mcp import reset_mcp_status
+
+            # The new servers connect lazily on the next turn.
+            self._mcp_servers = mcp_servers
+            reset_mcp_status()
 
         self.provider = provider
         self.model = model or provider.get_default_model()
