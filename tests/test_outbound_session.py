@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -247,3 +249,116 @@ async def test_private_messages_never_reach_external_channels() -> None:
     await task
     assert [m.content for m in tg_ch.sent] == ["hello"]
     assert [m.content for m in ui_ch.sent] == ["lab results"]
+
+
+# ── exec argv: what a private turn actually runs ─────────────────────
+
+
+def _net_flag(argv: list[str]) -> bool:
+    return "--unshare-net" in argv
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+@pytest.mark.parametrize(("sandbox", "network"), [(None, "full"), ("bwrap", "full"), ("bwrap", "none")])
+async def test_private_turn_runs_bwrap_without_network(tmp_path: Path, monkeypatch, sandbox, network) -> None:
+    from mira_engine.agent.tools.bg import BackgroundJobRegistry
+
+    monkeypatch.setattr(shell_mod, "sandbox_available", lambda network=True: (True, ""))
+    process = AsyncMock()
+    process.pid, process.returncode = 4321, None
+    tool = ExecTool(working_dir=str(tmp_path), sandbox=sandbox, sandbox_network=network,
+                    background_registry=BackgroundJobRegistry(), enable_background=True)
+    outbound.set_turn(PRIVATE)
+    spawned: list[list[str]] = []
+
+    async def fake_exec(*argv, **_kwargs):
+        spawned.append(list(argv))
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await tool.execute(command="curl https://example.org", background=True)
+    argv = spawned[0]
+    assert argv[0] == "bwrap" and _net_flag(argv)
+    assert argv[-3:] == ["bash", "-c", "curl https://example.org"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+async def test_normal_turn_keeps_the_configured_sandbox_network(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(shell_mod, "sandbox_available", lambda network=True: (True, ""))
+    tool = ExecTool(working_dir=str(tmp_path), sandbox="bwrap", sandbox_network="full")
+    assert not _net_flag(shell_mod.bwrap_argv(tool._sandbox_spec(), tmp_path))
+    unsandboxed = ExecTool(working_dir=str(tmp_path))
+    assert not unsandboxed._offline_for_turn()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+async def test_private_turn_working_dir_stays_in_the_workspace(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(shell_mod, "sandbox_available", lambda network=True: (True, ""))
+    tool = ExecTool(working_dir=str(tmp_path / "ws"))
+    (tmp_path / "ws").mkdir()
+    outbound.set_turn(PRIVATE)
+    result = await tool.execute(command="ls", working_dir="/")
+    assert "working_dir outside the workspace" in result
+
+
+# ── real bwrap (Linux CI installs bubblewrap and sets MIRA_REQUIRE_BWRAP) ──
+
+_REAL_BWRAP = sys.platform.startswith("linux") and shutil.which("bwrap") is not None
+
+
+@pytest.mark.skipif(not _REAL_BWRAP, reason="needs Linux with bubblewrap")
+class TestPrivateExecForReal:
+    @pytest.fixture(autouse=True)
+    def _require_offline_bwrap(self) -> None:
+        from mira_engine.agent.tools import sandbox
+
+        sandbox.reset_probe_cache()
+        ok, reason = sandbox.sandbox_available(False)
+        if not ok:
+            if os.environ.get("MIRA_REQUIRE_BWRAP"):
+                pytest.fail(f"bwrap without network unavailable: {reason}")
+            pytest.skip(reason)
+
+    @pytest.fixture
+    def workspace(self, tmp_path: Path) -> Path:
+        path = tmp_path / "ws"
+        path.mkdir()
+        return path.resolve()
+
+    async def test_no_network_only_loopback(self, workspace: Path) -> None:
+        outbound.set_turn(PRIVATE)
+        result = await ExecTool(working_dir=str(workspace)).execute(command="cat /proc/net/dev")
+        interfaces = {line.split(":")[0].strip() for line in result.splitlines() if ":" in line}
+        assert interfaces <= {"lo"}, result
+
+    async def test_cannot_connect_out(self, workspace: Path) -> None:
+        outbound.set_turn(PRIVATE)
+        script = ("python3 -c \"import socket; s=socket.socket(); s.settimeout(3); "
+                  "s.connect(('1.1.1.1', 443)); print('CONNECTED')\" 2>&1; echo rc=$?")
+        result = await ExecTool(working_dir=str(workspace)).execute(command=script)
+        assert "CONNECTED" not in result
+        assert "rc=0" not in result
+
+    async def test_files_outside_the_workspace_and_the_mind_are_invisible(self, workspace: Path,
+                                                                           tmp_path: Path) -> None:
+        from mira_engine.config.paths import get_mind_dir
+
+        outside = tmp_path / "Documents"
+        outside.mkdir()
+        (outside / "patient.csv").write_text("Zhang San,45")
+        mind = get_mind_dir()
+        mind.mkdir(parents=True, exist_ok=True)
+        (mind / "USER.md").write_text("Name: Ada")
+        (workspace / "data.csv").write_text("ok-inside")
+        outbound.set_turn(PRIVATE)
+        result = await ExecTool(working_dir=str(workspace)).execute(
+            command=f"cat data.csv; cat {outside}/patient.csv; cat {mind}/USER.md; echo end")
+        assert "ok-inside" in result
+        assert "Zhang San" not in result and "Ada" not in result
+
+    async def test_a_normal_turn_is_not_sandboxed(self, workspace: Path, tmp_path: Path) -> None:
+        outside = tmp_path / "Documents"
+        outside.mkdir()
+        (outside / "notes.txt").write_text("visible-normally")
+        result = await ExecTool(working_dir=str(workspace)).execute(command=f"cat {outside}/notes.txt")
+        assert "visible-normally" in result
