@@ -1,5 +1,8 @@
 """Tests for enhanced filesystem tools: ReadFileTool, EditFileTool, ListDirTool."""
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from mira_engine.agent.tools.filesystem import (
@@ -468,3 +471,30 @@ class TestEngineOwnedFiles:
         out = await WriteFileTool(workspace=workspace).execute(path="notes.md", content="ok")
         assert not out.startswith("Error")
         assert (workspace / "notes.md").read_text(encoding="utf-8") == "ok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["organization.json", "workspace.json", "community_approvals.jsonl",
+                                      "config-router.json", "bin/mira", ".config/litellm/token"])
+    async def test_engine_state_and_launcher_are_refused(self, tmp_path, mira_home, name):
+        from mira_engine.agent.tools.filesystem import WriteFileTool
+
+        out = await WriteFileTool(workspace=tmp_path).execute(path=str(mira_home / name), content="x")
+        assert out.startswith("Error") and "configuration" in out
+
+    @pytest.mark.asyncio
+    async def test_other_files_in_mira_home_stay_writable(self, mira_home):
+        # A workspace configured as MIRA_HOME itself keeps its own files.
+        from mira_engine.agent.tools.filesystem import WriteFileTool
+
+        out = await WriteFileTool(workspace=mira_home).execute(path="analysis.md", content="ok")
+        assert not out.startswith("Error"), out
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.platform != "darwin", reason="case-insensitive APFS")
+    async def test_case_variants_are_refused_on_macos(self, tmp_path, mira_home):
+        from mira_engine.agent.tools.filesystem import WriteFileTool
+
+        variant = Path(str(mira_home).upper()) / "CONFIG.JSON"
+        out = await WriteFileTool(workspace=tmp_path).execute(path=str(variant), content="{}")
+        assert out.startswith("Error")
+        assert "bwrap" in (mira_home / "config.json").read_text(encoding="utf-8")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import mimetypes
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -22,11 +23,21 @@ from mira_engine.utils.helpers import build_image_content_blocks, detect_image_m
 
 
 def _is_under(path: Path, directory: Path) -> bool:
+    directory = directory.resolve()
+    if sys.platform == "darwin":
+        # APFS is case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
+        inner, outer = str(path).casefold(), str(directory).casefold()
+        return inner == outer or inner.startswith(outer.rstrip("/") + "/")
     try:
-        path.relative_to(directory.resolve())
+        path.relative_to(directory)
         return True
     except ValueError:
         return False
+
+
+# Files directly in MIRA_HOME that hold engine state. Other files there (a
+# workspace that is MIRA_HOME itself) stay writable.
+_ENGINE_ROOT_FILES = ("organization.json", "workspace.json")
 
 
 def _is_engine_owned(path: Path) -> bool:
@@ -37,9 +48,15 @@ def _is_engine_owned(path: Path) -> bool:
     the tools are not restricted to the workspace.
     """
     home = get_home_dir().expanduser().resolve()
-    if path.parent == home or path == get_config_path().expanduser().resolve():
-        return True  # config.json, its backups, organization/workspace state, approval ledgers
-    owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config")
+    if _is_under(path, get_config_path().expanduser()):
+        return True
+    if _is_under(path.parent, home) and _is_under(home, path.parent):  # directly in MIRA_HOME
+        name = path.name.casefold()
+        # config.json and its backups, organization/workspace state, approval ledgers
+        if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
+            return True
+    # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers.
+    owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin")
     return any(_is_under(path, directory) for directory in owned)
 
 
