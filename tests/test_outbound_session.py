@@ -362,3 +362,31 @@ class TestPrivateExecForReal:
         (outside / "notes.txt").write_text("visible-normally")
         result = await ExecTool(working_dir=str(workspace)).execute(command=f"cat {outside}/notes.txt")
         assert "visible-normally" in result
+
+
+# ── the lock comes back to the UI on turn_finished ───────────────────
+
+
+async def test_turn_finished_carries_the_session_privacy(tmp_path: Path) -> None:
+    loop = _make_real_loop(tmp_path)
+
+    async def fake_run(messages, model_runtime, **_kwargs):
+        return "done", [], messages + [{"role": "assistant", "content": "done"}]
+
+    loop._run_agent_loop = fake_run
+    await loop._dispatch(InboundMessage(channel="ui", sender_id="u", chat_id="c9", content="hi",
+                                        metadata={"sensitivity": "sensitive"}))
+    events = []
+    while loop.bus.outbound_size:
+        events.append(await loop.bus.consume_outbound())
+    finished = [e for e in events if e.metadata.get("_turn_event") == "finished"]
+    assert finished and finished[0].metadata["sensitivity"] == "sensitive"
+
+
+async def test_ui_forwards_privacy_on_turn_finished(ui_channel) -> None:  # noqa: F811
+    ws = MagicMock(closed=False, send_json=AsyncMock())
+    ui_channel._clients["chat-p"] = ws
+    ui_channel._turn_event_sockets.add(ws)
+    await ui_channel.send(OutboundMessage(channel="ui", chat_id="chat-p", content="", metadata={
+        "_turn_event": "finished", "turn_id": "t1", "sensitivity": "sensitive"}))
+    assert ws.send_json.call_args.args[0]["metadata"]["sensitivity"] == "sensitive"

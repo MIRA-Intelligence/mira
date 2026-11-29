@@ -3058,6 +3058,8 @@ class UiChannel(BaseChannel):
             "turn_id": turn_id,
             **({"workflow_run_id": run_id} if run_id else {}),
             **({"stop_reason": metadata["stop_reason"]} if metadata.get("stop_reason") else {}),
+            # Lets a client restore a private session's lock after a reload.
+            **({"sensitivity": metadata["sensitivity"]} if metadata.get("sensitivity") else {}),
         }
         ws = self._clients.get(msg.chat_id)
         if ws is not None and not ws.closed and ws in self._turn_event_sockets:
