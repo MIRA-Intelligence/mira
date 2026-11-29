@@ -360,3 +360,9 @@ async def test_a_prepared_call_is_gated_too(tmp_path: Path) -> None:
     result, _event, _error = await AgentRunner(MagicMock())._run_tool(
         spec, ToolCallRequest(id="1", name="web_fetch", arguments={}), {})
     assert sent == [] and "blocked" in str(result)
+
+
+def test_a_refused_private_background_command_is_not_asked_first(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(shell_mod, "sandbox_available", lambda network=True: (False, "no bwrap"))
+    outbound.set_turn(_private(tmp_path))
+    assert ExecTool(working_dir=str(tmp_path)).outbound_request({"command": "sleep 1", "background": True}) is None

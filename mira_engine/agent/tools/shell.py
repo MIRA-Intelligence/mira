@@ -381,6 +381,8 @@ class ExecTool(Tool):
     def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
         if self._offline_for_turn():
             return None
+        if params.get("background") and outbound.get_turn().sensitive:
+            return None  # execute() refuses it without the offline sandbox: do not ask first
         if self.sandbox == "bwrap" and self._sandbox_network_off():
             return None
         return outbound.OutboundRequest(tool=self.name, kind="network", target="shell command",
