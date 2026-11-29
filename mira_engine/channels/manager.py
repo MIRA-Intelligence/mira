@@ -274,6 +274,12 @@ class ChannelManager:
                     elif not msg.metadata.get("_tool_hint") and not self.config.channels.send_progress:
                         continue
 
+                if msg.channel != "ui" and msg.metadata.get("sensitivity") == "sensitive":
+                    # A private session talks only to Mira's own window; a reply
+                    # or scheduled delivery bound elsewhere is dropped here.
+                    logger.warning("Dropped a private session's message to channel {}", msg.channel)
+                    continue
+
                 if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
                     msg, extra_pending = self._coalesce_stream_deltas(msg)
                     pending.extend(extra_pending)

@@ -42,6 +42,7 @@ class CronPayload:
     to: str | None = None  # e.g. phone number
     project_id: str | None = None
     project_dir: str | None = None
+    sensitivity: str = "normal"  # "sensitive": made in a private session, whose rules it keeps
 
 
 @dataclass

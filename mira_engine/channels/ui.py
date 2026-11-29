@@ -94,6 +94,8 @@ from mira_engine.security.host_policy import (
     PolicyLockedError,
     load_host_policy,
 )
+from mira_engine.security.outbound import SENSITIVE, TurnScope, mark_private, normalize_sensitivity
+from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
     get_task_plan_contract,
@@ -1494,7 +1496,17 @@ class UiChannel(BaseChannel):
             self._app.router.add_put("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
         return self._app
 
+    async def _send_outbound_confirm(self, turn: TurnScope, frame: dict[str, Any]) -> bool:
+        """Show an outbound confirmation in the session's window; False if none is open."""
+        ws = self._clients.get(turn.chat_id) if turn.channel == self.name else None
+        if ws is None or ws.closed:
+            return False
+        # Sent directly, not through send(): it is not part of the chat history.
+        await ws.send_json({"type": "outbound_confirm_request", "session_id": turn.chat_id, "content": "", **frame})
+        return True
+
     async def start(self) -> None:
+        outbound_broker.set_sender(self._send_outbound_confirm)
         self._free_port_from_stale_engine()
         self._build_app()
         if _knowledge_config().enabled:
@@ -1527,6 +1539,9 @@ class UiChannel(BaseChannel):
 
     async def stop(self) -> None:
         self._running = False
+        if outbound_broker.sender_is(self._send_outbound_confirm):
+            outbound_broker.set_sender(None)
+            outbound_broker.cancel_all()
 
         # Stop accepting connections first, then tell clients the engine is going away.
         if self._site:
@@ -1626,6 +1641,8 @@ class UiChannel(BaseChannel):
                 "Auto mode: the user did not answer the form in time, so the recommended "
                 "choice was selected on their behalf. Treat it as their answer and continue."
             ),
+            # Started by a timer because nobody answered: nobody can confirm either.
+            "_unattended": True,
         }
         policy = _normalize_automation_policy(meta.get("automation_policy"))
         if policy:
@@ -1684,7 +1701,7 @@ class UiChannel(BaseChannel):
     # Inbound metadata is echoed on every outbound frame. These keys are
     # engine-internal prompt material (the UI instructions blob alone is
     # ~18 KB) and must not ride along on each token or into the session log.
-    _WIRE_METADATA_DROP: frozenset[str] = frozenset({"_ui_system_instructions"})
+    _WIRE_METADATA_DROP: frozenset[str] = frozenset({"_ui_system_instructions", "_unattended"})
 
     @classmethod
     def _wire_metadata(cls, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -2190,8 +2207,20 @@ class UiChannel(BaseChannel):
                 data["request_id"] = correlation_id(data.get("request_id"))
                 emit_event("websocket.received", connection_id=connection_id,
                            request_id=data["request_id"], operation=msg_type if isinstance(msg_type, str) and msg_type in {
-                               "stop", "skill_fallback_response", "message", "user_input", "chat", "bind", "plan_decision", "plan_answers",
+                               "stop", "skill_fallback_response", "message", "user_input", "chat", "bind", "plan_decision", "plan_answer",
+                               "set_mode", "outbound_confirm_response",
                            } else "unknown")
+
+                if msg_type == "outbound_confirm_response":
+                    # Answered here, not as a turn: the turn that asked is still
+                    # running and holds the loop.
+                    confirmation_id = data.get("confirmation_id")
+                    answered_for = data.get("session_id")
+                    if (isinstance(confirmation_id, str) and isinstance(answered_for, str)
+                            and self._clients.get(answered_for) is ws):
+                        outbound_broker.resolve(confirmation_id, data.get("decision") == "allow",
+                                                chat_id=answered_for)
+                    continue
 
                 if msg_type == "stop":
                     session_id = data.get("session_id", session_id)
@@ -2464,6 +2493,7 @@ class UiChannel(BaseChannel):
                                 meta.get("contract_version")
                             ),
                             "has_automation_policy": bool(effective_policy),
+                            "sensitive": normalize_sensitivity(data.get("sensitivity")) == SENSITIVE,
                             "goal_count": len(effective_policy.get("goals", [])) if effective_policy else 0,
                             "allow_result_write": allow_result_write,
                             "content_preview": self._preview(content),
@@ -2509,6 +2539,9 @@ class UiChannel(BaseChannel):
                     if isinstance(data.get("selected_kb_ids"), list):
                         # An explicit choice (even empty) overrides the project's bases.
                         metadata["selected_kb_ids"] = clean_kb_ids(data["selected_kb_ids"])
+                    if normalize_sensitivity(data.get("sensitivity")) == SENSITIVE:
+                        # Only ever raised: the engine keeps a private session private.
+                        metadata["sensitivity"] = SENSITIVE
                     if project_dir is not None:
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
@@ -2756,6 +2789,10 @@ class UiChannel(BaseChannel):
                     project_dir_path = self._resolve_project_dir(session_id)
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
+                    # A window opened while a turn waits for an answer gets the question too.
+                    for frame in outbound_broker.pending_frames(self.name, session_id):
+                        await ws.send_json({"type": "outbound_confirm_request", "session_id": session_id,
+                                            "content": "", **frame})
                     self._audit(
                         source="ui",
                         action="ws_bind_received",
@@ -2771,6 +2808,7 @@ class UiChannel(BaseChannel):
             if session_id and self._clients.get(session_id) is ws:
                 del self._clients[session_id]
                 self._client_project_dirs.pop(session_id, None)
+                outbound_broker.cancel_chat(self.name, session_id)
                 logger.info("WebSocket client disconnected: {}", session_id)
 
         return ws
@@ -3027,6 +3065,8 @@ class UiChannel(BaseChannel):
             "turn_id": turn_id,
             **({"workflow_run_id": run_id} if run_id else {}),
             **({"stop_reason": metadata["stop_reason"]} if metadata.get("stop_reason") else {}),
+            # Lets a client restore a private session's lock after a reload.
+            **({"sensitivity": metadata["sensitivity"]} if metadata.get("sensitivity") else {}),
         }
         ws = self._clients.get(msg.chat_id)
         if ws is not None and not ws.closed and ws in self._turn_event_sockets:
@@ -4048,22 +4088,27 @@ class UiChannel(BaseChannel):
         has_agent_profile = "agent_profile" in body
         has_contract_version = "contract_version" in body
         has_automation_policy = "automation_policy" in body
+        has_sensitivity = "sensitivity" in body
         if not any((
             has_display_name,
             has_run_mode,
             has_agent_profile,
             has_contract_version,
             has_automation_policy,
+            has_sensitivity,
         )):
             return web.json_response(
                 {
                     "error": (
                         "at least one of display_name/run_mode/agent_profile/"
-                        "contract_version/automation_policy is required"
+                        "contract_version/automation_policy/sensitivity is required"
                     )
                 },
                 status=400,
             )
+        if has_sensitivity and body.get("sensitivity") != SENSITIVE:
+            # A private project stays private; there is no way back.
+            return web.json_response({"error": "sensitivity can only be set to \"sensitive\""}, status=400)
 
         display_name = body.get("display_name")
         if has_display_name and not isinstance(display_name, str):
@@ -4104,6 +4149,9 @@ class UiChannel(BaseChannel):
             meta["contract_version"] = _normalize_contract_version(contract_version)
         if has_automation_policy:
             meta["automation_policy"] = _normalize_automation_policy(automation_policy)
+        if has_sensitivity:
+            meta["sensitivity"] = SENSITIVE
+            mark_private(project_dir=project_dir)  # the engine's own record; project.json is the agent's to edit
         meta["updated_at"] = f"{datetime.utcnow().isoformat()}Z"
         self._write_project_meta(project_dir, meta)
 

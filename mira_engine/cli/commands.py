@@ -1443,6 +1443,9 @@ def gateway(
     cron_store_path = _workspace_cron_store(config)
     cron = CronService(cron_store_path)
 
+    from mira_engine.security import outbound
+
+    outbound.configure(config.tools.outbound)
     # Create agent with cron service
     agent = AgentLoop(
         bus=bus,
@@ -1500,6 +1503,10 @@ def gateway(
                 for key, value in {
                     "project_id": job.payload.project_id,
                     "project_dir": job.payload.project_dir,
+                    # Also covers jobs made before their project became private.
+                    "sensitivity": "sensitive" if job.payload.sensitivity == "sensitive" or (
+                        job.payload.project_dir and outbound.is_marked(project_dir=job.payload.project_dir)
+                    ) else None,
                 }.items()
                 if value
             }
@@ -1508,7 +1515,7 @@ def gateway(
                 session_key=f"cron:{job.id}",
                 channel=job.payload.channel or "cli",
                 chat_id=job.payload.to or "direct",
-                metadata=metadata,
+                metadata={**metadata, "_unattended": True},
             )
             response = _as_text_response(response)
         finally:
@@ -1607,6 +1614,7 @@ def gateway(
         next_tz = next_config.agents.defaults.timezone
         next_workspace = projects_root.expanduser()
 
+        outbound.configure(next_config.tools.outbound)
         await agent.reconfigure_runtime(
             provider=next_provider,
             model=next_config.agents.defaults.primary_model,

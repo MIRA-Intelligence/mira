@@ -7,6 +7,7 @@ from typing import Any
 from mira_engine.agent.tools.base import UNSET, Tool, turn_value
 from mira_engine.cron.service import CronService
 from mira_engine.cron.types import DREAM_JOB_ID, CronSchedule
+from mira_engine.security import outbound
 
 
 class CronTool(Tool):
@@ -184,6 +185,7 @@ class CronTool(Tool):
             project_id=project_id,
             project_dir=project_dir,
             delete_after_run=delete_after,
+            sensitivity=outbound.get_turn().sensitivity,
         )
         return f"Created job '{job.name}' (id: {job.id})"
 

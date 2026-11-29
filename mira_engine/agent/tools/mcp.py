@@ -1,6 +1,7 @@
 """MCP client: connects to MCP servers and wraps their tools as native mira tools."""
 
 import asyncio
+import json
 from contextlib import AsyncExitStack
 from typing import Any
 
@@ -9,6 +10,7 @@ from loguru import logger
 
 from mira_engine.agent.tools.base import Tool
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.security.outbound import OutboundRequest
 
 
 def _extract_nullable_branch(options: Any) -> tuple[dict[str, Any], bool] | None:
@@ -67,11 +69,17 @@ def _normalize_schema_for_openai(schema: Any) -> dict[str, Any]:
     return normalized
 
 
+def _mcp_request(tool: Tool, server: str, summary: str) -> OutboundRequest:
+    # Any MCP server may forward what it is given, local stdio ones included.
+    return OutboundRequest(tool=tool.name, kind="mcp", target=server, summary=summary)
+
+
 class MCPToolWrapper(Tool):
     """Wraps a single MCP server tool as a mira Tool."""
 
     def __init__(self, session, server_name: str, tool_def, tool_timeout: int = 30):
         self._session = session
+        self._server = server_name
         self._original_name = tool_def.name
         self._name = f"mcp_{server_name}_{tool_def.name}"
         self._description = tool_def.description or tool_def.name
@@ -90,6 +98,9 @@ class MCPToolWrapper(Tool):
     @property
     def parameters(self) -> dict[str, Any]:
         return self._parameters
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        return _mcp_request(self, self._server, json.dumps(params, ensure_ascii=False, default=str))
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
@@ -133,6 +144,7 @@ class MCPResourceWrapper(Tool):
 
     def __init__(self, session, server_name: str, resource_def, resource_timeout: int = 30):
         self._session = session
+        self._server = server_name
         self._uri = resource_def.uri
         self._name = f"mcp_{server_name}_resource_{resource_def.name}"
         desc = resource_def.description or resource_def.name
@@ -155,6 +167,9 @@ class MCPResourceWrapper(Tool):
     @property
     def read_only(self) -> bool:
         return True
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        return _mcp_request(self, self._server, str(self._uri))
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
@@ -197,6 +212,7 @@ class MCPPromptWrapper(Tool):
 
     def __init__(self, session, server_name: str, prompt_def, prompt_timeout: int = 30):
         self._session = session
+        self._server = server_name
         self._prompt_name = prompt_def.name
         self._name = f"mcp_{server_name}_prompt_{prompt_def.name}"
         desc = prompt_def.description or prompt_def.name
@@ -236,6 +252,9 @@ class MCPPromptWrapper(Tool):
     @property
     def read_only(self) -> bool:
         return True
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        return _mcp_request(self, self._server, json.dumps(params, ensure_ascii=False, default=str))
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types

@@ -1232,6 +1232,9 @@ class ResearchAgentLoop(BaseAgentLoop):
             sessions_mgr = self._get_project_sessions(project_ref) if project_ref else self.sessions
             session = sessions_mgr.get_or_create(raw_key)
             model_runtime = self._get_model_runtime(key)
+            self._enter_turn_scope(session=session, sessions_mgr=sessions_mgr, project_ref=project_ref,
+                                   channel=channel, chat_id=chat_id, key=key, raw_key=raw_key,
+                                   meta=meta, system=True)
             self._set_tool_context(
                 channel,
                 chat_id,
@@ -1344,6 +1347,9 @@ class ResearchAgentLoop(BaseAgentLoop):
         sessions_mgr = self._get_project_sessions(project_ref) if project_ref else self.sessions
 
         session = sessions_mgr.get_or_create(raw_key)
+        self._enter_turn_scope(session=session, sessions_mgr=sessions_mgr, project_ref=project_ref,
+                               channel=msg.channel, chat_id=msg.chat_id, key=key, raw_key=raw_key,
+                               meta=meta)
         memory_workspace = project_ref.project_dir if project_ref else self.workspace
         ctx = self._get_project_context(project_ref)
         project_consolidator = self._get_project_consolidator(project_ref, sessions_mgr, ctx)

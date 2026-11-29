@@ -38,7 +38,10 @@ from mira_engine.config.paths import get_media_dir
 
 BWRAP = "bwrap"
 _SYSTEM_READ_ONLY = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
-                     "/nix", "/run/systemd/resolve")
+                     "/nix")
+# Holds systemd-resolved's socket, which answers lookups (a DNS side channel)
+# even without a network; only mounted when the sandbox has network.
+_RESOLVER = "/run/systemd/resolve"
 _GPU_DEVICES = ("/dev/nvidia*", "/dev/dri")
 _PROBE_RETRY_S = 60.0
 
@@ -95,6 +98,10 @@ class SandboxSpec:
     read_only: tuple[Path, ...] = ()
     read_write: tuple[Path, ...] = ()
     extra_read_only: tuple[Path, ...] = field(default=())  # e.g. skills, the uv binary
+    # A private session's command: its own home, read-only uv dirs, and
+    # ``protect`` (engine state inside the workspace) mounted read-only.
+    private: bool = False
+    protect: tuple[Path, ...] = field(default=())
 
     @classmethod
     def build(
@@ -127,8 +134,10 @@ class SandboxSpec:
         )
 
 
-def _sandbox_home(mira_home: Path) -> Path:
-    path = mira_home / "sandbox" / "home"
+def _sandbox_home(mira_home: Path, private: bool = False) -> Path:
+    # Private sessions get their own: what they leave there must not run in a
+    # later sandbox that has network.
+    path = mira_home / "sandbox" / ("home-private" if private else "home")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
@@ -146,14 +155,14 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
             "--unshare-uts", "--unshare-cgroup-try"]
     if not spec.network:
         args.append("--unshare-net")
-    for path in _SYSTEM_READ_ONLY:
+    for path in (*_SYSTEM_READ_ONLY, *((_RESOLVER,) if spec.network else ())):
         args += ["--ro-bind-try", path, path]
     args += ["--proc", "/proc", "--dev", "/dev", "--ro-bind-try", "/sys", "/sys"]
     for pattern in _GPU_DEVICES:
         for device in sorted(glob.glob(pattern)):
             args += ["--dev-bind-try", device, device]
     args += ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
-    args += ["--bind", str(_sandbox_home(mira_home)), str(home)]
+    args += ["--bind", str(_sandbox_home(mira_home, spec.private)), str(home)]
     for path in spec.read_only:
         args += ["--ro-bind-try", str(path), str(path)]
     for path in spec.read_write:
@@ -176,8 +185,10 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
     args += mask_mira_home(only_inside=False)
     for path in _uv_dirs(home):
         if path.is_dir():
-            args += ["--bind", str(path), str(path)]
+            args += ["--ro-bind" if spec.private else "--bind", str(path), str(path)]
     args += ["--bind", str(workspace), str(workspace)]
+    for path in spec.protect:
+        args += ["--ro-bind-try", str(path), str(path)]
     if _inside(mira_home, workspace):
         # A workspace that contains the Mira home (e.g. the home directory).
         args += mask_mira_home(only_inside=True)

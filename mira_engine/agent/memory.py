@@ -16,6 +16,8 @@ from mira_engine.agent.runner import AgentRunner, AgentRunSpec
 from mira_engine.agent.skill_turn import invoked_skills_metadata
 from mira_engine.agent.token_usage import record_token_usage
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.security import outbound
+from mira_engine.security.outbound import private_mind_dir
 from mira_engine.utils.gitstore import GitStore
 from mira_engine.utils.helpers import (
     ensure_dir,
@@ -301,6 +303,14 @@ class MemoryStore:
     def append_history(self, entry: str) -> int:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M")
         cleaned = strip_think(entry.rstrip()) or entry.rstrip()
+        if outbound.get_turn().sensitive:
+            # A private session's story never reaches the shared mind, which
+            # every normal session reads (and Dream folds into USER/MEMORY.md).
+            # Its own project keeps it; a private chat's goes to MIRA_HOME/private.
+            if self.is_project:
+                return self._append_entry(self.history_jsonl_file, self._dream_cursor_file, ts, cleaned)
+            private = private_mind_dir()
+            return self._append_entry(private / "history.jsonl", private / ".dream_cursor", ts, cleaned)
         cursor = self._append_entry(self.history_jsonl_file, self._dream_cursor_file, ts, cleaned)
         if self.is_project and not cleaned.startswith("[RAW]"):
             # Dream reads only the mind's history; give it the project's story too.

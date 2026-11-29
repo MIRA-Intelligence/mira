@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -30,6 +30,7 @@ from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
 from mira_engine.config.schema import ExecToolConfig
 from mira_engine.providers.base import LLMProvider
+from mira_engine.security import outbound
 
 # ``team`` profile role definitions. Each role gets its own focused prompt,
 # sampling settings, and tool allowlist. ``allowed_tools = None`` means the
@@ -284,18 +285,24 @@ class SubagentManager:
         run_workspace = workspace or self.workspace
 
         runtime_key = session_key or f"subagent:{task_id}"
-        bg_task = asyncio.create_task(
-            self._run_subagent(
-                task_id,
-                task,
-                display_label,
-                origin,
-                self._get_runtime(runtime_key),
-                workspace=run_workspace,
-                project_id=project_id,
-                role=role,
+        # The task copies the session's outbound scope but runs after the turn
+        # ends, when nobody is there to confirm what it sends.
+        scope_token = outbound.current_turn.set(replace(outbound.get_turn(), attended=False))
+        try:
+            bg_task = asyncio.create_task(
+                self._run_subagent(
+                    task_id,
+                    task,
+                    display_label,
+                    origin,
+                    self._get_runtime(runtime_key),
+                    workspace=run_workspace,
+                    project_id=project_id,
+                    role=role,
+                )
             )
-        )
+        finally:
+            outbound.current_turn.reset(scope_token)
         self._running_tasks[task_id] = bg_task
         if session_key:
             self._session_tasks.setdefault(session_key, set()).add(task_id)
@@ -448,6 +455,9 @@ Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not men
                 for key, value in {
                     "project_id": project_id,
                     "project_dir": str(workspace) if workspace else None,
+                    # The report-back turn keeps the spawning session's privacy.
+                    "sensitivity": outbound.SENSITIVE if outbound.get_turn().sensitive else None,
+                    "_unattended": True,
                 }.items()
                 if value
             },

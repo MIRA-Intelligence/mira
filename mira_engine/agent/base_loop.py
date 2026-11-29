@@ -76,7 +76,9 @@ from mira_engine.modules.tools import (
     WorkflowExperimentTool,
     WorkflowInteractionTool,
 )
-from mira_engine.projects import ProjectRef
+from mira_engine.projects import PROJECT_META_DIRNAME, PROJECT_META_FILENAME, ProjectRef
+from mira_engine.security import outbound
+from mira_engine.security.outbound_confirm import broker
 from mira_engine.providers.base import LLMProvider
 from mira_engine.session.manager import Session, SessionManager
 from mira_engine.utils.helpers import normalize_citations
@@ -736,6 +738,69 @@ class BaseAgentLoop:
         if session_key and (exec_tool := self.tools.get("exec")):
             if hasattr(exec_tool, "set_session_context"):
                 exec_tool.set_session_context(session_key, message_id)
+
+    def _enter_turn_scope(
+        self,
+        *,
+        session: Session,
+        sessions_mgr: SessionManager,
+        project_ref: ProjectRef | None,
+        channel: str,
+        chat_id: str,
+        key: str,
+        raw_key: str,
+        meta: dict[str, Any],
+        system: bool = False,
+        chat_dir: Path | None = None,
+    ) -> outbound.TurnScope:
+        """Set who this turn belongs to for the outbound gate (security/outbound.py).
+
+        A session that was ever private stays private: the engine's own record
+        (MIRA_HOME/private, which agents cannot write) wins over a client that
+        forgets to send the flag and over edits to the session or project files.
+        """
+        project_dir = project_ref.project_dir if project_ref is not None else None
+        flagged = outbound.normalize_sensitivity(meta.get("sensitivity")) == outbound.SENSITIVE
+        sensitive = (
+            flagged
+            or outbound.is_marked(session_key=key, project_dir=project_dir)
+            or session.metadata.get("sensitivity") == outbound.SENSITIVE
+            or (project_ref is not None and self._project_is_sensitive(project_ref))
+        )
+        if sensitive:
+            # A private message in a project makes the whole project private:
+            # its other chats, workflow runs and scheduled jobs share its files.
+            outbound.mark_private(session_key=key, project_dir=project_dir if flagged else None)
+            if session.metadata.get("sensitivity") != outbound.SENSITIVE:
+                session.metadata["sensitivity"] = outbound.SENSITIVE
+                sessions_mgr.save(session)
+        # Nobody can confirm in scheduled runs, heartbeats or a background
+        # subagent's report-back turn.
+        attended = not (
+            system
+            or meta.get("_unattended")
+            or raw_key.startswith("cron:")
+            or raw_key == "heartbeat"
+        )
+        scope = outbound.TurnScope(
+            session_key=key,
+            channel=channel,
+            chat_id=chat_id,
+            sensitivity=outbound.SENSITIVE if sensitive else "normal",
+            attended=attended,
+            write_root=str(project_dir or chat_dir or self.workspace),
+        )
+        outbound.set_turn(scope)
+        return scope
+
+    @staticmethod
+    def _project_is_sensitive(project_ref: ProjectRef) -> bool:
+        path = project_ref.project_dir / PROJECT_META_DIRNAME / PROJECT_META_FILENAME
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(data, dict) and data.get("sensitivity") == outbound.SENSITIVE
 
     @staticmethod
     def _strip_think(text: str | None) -> str | None:
@@ -1419,6 +1484,7 @@ class BaseAgentLoop:
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
+        broker.cancel_session(scoped_key)
         sub_cancelled = await self.subagents.cancel_by_session(scoped_key)
         registry = getattr(self, "_bg_registry", None)
         background_cancelled = (
@@ -1472,6 +1538,8 @@ class BaseAgentLoop:
     ) -> None:
         metadata = dict(msg.metadata or {})
         metadata.update({"_turn_event": event, "turn_id": turn_id})
+        if (scope := outbound.current_turn.get()) is not None:
+            metadata["sensitivity"] = scope.sensitivity  # lets the UI show a private session as such
         if stop_reason is not None:
             metadata["stop_reason"] = stop_reason
         await self.bus.publish_outbound(OutboundMessage(
@@ -1691,6 +1759,9 @@ class BaseAgentLoop:
             sessions_mgr = self._get_project_sessions(project_ref) if project_ref else self.sessions
             session = sessions_mgr.get_or_create(raw_key)
             model_runtime = self._get_model_runtime(key)
+            self._enter_turn_scope(session=session, sessions_mgr=sessions_mgr, project_ref=project_ref,
+                                   channel=channel, chat_id=chat_id, key=key, raw_key=raw_key,
+                                   meta=meta, system=True, chat_dir=chat_dir)
             self._set_tool_context(
                 channel,
                 chat_id,
@@ -1727,6 +1798,9 @@ class BaseAgentLoop:
         sessions_mgr = self._get_project_sessions(project_ref) if project_ref else self.sessions
 
         session = sessions_mgr.get_or_create(raw_key)
+        self._enter_turn_scope(session=session, sessions_mgr=sessions_mgr, project_ref=project_ref,
+                               channel=msg.channel, chat_id=msg.chat_id, key=key, raw_key=raw_key,
+                               meta=meta, chat_dir=chat_dir)
         memory_workspace = project_ref.project_dir if project_ref else self.workspace
         ctx = self._get_project_context(project_ref)
         project_consolidator = self._get_project_consolidator(project_ref, sessions_mgr, ctx)
@@ -2123,6 +2197,7 @@ class BaseAgentLoop:
         with diagnostic_context(run_id=correlation_id(), session_ref=opaque_ref(session_key), channel=channel):
             emit_event("agent.direct.started")
             started = time.monotonic()
+            scope_token = outbound.current_turn.set(None)
             try:
                 await self._connect_mcp()
                 response = await self._process_message(
@@ -2138,6 +2213,7 @@ class BaseAgentLoop:
                 emit_event("agent.direct.failed", level="ERROR", exception=exc)
                 raise
             finally:
+                outbound.current_turn.reset(scope_token)
                 emit_event("agent.direct.finished",
                            duration_ms=round((time.monotonic() - started) * 1000, 2))
         if response is None:

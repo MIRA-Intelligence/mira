@@ -137,6 +137,7 @@ class CronService:
                         to=j["payload"].get("to"),
                         project_id=j["payload"].get("projectId") or j["payload"].get("project_id"),
                         project_dir=j["payload"].get("projectDir") or j["payload"].get("project_dir"),
+                        sensitivity=j["payload"].get("sensitivity") or "normal",
                     ),
                     state=CronJobState(
                         next_run_at_ms=j.get("state", {}).get("nextRunAtMs"),
@@ -202,6 +203,7 @@ class CronService:
                         "to": j.payload.to,
                         "projectId": j.payload.project_id,
                         "projectDir": j.payload.project_dir,
+                        "sensitivity": j.payload.sensitivity,
                     },
                     "state": {
                         "nextRunAtMs": j.state.next_run_at_ms,
@@ -364,6 +366,7 @@ class CronService:
         project_id: str | None = None,
         project_dir: str | None = None,
         delete_after_run: bool = False,
+        sensitivity: str = "normal",
     ) -> CronJob:
         """Add a new job."""
         store = self._load_store()
@@ -383,6 +386,7 @@ class CronService:
                 to=to,
                 project_id=project_id,
                 project_dir=project_dir,
+                sensitivity=sensitivity,
             ),
             state=CronJobState(next_run_at_ms=_compute_next_run(schedule, now)),
             created_at_ms=now,

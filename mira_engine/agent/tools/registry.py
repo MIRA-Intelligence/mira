@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from typing import Any, Awaitable, Callable
 
 from mira_engine.agent.tools.base import Tool
+from mira_engine.security import outbound
 
 
 class ToolRegistry:
@@ -103,6 +104,9 @@ class ToolRegistry:
             errors = tool.validate_params(params)
             if errors:
                 return f"Error: Invalid parameters for tool '{name}': " + "; ".join(errors) + hint
+            # Not a guard slot: nothing a ModuleRun or delegate installs replaces it.
+            if (blocked := await outbound.check(tool, params)) is not None:
+                return blocked
             result = await tool.execute(**params)
             if isinstance(result, str) and result.startswith("Error"):
                 return result + hint
