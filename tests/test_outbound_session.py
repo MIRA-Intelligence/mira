@@ -328,7 +328,10 @@ class TestPrivateExecForReal:
     async def test_no_network_only_loopback(self, workspace: Path) -> None:
         outbound.set_turn(PRIVATE)
         result = await ExecTool(working_dir=str(workspace)).execute(command="cat /proc/net/dev")
-        interfaces = {line.split(":")[0].strip() for line in result.splitlines() if ":" in line}
+        # Interface rows look like "  lo: 0 0 ..."; the tool appends "Exit code: 0".
+        rows = [line for line in result.splitlines() if ":" in line and not line.startswith("Exit code")]
+        interfaces = {line.split(":")[0].strip() for line in rows}
+        assert "lo" in interfaces, result
         assert interfaces <= {"lo"}, result
 
     async def test_cannot_connect_out(self, workspace: Path) -> None:
