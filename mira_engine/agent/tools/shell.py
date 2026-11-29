@@ -21,6 +21,7 @@ from mira_engine.agent.tools.bg import (
 )
 from mira_engine.agent.tools.sandbox import SandboxSpec, bwrap_argv, sandbox_available
 from mira_engine.config.paths import get_media_dir
+from mira_engine.security import outbound
 from mira_engine.security.network import contains_internal_url
 
 if TYPE_CHECKING:
@@ -351,7 +352,8 @@ class ExecTool(Tool):
 
     def _working_dir_error(self, working_dir: str | None) -> str | None:
         """A model-supplied working_dir must stay in the workspace when access is restricted."""
-        if not working_dir or not (self.restrict_to_workspace or self.sandbox == "bwrap"):
+        if not working_dir or not (self.restrict_to_workspace or self.sandbox == "bwrap"
+                                   or self._offline_for_turn()):
             return None
         try:
             requested = Path(working_dir).expanduser()
@@ -365,13 +367,36 @@ class ExecTool(Tool):
             return None
         return "Error: Command blocked by safety guard (working_dir outside the workspace)"
 
-    def _sandbox_spec(self) -> SandboxSpec:
+    def _offline_for_turn(self) -> bool:
+        """A private session's commands run in bwrap with no network when it can.
+
+        That holds even when no sandbox is configured: being private is the
+        user's request that nothing leaves the machine unseen.
+        """
+        if not outbound.get_turn().sensitive or _IS_WINDOWS or self.sandbox not in (None, "", "bwrap"):
+            return False
+        return sandbox_available(False)[0]
+
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        if self._offline_for_turn():
+            return None
+        if self.sandbox == "bwrap" and self._sandbox_network_off():
+            return None
+        return outbound.OutboundRequest(tool=self.name, kind="network", target="shell command",
+                                        summary=str(params.get("command", "")))
+
+    def _sandbox_network_off(self) -> bool:
+        from mira_engine.security.host_policy import load_host_policy
+
+        return self.sandbox_network == "none" or load_host_policy().network_disabled
+
+    def _sandbox_spec(self, *, offline: bool = False) -> SandboxSpec:
         from mira_engine.security.host_policy import load_host_policy
 
         policy = load_host_policy()
         return SandboxSpec.build(
             self._workspace(),
-            network="none" if policy.network_disabled else self.sandbox_network,
+            network="none" if offline or policy.network_disabled else self.sandbox_network,
             read_only_paths=[*self.sandbox_read_only_paths, *policy.read_only_paths],
             read_write_paths=list(policy.read_write_paths),
             extra_read_only=self._runtime_extra_dirs.get() or self.sandbox_extra_dirs,
@@ -413,9 +438,10 @@ class ExecTool(Tool):
                 )
 
         sandbox_spec: SandboxSpec | None = None
-        if self.sandbox == "bwrap":
+        offline = self._offline_for_turn()
+        if self.sandbox == "bwrap" or offline:
             try:
-                sandbox_spec = self._sandbox_spec()
+                sandbox_spec = self._sandbox_spec(offline=offline)
             except Exception as exc:  # noqa: BLE001 - e.g. an invalid host policy
                 return f"Error: cannot prepare the sandbox: {exc}"
             if error := self._sandbox_error(sandbox_spec):
@@ -424,7 +450,9 @@ class ExecTool(Tool):
             return f"Error: unknown sandbox backend {self.sandbox!r} (tools.exec.sandbox)"
 
         # A chat's default folder shares the workspace venv instead of getting its own.
-        venv = await self._maybe_bootstrap_venv(command, working_dir or self._workspace(), sandbox_spec)
+        # Offline, a new venv could not install anything, so only an existing one is used.
+        venv = await self._maybe_bootstrap_venv(command, working_dir or self._workspace(), sandbox_spec,
+                                                bootstrap=not offline)
         env = self._build_env()
         if venv is not None:
             self._apply_venv_to_env(env, venv)
@@ -575,7 +603,7 @@ class ExecTool(Tool):
         )
 
     async def _maybe_bootstrap_venv(
-        self, command: str, cwd: str, sandbox_spec: SandboxSpec | None = None
+        self, command: str, cwd: str, sandbox_spec: SandboxSpec | None = None, *, bootstrap: bool = True
     ) -> Path | None:
         """Lazily provision a project-local venv before running ``command``.
 
@@ -594,8 +622,8 @@ class ExecTool(Tool):
             return None
 
         async with self._venv_cache_lock:
-            if cwd in self._venv_cache:
-                return self._venv_cache[cwd]
+            if cwd in self._venv_cache or not bootstrap:
+                return self._venv_cache.get(cwd)
 
             try:
                 venv = await asyncio.to_thread(self._bootstrap_venv_sync, cwd, runtime, sandbox_spec)

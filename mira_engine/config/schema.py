@@ -664,6 +664,14 @@ class KnowledgeConfig(Base):
     max_file_kb: int = 1024  # code files larger than this are skipped
 
 
+class OutboundConfig(Base):
+    """What a private session may send off the machine (security/outbound.py)."""
+
+    mode: Literal["confirm", "strict"] = "confirm"  # "strict": private sessions send nothing
+    allowed_hosts: list[str] = Field(default_factory=list)  # web_fetch hosts allowed without asking
+    confirm_timeout_seconds: int = Field(default=120, ge=10, le=3600)  # unanswered means deny
+
+
 class ToolsConfig(Base):
     """Tools configuration."""
 
@@ -673,6 +681,7 @@ class ToolsConfig(Base):
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
     ssrf_whitelist: list[str] = Field(default_factory=list)  # CIDR ranges to exempt from SSRF blocking (e.g. ["100.64.0.0/10"] for Tailscale)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
+    outbound: OutboundConfig = Field(default_factory=OutboundConfig)
 
 
 class Config(BaseSettings):

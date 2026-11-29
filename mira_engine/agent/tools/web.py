@@ -14,10 +14,17 @@ import httpx
 from mira_engine.agent.tools.base import Tool
 from mira_engine.config.schema import WebSearchConfig
 from mira_engine.security.network import validate_resolved_url, validate_url_target
+from mira_engine.security.outbound import OutboundRequest, url_host
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36"
 MAX_REDIRECTS = 5
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
+_SEARCH_HOSTS = {
+    "brave": "api.search.brave.com",
+    "tavily": "api.tavily.com",
+    "jina": "s.jina.ai",
+    "duckduckgo": "html.duckduckgo.com",
+}
 
 
 def _strip_tags(text: str) -> str:
@@ -99,6 +106,16 @@ class WebSearchTool(Tool):
     @property
     def api_key(self) -> str:
         return self._init_api_key or self.config.api_key
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        provider = (self.config.provider or "brave").strip().lower() or "brave"
+        if provider == "searxng" and self.config.base_url:
+            host = url_host(self.config.base_url)
+        elif provider == "brave" and not self.api_key and not self._strict_brave_no_key:
+            host = _SEARCH_HOSTS["duckduckgo"]
+        else:
+            host = _SEARCH_HOSTS.get(provider, provider)
+        return OutboundRequest(tool=self.name, kind="network", target=host, summary=str(params.get("query", "")))
 
     async def execute(self, query: str, count: int | None = None, **kwargs: Any) -> str:
         provider = (self.config.provider or "brave").strip().lower()
@@ -239,6 +256,10 @@ class WebFetchTool(Tool):
     def __init__(self, max_chars: int = 50000, proxy: str | None = None):
         self.max_chars = max_chars
         self.proxy = proxy
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        url = str(params.get("url", ""))
+        return OutboundRequest(tool=self.name, kind="network", target=url_host(url) or url, summary=url)
 
     async def execute(
         self,

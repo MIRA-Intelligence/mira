@@ -6,7 +6,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    from mira_engine.security.outbound import OutboundRequest
 
 _ToolT = TypeVar("_ToolT", bound="Tool")
 
@@ -170,6 +173,14 @@ class Tool(ABC):
     @property
     def read_only(self) -> bool:
         return False
+
+    def outbound_request(self, params: dict[str, Any]) -> "OutboundRequest | None":
+        """What this call would send off the machine; ``None`` for a local call.
+
+        ``read_only`` only means "no side effects": a remote lookup is read-only
+        and still outbound. Checked by ``security.outbound`` before every call.
+        """
+        return None
 
     @property
     def concurrency_safe(self) -> bool:

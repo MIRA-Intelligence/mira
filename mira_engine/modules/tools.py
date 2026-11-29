@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 import httpx
 
 from mira_engine.agent.tools.base import Tool
+from mira_engine.security.outbound import OutboundRequest, url_host
 from mira_engine.workflows import JsonWorkflowRepository, WorkflowService
 from mira_engine.workflows.auto_decide import AUTO_DECIDE_SECONDS, auto_decides, recommended_choice
 from mira_engine.workflows.models import new_id
@@ -84,6 +85,10 @@ class PubMedSearchTool(Tool):
             "required": ["query"],
             "additionalProperties": False,
         }
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        return OutboundRequest(tool=self.name, kind="network", target=url_host(self._EUTILS),
+                               summary=str(params.get("query", "")))
 
     def set_project_context(self, project_id: str, project_dir: str) -> None:
         current = self._context.get()
