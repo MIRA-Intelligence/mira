@@ -455,6 +455,9 @@ Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not men
                 for key, value in {
                     "project_id": project_id,
                     "project_dir": str(workspace) if workspace else None,
+                    # The report-back turn keeps the spawning session's privacy.
+                    "sensitivity": outbound.SENSITIVE if outbound.get_turn().sensitive else None,
+                    "_unattended": True,
                 }.items()
                 if value
             },

@@ -26,9 +26,13 @@ class ConfirmBroker:
     def __init__(self) -> None:
         self._sender: Sender | None = None
         self._pending: dict[str, tuple[TurnScope, asyncio.Future[bool]]] = {}
+        self._frames: dict[str, dict[str, Any]] = {}
 
     def set_sender(self, sender: Sender | None) -> None:
         self._sender = sender
+
+    def sender_is(self, sender: Sender) -> bool:
+        return self._sender == sender
 
     async def ask(self, turn: TurnScope, req: OutboundRequest, timeout: float) -> bool:
         if self._sender is None:
@@ -38,6 +42,7 @@ class ConfirmBroker:
         self._pending[confirmation_id] = (turn, future)
         frame = {**req.payload(), "confirmation_id": confirmation_id,
                  "expires_at": int((time.time() + timeout) * 1000)}
+        self._frames[confirmation_id] = frame
         try:
             try:
                 delivered = await self._sender(turn, frame)
@@ -51,6 +56,7 @@ class ConfirmBroker:
             return False
         finally:
             self._pending.pop(confirmation_id, None)
+            self._frames.pop(confirmation_id, None)
 
     def resolve(self, confirmation_id: str, allow: bool, *, chat_id: str | None = None) -> bool:
         """Answer a request; ``chat_id`` must match the chat that was asked."""
@@ -61,6 +67,12 @@ class ConfirmBroker:
             return False
         entry[1].set_result(bool(allow))
         return True
+
+    def pending_frames(self, channel: str, chat_id: str) -> list[dict[str, Any]]:
+        """Open requests for a chat, to show again in a window that binds to it later."""
+        return [self._frames[cid] for cid, (turn, future) in list(self._pending.items())
+                if turn.channel == channel and turn.chat_id == chat_id and not future.done()
+                and cid in self._frames]
 
     def _deny_where(self, match: Callable[[TurnScope], bool]) -> None:
         for turn, future in list(self._pending.values()):

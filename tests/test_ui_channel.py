@@ -3798,6 +3798,8 @@ async def test_auto_decided_form_starts_the_next_turn_without_a_desktop(
     assert run.module_data["interaction"]["resolved_by"] == "auto"
     assert captured["session_key"] == f"ui:{session_id}:run:{run_id}"
     assert captured["metadata"]["workflow_run_id"] == run_id
+    # Started by a timer: nobody is there to confirm outbound actions.
+    assert captured["metadata"]["_unattended"] is True
     assert '"selection": "small"' in captured["metadata"]["_ui_system_instructions"]
     assert "Small pilot" in captured["content"]
     # An open desktop sees the notice live, the same entry its history replays.

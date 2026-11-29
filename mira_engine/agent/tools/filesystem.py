@@ -19,6 +19,7 @@ from mira_engine.agent.tools.schema import (
 )
 from mira_engine.config.loader import get_config_path, get_home_dir
 from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir
+from mira_engine.security import outbound
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
 
@@ -55,8 +56,10 @@ def _is_engine_owned(path: Path) -> bool:
         # config.json and its backups, organization/workspace state, approval ledgers
         if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
             return True
-    # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers.
-    owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin")
+    # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers;
+    # private/ records which sessions are private.
+    owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin",
+             home / "private")
     return any(_is_under(path, directory) for directory in owned)
 
 
@@ -184,6 +187,8 @@ class _FsTool(Tool):
                 f"{fp} is Mira's own configuration or runtime state; agents may not change it. "
                 "Ask the user to change settings in Mira."
             )
+        if error := outbound.private_write_error(fp):
+            raise PermissionError(error)
         return fp
 
 

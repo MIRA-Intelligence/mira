@@ -751,20 +751,29 @@ class BaseAgentLoop:
         raw_key: str,
         meta: dict[str, Any],
         system: bool = False,
+        chat_dir: Path | None = None,
     ) -> outbound.TurnScope:
         """Set who this turn belongs to for the outbound gate (security/outbound.py).
 
-        A session that was ever private stays private: the stored mark wins
-        over a client that forgets to send it.
+        A session that was ever private stays private: the engine's own record
+        (MIRA_HOME/private, which agents cannot write) wins over a client that
+        forgets to send the flag and over edits to the session or project files.
         """
+        project_dir = project_ref.project_dir if project_ref is not None else None
+        flagged = outbound.normalize_sensitivity(meta.get("sensitivity")) == outbound.SENSITIVE
         sensitive = (
-            outbound.normalize_sensitivity(meta.get("sensitivity")) == outbound.SENSITIVE
+            flagged
+            or outbound.is_marked(session_key=key, project_dir=project_dir)
             or session.metadata.get("sensitivity") == outbound.SENSITIVE
             or (project_ref is not None and self._project_is_sensitive(project_ref))
         )
-        if sensitive and session.metadata.get("sensitivity") != outbound.SENSITIVE:
-            session.metadata["sensitivity"] = outbound.SENSITIVE
-            sessions_mgr.save(session)
+        if sensitive:
+            # A private message in a project makes the whole project private:
+            # its other chats, workflow runs and scheduled jobs share its files.
+            outbound.mark_private(session_key=key, project_dir=project_dir if flagged else None)
+            if session.metadata.get("sensitivity") != outbound.SENSITIVE:
+                session.metadata["sensitivity"] = outbound.SENSITIVE
+                sessions_mgr.save(session)
         # Nobody can confirm in scheduled runs, heartbeats or a background
         # subagent's report-back turn.
         attended = not (
@@ -779,6 +788,7 @@ class BaseAgentLoop:
             chat_id=chat_id,
             sensitivity=outbound.SENSITIVE if sensitive else "normal",
             attended=attended,
+            write_root=str(project_dir or chat_dir or self.workspace),
         )
         outbound.set_turn(scope)
         return scope
@@ -1751,7 +1761,7 @@ class BaseAgentLoop:
             model_runtime = self._get_model_runtime(key)
             self._enter_turn_scope(session=session, sessions_mgr=sessions_mgr, project_ref=project_ref,
                                    channel=channel, chat_id=chat_id, key=key, raw_key=raw_key,
-                                   meta=meta, system=True)
+                                   meta=meta, system=True, chat_dir=chat_dir)
             self._set_tool_context(
                 channel,
                 chat_id,
@@ -1790,7 +1800,7 @@ class BaseAgentLoop:
         session = sessions_mgr.get_or_create(raw_key)
         self._enter_turn_scope(session=session, sessions_mgr=sessions_mgr, project_ref=project_ref,
                                channel=msg.channel, chat_id=msg.chat_id, key=key, raw_key=raw_key,
-                               meta=meta)
+                               meta=meta, chat_dir=chat_dir)
         memory_workspace = project_ref.project_dir if project_ref else self.workspace
         ctx = self._get_project_context(project_ref)
         project_consolidator = self._get_project_consolidator(project_ref, sessions_mgr, ctx)

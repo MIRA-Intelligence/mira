@@ -1503,7 +1503,10 @@ def gateway(
                 for key, value in {
                     "project_id": job.payload.project_id,
                     "project_dir": job.payload.project_dir,
-                    "sensitivity": job.payload.sensitivity if job.payload.sensitivity == "sensitive" else None,
+                    # Also covers jobs made before their project became private.
+                    "sensitivity": "sensitive" if job.payload.sensitivity == "sensitive" or (
+                        job.payload.project_dir and outbound.is_marked(project_dir=job.payload.project_dir)
+                    ) else None,
                 }.items()
                 if value
             }

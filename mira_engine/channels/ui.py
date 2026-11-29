@@ -94,7 +94,7 @@ from mira_engine.security.host_policy import (
     PolicyLockedError,
     load_host_policy,
 )
-from mira_engine.security.outbound import SENSITIVE, TurnScope, normalize_sensitivity
+from mira_engine.security.outbound import SENSITIVE, TurnScope, mark_private, normalize_sensitivity
 from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
@@ -1539,8 +1539,9 @@ class UiChannel(BaseChannel):
 
     async def stop(self) -> None:
         self._running = False
-        outbound_broker.set_sender(None)
-        outbound_broker.cancel_all()
+        if outbound_broker.sender_is(self._send_outbound_confirm):
+            outbound_broker.set_sender(None)
+            outbound_broker.cancel_all()
 
         # Stop accepting connections first, then tell clients the engine is going away.
         if self._site:
@@ -1640,6 +1641,8 @@ class UiChannel(BaseChannel):
                 "Auto mode: the user did not answer the form in time, so the recommended "
                 "choice was selected on their behalf. Treat it as their answer and continue."
             ),
+            # Started by a timer because nobody answered: nobody can confirm either.
+            "_unattended": True,
         }
         policy = _normalize_automation_policy(meta.get("automation_policy"))
         if policy:
@@ -1698,7 +1701,7 @@ class UiChannel(BaseChannel):
     # Inbound metadata is echoed on every outbound frame. These keys are
     # engine-internal prompt material (the UI instructions blob alone is
     # ~18 KB) and must not ride along on each token or into the session log.
-    _WIRE_METADATA_DROP: frozenset[str] = frozenset({"_ui_system_instructions"})
+    _WIRE_METADATA_DROP: frozenset[str] = frozenset({"_ui_system_instructions", "_unattended"})
 
     @classmethod
     def _wire_metadata(cls, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -2786,6 +2789,10 @@ class UiChannel(BaseChannel):
                     project_dir_path = self._resolve_project_dir(session_id)
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
+                    # A window opened while a turn waits for an answer gets the question too.
+                    for frame in outbound_broker.pending_frames(self.name, session_id):
+                        await ws.send_json({"type": "outbound_confirm_request", "session_id": session_id,
+                                            "content": "", **frame})
                     self._audit(
                         source="ui",
                         action="ws_bind_received",
@@ -4144,6 +4151,7 @@ class UiChannel(BaseChannel):
             meta["automation_policy"] = _normalize_automation_policy(automation_policy)
         if has_sensitivity:
             meta["sensitivity"] = SENSITIVE
+            mark_private(project_dir=project_dir)  # the engine's own record; project.json is the agent's to edit
         meta["updated_at"] = f"{datetime.utcnow().isoformat()}Z"
         self._write_project_meta(project_dir, meta)
 

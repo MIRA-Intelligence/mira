@@ -15,6 +15,7 @@ from mira_engine.agent.token_usage import record_token_usage
 from mira_engine.utils.prompt_templates import render_template
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.providers.base import LLMProvider, ToolCallRequest
+from mira_engine.security import outbound
 from mira_engine.utils.helpers import (
     build_assistant_message,
     estimate_message_tokens,
@@ -468,7 +469,9 @@ class AgentRunner:
             return prep_error + _HINT, event, RuntimeError(prep_error) if spec.fail_on_tool_error else None
         try:
             if tool is not None:
-                result = await tool.execute(**params)
+                # A prepared call skips ToolRegistry.execute, so it is gated here.
+                blocked = await outbound.check(tool, params)
+                result = blocked if blocked is not None else await tool.execute(**params)
             else:
                 result = await spec.tools.execute(tool_call.name, params)
         except asyncio.CancelledError:

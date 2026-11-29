@@ -3,6 +3,7 @@
 import asyncio
 
 from mira_engine.bus.events import InboundMessage, OutboundMessage
+from mira_engine.security import outbound
 
 
 class MessageBus:
@@ -27,6 +28,11 @@ class MessageBus:
 
     async def publish_outbound(self, msg: OutboundMessage) -> None:
         """Publish a response from the agent to channels."""
+        scope = outbound.current_turn.get()
+        if scope is not None and scope.sensitive and "sensitivity" not in msg.metadata:
+            # Anything a private turn publishes is private; channels other than
+            # Mira's own drop it (ChannelManager).
+            msg.metadata = {**msg.metadata, "sensitivity": outbound.SENSITIVE}
         await self.outbound.put(msg)
 
     async def consume_outbound(self) -> OutboundMessage:

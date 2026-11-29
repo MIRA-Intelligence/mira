@@ -13,6 +13,7 @@ import httpx
 
 from mira_engine.agent.tools.base import Tool
 from mira_engine.config.schema import WebSearchConfig
+from mira_engine.security import outbound
 from mira_engine.security.network import validate_resolved_url, validate_url_target
 from mira_engine.security.outbound import OutboundRequest, url_host
 
@@ -238,6 +239,10 @@ class WebSearchTool(Tool):
             return f"Error: {e}"
 
 
+class _RedirectRefusedError(Exception):
+    """A private session's fetch was redirected to a host nobody approved."""
+
+
 class WebFetchTool(Tool):
     """Fetch URL content with SSRF checks and untrusted marker."""
 
@@ -276,12 +281,24 @@ class WebFetchTool(Tool):
         if not ok:
             return json.dumps({"error": reason, "url": url}, ensure_ascii=False)
 
+        hooks: dict[str, list[Any]] = {}
+        if outbound.get_turn().sensitive:
+            approved = url_host(url)
+
+            async def stay_on_approved_host(request: httpx.Request) -> None:
+                # The URL itself can carry data; a redirect must not pass it on.
+                host = (request.url.host or "").lower()
+                if host != approved and not outbound.host_allowed(host, outbound.effective_policy().allowed_hosts):
+                    raise _RedirectRefusedError(host)
+
+            hooks["request"] = [stay_on_approved_host]
         try:
             async with httpx.AsyncClient(
                 follow_redirects=True,
                 max_redirects=MAX_REDIRECTS,
                 timeout=30.0,
                 proxy=self.proxy,
+                event_hooks=hooks,
             ) as client:
                 parsed = urlparse(url)
                 should_stream = parsed.path.lower().endswith(_IMAGE_SUFFIXES)
@@ -354,6 +371,10 @@ class WebFetchTool(Tool):
                 },
                 ensure_ascii=False,
             )
+        except _RedirectRefusedError as e:
+            return json.dumps({"error": f"The page redirected to {e}; in a private session fetch that "
+                                        "URL directly so the user can approve it.", "url": url},
+                              ensure_ascii=False)
         except httpx.ProxyError as e:
             return json.dumps({"error": f"Proxy error: {e}", "url": url}, ensure_ascii=False)
         except Exception as e:

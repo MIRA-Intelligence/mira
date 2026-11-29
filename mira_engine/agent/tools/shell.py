@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -352,15 +353,15 @@ class ExecTool(Tool):
 
     def _working_dir_error(self, working_dir: str | None) -> str | None:
         """A model-supplied working_dir must stay in the workspace when access is restricted."""
-        if not working_dir or not (self.restrict_to_workspace or self.sandbox == "bwrap"
-                                   or self._offline_for_turn()):
+        offline = self._offline_for_turn()
+        if not working_dir or not (self.restrict_to_workspace or self.sandbox == "bwrap" or offline):
             return None
         try:
             requested = Path(working_dir).expanduser()
             if not requested.is_absolute():
                 requested = Path(self._default_cwd()) / requested
             requested = requested.resolve()
-            workspace = Path(self._workspace()).resolve()
+            workspace = Path(self._private_root() if offline else self._workspace()).resolve()
         except (OSError, RuntimeError):
             return "Error: invalid working_dir"
         if requested == workspace or workspace in requested.parents:
@@ -394,13 +395,27 @@ class ExecTool(Tool):
         from mira_engine.security.host_policy import load_host_policy
 
         policy = load_host_policy()
-        return SandboxSpec.build(
-            self._workspace(),
+        spec = SandboxSpec.build(
+            self._private_root() if offline else self._workspace(),
             network="none" if offline or policy.network_disabled else self.sandbox_network,
             read_only_paths=[*self.sandbox_read_only_paths, *policy.read_only_paths],
-            read_write_paths=list(policy.read_write_paths),
+            # A private session writes only to its own folder.
+            read_write_paths=[] if offline else list(policy.read_write_paths),
             extra_read_only=self._runtime_extra_dirs.get() or self.sandbox_extra_dirs,
         )
+        if not offline:
+            return spec
+        protect = outbound.engine_state_in(spec.workspace)
+        for path in protect:
+            # Mounted read-only, so they must exist: a command must not create them.
+            if path.suffix:
+                path.touch(exist_ok=True)
+            else:
+                path.mkdir(exist_ok=True)
+        return replace(spec, private=True, protect=protect)
+
+    def _private_root(self) -> str:
+        return outbound.get_turn().write_root or self._workspace()
 
     def _sandbox_error(self, spec: SandboxSpec) -> str | None:
         if _IS_WINDOWS:
@@ -429,6 +444,10 @@ class ExecTool(Tool):
         if guard_error:
             return guard_error
 
+        if background and outbound.get_turn().sensitive and not self._offline_for_turn():
+            # One approval would leave a networked job running after the turn.
+            return ("Error: a private session can only run background commands in the offline "
+                    "sandbox, which is not available here. Run it in the foreground instead.")
         if background:
             if not self.enable_background:
                 return (
@@ -662,8 +681,7 @@ class ExecTool(Tool):
                 # dependencies, so it is sandboxed like any other command.
                 uv_binary = Path(args[0])
                 extra = spec.extra_read_only + ((uv_binary,) if uv_binary.is_absolute() else ())
-                return [*bwrap_argv(SandboxSpec(spec.workspace, spec.network, spec.read_only,
-                                                spec.read_write, extra), cwd), *args]
+                return [*bwrap_argv(replace(spec, extra_read_only=extra), cwd), *args]
 
         return ensure_project_venv(cwd, runtime, wrap=wrap)
 
