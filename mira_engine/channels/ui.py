@@ -1502,7 +1502,7 @@ class UiChannel(BaseChannel):
         if ws is None or ws.closed:
             return False
         # Sent directly, not through send(): it is not part of the chat history.
-        await ws.send_json({"type": "outbound_confirm_request", "session_id": turn.chat_id, **frame})
+        await ws.send_json({"type": "outbound_confirm_request", "session_id": turn.chat_id, "content": "", **frame})
         return True
 
     async def start(self) -> None:
