@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import mimetypes
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -16,16 +17,47 @@ from mira_engine.agent.tools.schema import (
     StringSchema,
     tool_parameters_schema,
 )
-from mira_engine.config.paths import get_media_dir, get_mind_dir
+from mira_engine.config.loader import get_config_path, get_home_dir
+from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
 
 def _is_under(path: Path, directory: Path) -> bool:
+    directory = directory.resolve()
+    if sys.platform == "darwin":
+        # APFS is case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
+        inner, outer = str(path).casefold(), str(directory).casefold()
+        return inner == outer or inner.startswith(outer.rstrip("/") + "/")
     try:
-        path.relative_to(directory.resolve())
+        path.relative_to(directory)
         return True
     except ValueError:
         return False
+
+
+# Files directly in MIRA_HOME that hold engine state. Other files there (a
+# workspace that is MIRA_HOME itself) stay writable.
+_ENGINE_ROOT_FILES = ("organization.json", "workspace.json")
+
+
+def _is_engine_owned(path: Path) -> bool:
+    """Mira's own config, keys and runtime state, which no agent may write.
+
+    Writing them would let a prompt-injected agent switch protections off
+    (sandbox, policy-free providers) before exfiltrating. This holds even when
+    the tools are not restricted to the workspace.
+    """
+    home = get_home_dir().expanduser().resolve()
+    if _is_under(path, get_config_path().expanduser()):
+        return True
+    if _is_under(path.parent, home) and _is_under(home, path.parent):  # directly in MIRA_HOME
+        name = path.name.casefold()
+        # config.json and its backups, organization/workspace state, approval ledgers
+        if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
+            return True
+    # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers.
+    owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin")
+    return any(_is_under(path, directory) for directory in owned)
 
 
 def _resolve_path(
@@ -146,6 +178,11 @@ class _FsTool(Tool):
             raise PermissionError(
                 f"{fp} is long-term memory maintained by Dream; do not edit it. "
                 "Project facts belong in the project's memory/MEMORY.md."
+            )
+        if _is_engine_owned(fp):
+            raise PermissionError(
+                f"{fp} is Mira's own configuration or runtime state; agents may not change it. "
+                "Ask the user to change settings in Mira."
             )
         return fp
 
