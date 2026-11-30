@@ -444,6 +444,15 @@ class AgentsConfig(Base):
     defaults: AgentDefaults = Field(default_factory=AgentDefaults)
 
 
+class DataTermsConfig(Base):
+    """What the provider does with what it is sent (providers/data_terms.py)."""
+
+    training: Literal["no", "yes", "depends", "unknown", "local"] = "unknown"
+    retention_days: int | None = Field(default=None, ge=0)  # 0: zero retention
+    note: str = ""  # e.g. the agreement this rests on
+    source: str = ""  # link to the terms
+
+
 class ProviderConfig(Base):
     """LLM provider configuration."""
 
@@ -459,6 +468,8 @@ class ProviderConfig(Base):
     # User-chosen display name. Only custom (OpenAI-compatible) providers use it;
     # names are labels, not identifiers, so two providers may share one.
     name: str | None = None
+    # Overrides Mira's built-in data terms for this provider (e.g. a zero-retention agreement).
+    data_terms: DataTermsConfig | None = None
 
 
 # Ids of additional custom providers under ``providers.customProviders``. The
@@ -692,6 +703,7 @@ class OutboundConfig(Base):
     mode: Literal["confirm", "strict"] = "confirm"  # "strict": private sessions send nothing
     allowed_hosts: list[str] = Field(default_factory=list)  # web_fetch hosts allowed without asking
     confirm_timeout_seconds: int = Field(default=120, ge=10, le=3600)  # unanswered means deny
+    send_log_retention_days: int = Field(default=30, ge=1, le=3650)  # 发送记录 older than this is deleted
 
 
 class ToolsConfig(Base):

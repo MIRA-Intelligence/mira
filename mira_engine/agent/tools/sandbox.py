@@ -68,11 +68,12 @@ def private_dirs() -> tuple[Path, ...]:
 
     A sandbox may reach the network, so anything it can read can leave the
     machine (``curl -F @...``). The long-term mind (USER.md, MEMORY.md, the
-    history) therefore stays out of every sandbox.
+    history) therefore stays out of every sandbox, as does ``MIRA_HOME/private``
+    (private chats' history, the send log).
     """
-    from mira_engine.config.paths import get_mind_dir
+    from mira_engine.config.paths import get_home_dir, get_mind_dir
 
-    return (get_mind_dir().resolve(),)
+    return (get_mind_dir().resolve(), (get_home_dir().expanduser() / "private").resolve())
 
 
 def _exposes(path: Path, private: tuple[Path, ...]) -> bool:
@@ -123,7 +124,7 @@ class SandboxSpec:
         # only one inside private data could show it: refuse rather than hide it.
         for path in (*read_only, *read_write):
             if any(_inside(path, p) for p in private):
-                raise ValueError(f"{path} is private (the long-term mind) and cannot be mounted in the sandbox")
+                raise ValueError(f"{path} is private (the long-term mind, private chats, the send log) and cannot be mounted in the sandbox")
         return cls(
             workspace=Path(workspace).expanduser().resolve(),
             network=network != "none",

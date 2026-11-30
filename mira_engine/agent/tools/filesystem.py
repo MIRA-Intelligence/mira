@@ -63,6 +63,14 @@ def _is_engine_owned(path: Path) -> bool:
     return any(_is_under(path, directory) for directory in owned)
 
 
+def _is_private_data(path: Path) -> bool:
+    """``MIRA_HOME/private``: private chats' history and the send log, with full payloads.
+
+    No agent reads it: a normal session could otherwise pass it on.
+    """
+    return _is_under(path, get_home_dir().expanduser().resolve() / "private")
+
+
 def _resolve_path(
     path: str,
     workspace: Path | None = None,
@@ -168,12 +176,15 @@ class _FsTool(Tool):
         # must not silently expand the original grant.
         if self.name in {"read_file", "list_dir", "grep", "glob"} and (allowed_dir or self._allowed_dir):
             extra_allowed_dirs.extend(p for p in self._read_paths.get() if p.resolve() == p)
-        return _resolve_path(
+        resolved = _resolve_path(
             path,
             workspace=workspace,
             allowed_dir=allowed_dir if allowed_dir is not None else self._allowed_dir,
             extra_allowed_dirs=extra_allowed_dirs,
         )
+        if _is_private_data(resolved):
+            raise PermissionError(f"{resolved} holds Mira's private records; agents may not open it.")
+        return resolved
 
     def _resolve_writable(self, path: str) -> Path:
         fp = self._resolve(path)
@@ -545,7 +556,7 @@ class ListDirTool(_FsTool):
             if recursive:
                 for item in sorted(dir_path.rglob("*")):
                     rel = item.relative_to(dir_path)
-                    if any(part in self._IGNORE_DIRS for part in rel.parts):
+                    if any(part in self._IGNORE_DIRS for part in rel.parts) or _is_private_data(item):
                         continue
                     entries.append(str(rel))
             else:

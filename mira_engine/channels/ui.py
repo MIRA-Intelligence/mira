@@ -1442,6 +1442,9 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/sessions/{session_id}/history", self._handle_history)
         self._app.router.add_get("/api/sessions/{session_id}/skills", self._handle_skill_history)
         self._app.router.add_get("/api/sessions/{session_id}/usage", self._handle_token_usage)
+        self._app.router.add_get("/api/sessions/{session_id}/send-log", self._handle_send_log)
+        self._app.router.add_get("/api/sessions/{session_id}/send-log/{record_id}", self._handle_send_log_record)
+        self._app.router.add_get("/api/send-log/export", self._handle_send_log_export)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
@@ -3108,6 +3111,64 @@ class UiChannel(BaseChannel):
         except Exception:
             return web.json_response({"error": "usage unavailable"}, status=503)
         return web.json_response(snapshot)
+
+    async def _handle_send_log(self, request: web.Request) -> web.Response:
+        """发送记录 of one conversation, newest first; payloads are fetched one by one."""
+        from mira_engine.security import send_log
+
+        session_id = request.match_info.get("session_id", "").strip()
+        if not session_id:
+            return web.json_response({"error": "session_id required"}, status=400)
+        try:
+            offset = int(request.query.get("offset", "0"))
+            limit = int(request.query.get("limit", "100"))
+            if offset < 0 or not 1 <= limit <= 500:
+                raise ValueError
+        except (ValueError, TypeError):
+            return web.json_response({"error": "invalid offset or limit"}, status=400)
+        page = await asyncio.to_thread(send_log.session_page, session_id, offset=offset, limit=limit)
+        return web.json_response({"session_id": session_id, **page})
+
+    async def _handle_send_log_record(self, request: web.Request) -> web.Response:
+        from mira_engine.security import send_log
+
+        session_id = request.match_info.get("session_id", "").strip()
+        record_id = request.match_info.get("record_id", "").strip()
+        record = await asyncio.to_thread(send_log.find, session_id, record_id) if session_id and record_id else None
+        if record is None:
+            return web.json_response({"error": "record not found"}, status=404)
+        return web.json_response(record)
+
+    async def _handle_send_log_export(self, request: web.Request) -> web.Response:
+        """All records for a day range, a conversation or a project, as JSONL or CSV."""
+        from datetime import date as _date
+
+        from mira_engine.security import send_log
+
+        query = request.query
+        fmt = query.get("format", "jsonl")
+        try:
+            since = _date.fromisoformat(query["from"]) if query.get("from") else None
+            until = _date.fromisoformat(query["to"]) if query.get("to") else None
+            if fmt not in {"jsonl", "csv"}:
+                raise ValueError
+        except ValueError:
+            return web.json_response({"error": "invalid format or date"}, status=400)
+
+        def build() -> str:
+            rows = send_log.records(since=since, until=until,
+                                    chat_id=query.get("session") or None,
+                                    project=query.get("project") or None)
+            return send_log.export_csv(rows) if fmt == "csv" else send_log.export_jsonl(rows)
+
+        text = await asyncio.to_thread(build)
+        stamp = "-".join(part for part in (query.get("from"), query.get("to")) if part) or "all"
+        return web.Response(
+            text=text,
+            content_type="text/csv" if fmt == "csv" else "application/x-ndjson",
+            charset="utf-8",
+            headers={"Content-Disposition": _attachment_disposition(f"mira-send-log-{stamp}.{fmt}")},
+        )
 
     async def _handle_skill_history(self, request: web.Request) -> web.Response:
         """Page backwards through persisted load facts, never infer success from old audits."""

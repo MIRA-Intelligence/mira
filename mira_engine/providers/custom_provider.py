@@ -59,6 +59,7 @@ class CustomProvider(LLMProvider):
         if tools:
             kwargs.update(tools=tools, tool_choice=tool_choice if tool_choice is not None else "auto")
         try:
+            self._record_send(kwargs)
             return self._parse(await self._client.chat.completions.create(**kwargs))
         except Exception as e:
             return LLMResponse(content=f"Error: {e}", finish_reason="error")

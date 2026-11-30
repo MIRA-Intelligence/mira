@@ -481,6 +481,7 @@ class AnthropicProvider(LLMProvider):
             reasoning_effort, tool_choice,
         )
         try:
+            self._record_send(kwargs)
             response = await self._client.messages.create(**kwargs)
             return self._parse_response(response)
         except Exception as e:
@@ -503,6 +504,7 @@ class AnthropicProvider(LLMProvider):
         )
         idle_timeout_s = int(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", "90"))
         try:
+            self._record_send(kwargs)
             async with self._client.messages.stream(**kwargs) as stream:
                 if on_content_delta:
                     stream_iter = stream.text_stream.__aiter__()

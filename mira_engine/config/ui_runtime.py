@@ -231,6 +231,19 @@ def _build_provider_payload(config: Config) -> dict[str, dict[str, Any]]:
     return providers
 
 
+def _data_terms(config: Config) -> dict[str, Any] | None:
+    """The badge for the primary model's provider: what it does with what Mira sends."""
+    from mira_engine.providers.data_terms import terms_for
+
+    defaults = config.agents.defaults
+    if not defaults.model:
+        return None
+    try:
+        return terms_for(config, defaults.provider, defaults.model).to_dict()
+    except Exception:  # noqa: BLE001 - a badge must never break the settings payload
+        return None
+
+
 def _runtime_setup_status(
     config: Config,
     providers_payload: dict[str, dict[str, Any]],
@@ -324,6 +337,7 @@ def build_ui_runtime_payload(
         "setup_message": setup_message,
         "setup_code": setup_code,
         "setup_subject": setup_subject,
+        "data_terms": _data_terms(config),
     }
     # ``team`` profile per-role bindings. ``*_provider`` is the explicit
     # provider override ("auto" to inherit), ``*_model`` is the raw configured
