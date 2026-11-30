@@ -13,9 +13,9 @@ from mira_engine.agent.tools.base import Tool
 from mira_engine.agent.tools.message import MessageTool
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
-from mira_engine.config.paths import get_mind_dir, get_runtime_dir
+from mira_engine.config.paths import get_mind_dir
 from mira_engine.config.schema import OutboundConfig, WebSearchConfig
-from mira_engine.security import host_policy, outbound
+from mira_engine.security import host_policy, outbound, send_log
 from mira_engine.security.outbound import (
     Decision,
     OutboundPolicy,
@@ -157,8 +157,7 @@ def _registry() -> tuple[ToolRegistry, _Probe]:
 
 
 def _audit_lines() -> list[dict[str, Any]]:
-    path = get_runtime_dir() / "outbound-audit.jsonl"
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [r for r in send_log.records() if r["kind"] == "tool"]
 
 
 async def test_normal_session_runs_and_is_audited_without_payload() -> None:
@@ -168,6 +167,15 @@ async def test_normal_session_runs_and_is_audited_without_payload() -> None:
     record = _audit_lines()[-1]
     assert record["decision"] == "allow" and record["target"] == "example.org"
     assert "patient Zhang" not in json.dumps(record, ensure_ascii=False)
+
+
+async def test_private_session_decision_keeps_what_would_have_been_sent() -> None:
+    registry, _probe = _registry()
+    outbound.set_turn(PRIVATE)
+    await registry.execute("probe", {"q": "patient Zhang"})
+    record = _audit_lines()[-1]
+    assert record["decision"] == "deny" and record["sensitivity"] == "sensitive"
+    assert record["chat_id"] == PRIVATE.chat_id and record["payload"]["summary"] == "patient Zhang"
 
 
 async def test_private_session_without_a_window_is_denied_before_side_effects() -> None:

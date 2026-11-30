@@ -297,6 +297,7 @@ class NvidiaProvider(LLMProvider):
         )
         attempt = 0
         while True:
+            self._record_send(payload, endpoint)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
@@ -311,6 +312,7 @@ class NvidiaProvider(LLMProvider):
                 return exc.code, dict(exc.headers.items()), parsed
             except Exception as exc:
                 if _is_ssl_eof_error(exc):
+                    self._record_send(payload, endpoint)  # sent again, through curl
                     status, curl_headers, raw = _curl_json_post(
                         endpoint,
                         payload,
@@ -568,6 +570,7 @@ class NvidiaProvider(LLMProvider):
         idle_timeout = _stream_idle_timeout_seconds()
         chunks: list[dict[str, Any]] = []
         try:
+            self._record_send(payload, endpoint)
             async with self._http_client().stream("POST", endpoint, json=payload, headers=headers) as response:
                 content_type = response.headers.get("content-type", "")
                 if response.status_code >= 300 or "text/event-stream" not in content_type:

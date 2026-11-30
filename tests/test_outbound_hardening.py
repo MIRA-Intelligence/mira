@@ -27,7 +27,7 @@ from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
 from mira_engine.channels import ui as ui_channel_mod
 from mira_engine.config.loader import get_home_dir
-from mira_engine.config.paths import get_mind_dir, get_runtime_dir, get_workspace_path
+from mira_engine.config.paths import get_mind_dir, get_workspace_path
 from mira_engine.providers.base import ToolCallRequest
 from mira_engine.security import host_policy, outbound
 from mira_engine.security.outbound import OutboundRequest, TurnScope
@@ -167,15 +167,14 @@ async def test_broken_host_policy_spares_normal_sessions_and_closes_private_ones
 
 
 @posix_only
-def test_audit_is_private_and_rotates(monkeypatch) -> None:
-    monkeypatch.setattr(outbound, "AUDIT_MAX_BYTES", 200)
+def test_audit_goes_to_the_private_send_log() -> None:
+    from mira_engine.security import send_log
+
     req = OutboundRequest(tool="web_fetch", kind="network", target="example.com")
-    for _ in range(5):
-        outbound.audit(req, TurnScope(session_key="ui:a"), outbound.Decision("allow", "normal session"))
-    path = get_runtime_dir() / "outbound-audit.jsonl"
+    outbound.audit(req, TurnScope(session_key="ui:a"), outbound.Decision("allow", "normal session"))
+    [path] = list(send_log.log_dir().glob("*.jsonl"))
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert path.with_suffix(".jsonl.1").exists()
-    assert path.stat().st_size <= 600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 # ── offline sandbox ─────────────────────────────────────────────────

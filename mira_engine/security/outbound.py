@@ -18,16 +18,14 @@ HEARTBEAT.md): a file a later normal or scheduled turn acts on would carry the
 data out past the gate. Which sessions and projects are private is kept in
 ``MIRA_HOME/private/marks.json``, which no agent can write.
 
-The LLM request itself is not an outbound tool call: it is the provider layer's
-concern (de-identification, provider terms).
+The LLM request itself is not an outbound tool call: each one a provider sends
+is recorded in the send log (``send_log``), as is every decision made here.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import threading
-import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +46,6 @@ SENSITIVE: Sensitivity = "sensitive"
 # What the user is shown must be what is sent; only very long payloads are cut,
 # keeping both ends and saying so.
 SUMMARY_LIMIT = 8000
-AUDIT_MAX_BYTES = 5 * 1024 * 1024
 
 
 def normalize_sensitivity(value: Any) -> Sensitivity:
@@ -125,6 +122,9 @@ _configured = OutboundPolicy()
 def configure(config: "OutboundConfig | None") -> None:
     """Apply the user's ``tools.outbound`` settings (gateway start and reload)."""
     global _configured
+    from mira_engine.security import send_log
+
+    send_log.configure(config.send_log_retention_days if config else None)
     if config is None:
         _configured = OutboundPolicy()
         return
@@ -287,37 +287,30 @@ def private_write_error(path: Path) -> str | None:
 # ── audit ────────────────────────────────────────────────────────────
 
 
-def _audit_path() -> Path:
-    from mira_engine.config.paths import get_runtime_dir
-
-    return get_runtime_dir() / "outbound-audit.jsonl"
-
-
 def audit(req: OutboundRequest, turn: TurnScope, decision: Decision) -> None:
-    """One line per decision. The payload itself (query, message) is never recorded."""
+    """One send-log record per decision. The payload (query, message) is kept for
+    private sessions only, like their LLM requests."""
+    from mira_engine.security import send_log
+
+    project = turn.session_key.split(":", 2)[1] if turn.session_key.startswith("project:") else ""
     record = {
-        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "kind": "tool",
         "session": turn.session_key,
+        "chat_id": turn.chat_id,
+        "channel": turn.channel,
+        "project": project,
         "sensitivity": turn.sensitivity,
         "attended": turn.attended,
         "tool": req.tool,
-        "kind": req.kind,
+        "outbound_kind": req.kind,
         "target": req.target,
         "attachments": len(req.attachments),
         "decision": decision.action,
         "reason": decision.reason,
     }
-    try:
-        path = _audit_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > AUDIT_MAX_BYTES:
-            path.replace(path.with_suffix(".jsonl.1"))  # keep one older file
-        # It names the sites and chats a user talked to: readable by them only.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        logger.warning("Cannot write the outbound audit record: {}", exc)
+    if turn.sensitive:
+        record["payload"] = {"summary": req.summary, "attachments": list(req.attachments)}
+    send_log.append(record)
 
 
 async def check(tool: "Tool", params: dict[str, Any]) -> str | None:
