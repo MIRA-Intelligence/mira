@@ -392,6 +392,46 @@ async def open_mcp_session(cfg, stack: AsyncExitStack):
     return session
 
 
+class MCPConnectError(Exception):
+    """An MCP server failed to start or initialize; the message names the real cause."""
+
+
+def describe_mcp_error(exc: BaseException) -> str:
+    """Unwrap anyio exception groups so the message shows the real cause (e.g. HTTP 401)."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    if isinstance(exc, asyncio.CancelledError):
+        return "the server closed the connection during initialization"
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def connect_mcp_session(cfg, stack: AsyncExitStack):
+    """Open one server on its own exit stack, so a failing server cannot take down the caller.
+
+    When an HTTP server rejects the request (e.g. an expired token), the MCP SDK
+    cancels its transport task group: ``initialize()`` raises a bare
+    CancelledError, and the real error only surfaces when the transport is
+    closed. Turn that into an MCPConnectError naming the cause. A cancellation
+    of the calling task itself (a timeout, a stopped turn) still propagates.
+    """
+    server_stack = AsyncExitStack()
+    try:
+        session = await open_mcp_session(cfg, server_stack)
+    except BaseException as exc:
+        cause: BaseException = exc
+        try:
+            await server_stack.aclose()
+        except BaseException as close_exc:
+            if not isinstance(close_exc, asyncio.CancelledError):
+                cause = close_exc
+        task = asyncio.current_task()
+        if not isinstance(exc, Exception | asyncio.CancelledError) or (task is not None and task.cancelling()):
+            raise
+        raise MCPConnectError(describe_mcp_error(cause)) from exc
+    stack.push_async_exit(server_stack)
+    return session
+
+
 async def connect_mcp_servers(
     mcp_servers: dict, registry: ToolRegistry, stack: AsyncExitStack
 ) -> None:
@@ -405,7 +445,7 @@ async def connect_mcp_servers(
                 logger.warning("MCP server '{}': no command or url configured, skipping", name)
                 _record_status(name, "failed", error="no command or url configured")
                 continue
-            session = await open_mcp_session(cfg, stack)
+            session = await connect_mcp_session(cfg, stack)
 
             tools = await session.list_tools()
             enabled_tools = set(cfg.enabled_tools)
@@ -493,4 +533,4 @@ async def connect_mcp_servers(
             _record_status(name, "connected", tools=available_raw_names)
         except Exception as e:
             logger.error("MCP server '{}': failed to connect: {}", name, e)
-            _record_status(name, "failed", error=f"{type(e).__name__}: {e}")
+            _record_status(name, "failed", error=str(e) if isinstance(e, MCPConnectError) else describe_mcp_error(e))
