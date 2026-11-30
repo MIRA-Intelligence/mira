@@ -208,7 +208,7 @@ async def test_test_endpoint_lists_tools(mcp_client, monkeypatch) -> None:
 
         return SimpleNamespace(list_tools=list_tools)
 
-    monkeypatch.setattr(mcp_api, "open_mcp_session", fake_open)
+    monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
     resp = await client.post("/api/mcp/servers/time/test")
     assert resp.status == 200
     assert await resp.json() == {
@@ -224,7 +224,7 @@ async def test_probe_unwraps_exception_groups(monkeypatch) -> None:
     async def fake_open(cfg, stack):
         raise ExceptionGroup("task group", [FileNotFoundError("No such file: 'uvx'")])
 
-    monkeypatch.setattr(mcp_api, "open_mcp_session", fake_open)
+    monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
     result = await mcp_api.probe_server(MCPServerConfig(command="uvx"), timeout=5)
     assert result == {"ok": False, "tools": [], "error": "FileNotFoundError: No such file: 'uvx'"}
 
@@ -235,7 +235,7 @@ async def test_probe_times_out(monkeypatch) -> None:
     async def fake_open(cfg, stack):
         await asyncio.sleep(10)
 
-    monkeypatch.setattr(mcp_api, "open_mcp_session", fake_open)
+    monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
     result = await mcp_api.probe_server(MCPServerConfig(command="slow"), timeout=0.05)
     assert result["ok"] is False
     assert "0.05s" in result["error"]

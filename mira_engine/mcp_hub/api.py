@@ -12,7 +12,13 @@ from typing import Any
 from aiohttp import web
 from loguru import logger
 
-from mira_engine.agent.tools.mcp import mcp_status_snapshot, mcp_transport, open_mcp_session
+from mira_engine.agent.tools.mcp import (
+    MCPConnectError,
+    connect_mcp_session,
+    describe_mcp_error,
+    mcp_status_snapshot,
+    mcp_transport,
+)
 from mira_engine.config import loader as config_loader
 from mira_engine.config.schema import Config, MCPServerConfig
 from mira_engine.security import host_policy
@@ -246,7 +252,7 @@ async def probe_server(cfg: MCPServerConfig, *, timeout: float) -> dict[str, Any
     stack = AsyncExitStack()
     try:
         async with asyncio.timeout(timeout):
-            session = await open_mcp_session(cfg, stack)
+            session = await connect_mcp_session(cfg, stack)
             listed = await session.list_tools()
         tools = [
             {"name": tool.name, "description": (tool.description or "").strip()}
@@ -255,17 +261,12 @@ async def probe_server(cfg: MCPServerConfig, *, timeout: float) -> dict[str, Any
         return {"ok": True, "tools": tools, "error": ""}
     except TimeoutError:
         return {"ok": False, "tools": [], "error": f"no answer within {timeout:g}s"}
+    except MCPConnectError as exc:
+        return {"ok": False, "tools": [], "error": str(exc)}
     except Exception as exc:
-        return {"ok": False, "tools": [], "error": _describe(exc)}
+        return {"ok": False, "tools": [], "error": describe_mcp_error(exc)}
     finally:
         try:
             await stack.aclose()
         except (RuntimeError, BaseExceptionGroup, Exception):
             pass  # MCP SDK cancel scope cleanup is noisy but harmless
-
-
-def _describe(exc: BaseException) -> str:
-    """Unwrap anyio exception groups so the UI shows the real cause (e.g. command not found)."""
-    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        exc = exc.exceptions[0]
-    return f"{type(exc).__name__}: {exc}"
