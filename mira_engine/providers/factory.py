@@ -66,6 +66,16 @@ def make_role_provider(config: Config, role: str) -> tuple[LLMProvider, str, tup
 def make_provider(
     config: Config, model: str | None = None, provider_override: str | None = None
 ) -> LLMProvider:
+    """Create the appropriate provider for the given model, named for the send log."""
+    provider = _make_provider(config, model, provider_override)
+    resolved_model = primary_model_candidate(model, config.agents.defaults.primary_model)
+    provider.log_name = config.get_provider_name(resolved_model, provider_override) or ""
+    return provider
+
+
+def _make_provider(
+    config: Config, model: str | None = None, provider_override: str | None = None
+) -> LLMProvider:
     """Create the appropriate provider for the given model.
 
     ``provider_override`` pins the provider regardless of the global

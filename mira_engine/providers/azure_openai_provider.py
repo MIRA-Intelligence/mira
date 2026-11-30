@@ -121,6 +121,7 @@ class AzureOpenAIProvider(LLMProvider):
                 reasoning_effort=reasoning_effort,
                 tool_choice=tool_choice,
             )
+            self._record_send(body)
             return parse_response_output(await self._client.responses.create(**body))
         except Exception as e:
             return LLMResponse(
@@ -172,6 +173,7 @@ class AzureOpenAIProvider(LLMProvider):
                 tool_choice=tool_choice,
             )
             body["stream"] = True
+            self._record_send(body)
             stream = await self._client.responses.create(**body)
             content, tool_calls, finish_reason, usage, reasoning_content = await consume_sdk_stream(
                 stream,

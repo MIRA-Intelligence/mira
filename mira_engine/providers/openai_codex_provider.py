@@ -15,6 +15,7 @@ from mira_engine.providers import subscription_quota
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.oauth_state import ensure_oauth_state_dirs_for_runtime
 from mira_engine.providers.usage import extract_usage
+from mira_engine.security import send_log
 
 DEFAULT_CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 DEFAULT_ORIGINATOR = "mira"
@@ -190,6 +191,7 @@ async def _request_codex_once(
             ),
         }
 
+    send_log.llm_request("openai_codex", body.get("model"), url, body)
     async with httpx.AsyncClient(**client_kwargs) as client:
         async with client.stream("POST", url, headers=headers, json=body) as response:
             plan = subscription_quota.parse_codex_headers(
