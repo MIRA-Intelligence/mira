@@ -3537,37 +3537,19 @@ class UiChannel(BaseChannel):
             body["timestamp"] = timestamp_sec
             body["sign"] = _feishu_sign(timestamp_sec, relay.feishu_secret)
 
+        # Feedback carries what the user wrote: never send it without verifying the server.
         try:
             await self._post_feishu_webhook_once(relay, body)
-        except ClientError as exc:
-            if "CERTIFICATE_VERIFY_FAILED" not in str(exc) and "certificate verify failed" not in str(exc):
-                raise RuntimeError(f"feishu webhook request failed: {exc}") from exc
-            logger.warning("SSL certificate verification failed for Feishu feedback webhook; retrying with ssl=False")
-            try:
-                await self._post_feishu_webhook_once(relay, body, ssl=False)
-            except (ClientError, asyncio.TimeoutError) as retry_exc:
-                raise RuntimeError(f"feishu webhook request failed: {retry_exc}") from retry_exc
-        except asyncio.TimeoutError as exc:
+        except (ClientError, asyncio.TimeoutError) as exc:
             raise RuntimeError(f"feishu webhook request failed: {exc}") from exc
 
-    async def _post_feishu_webhook_once(
-        self,
-        relay: _FeedbackRelayConfig,
-        body: dict[str, Any],
-        *,
-        ssl: bool | None = None,
-    ) -> None:
+    async def _post_feishu_webhook_once(self, relay: _FeedbackRelayConfig, body: dict[str, Any]) -> None:
         timeout = ClientTimeout(total=_FEEDBACK_TIMEOUT_SECONDS)
-        request_kwargs: dict[str, Any] = {
-            "json": body,
-            "headers": {"Content-Type": "application/json"},
-        }
-        if ssl is not None:
-            request_kwargs["ssl"] = ssl
         async with ClientSession(timeout=timeout, trust_env=True) as session:
             async with session.post(
                 relay.feishu_webhook_url,
-                **request_kwargs,
+                json=body,
+                headers={"Content-Type": "application/json"},
             ) as resp:
                 text = await resp.text()
                 if not 200 <= resp.status < 300:
