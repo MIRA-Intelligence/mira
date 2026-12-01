@@ -20,6 +20,7 @@ from mira_engine.agent.tools.sandbox import SandboxSpec
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.config.schema import Config
 from mira_engine.security import egress, host_policy, outbound
+from tests.test_ui_channel import ui_channel  # noqa: F401 - fixture
 
 
 @pytest.fixture(autouse=True)
@@ -285,3 +286,63 @@ def test_private_turns_stay_offline(tmp_path: Path, monkeypatch) -> None:
     finally:
         outbound.current_turn.reset(token)
     assert tool._network_mode() == "proxy"
+
+
+# ── settings page (/api/sandbox/allowlist) ───────────────────────────
+
+
+def test_validate_hosts_normalizes_and_refuses() -> None:
+    assert egress.validate_hosts(["PyPI.org", "*.example.com", ".mirror.org", "https://cran.r-project.org/",
+                                  "pypi.org", "8.8.8.8"]) == \
+        ["pypi.org", "example.com", "mirror.org", "cran.r-project.org", "8.8.8.8"]
+    for bad, message in [("", "empty"), ("https://x.org/simple", "not a full address"),
+                         ("x.org:8080", "not a host name"), ("localhost", "not a host name"),
+                         ("10.0.0.5", "private"), ("bad host.org", "not a host name"), (3, "empty")]:
+        with pytest.raises(ValueError, match=message):
+            egress.validate_hosts([bad])
+
+
+async def _put(ui_channel, body: dict):  # noqa: F811
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    return await ui_channel._handle_put_sandbox_allowlist(SimpleNamespace(json=AsyncMock(return_value=body)))
+
+
+@pytest.mark.asyncio
+async def test_settings_api_saves_and_applies_at_once(ui_channel) -> None:  # noqa: F811
+    assert not egress.decide_host("mirror.hospital.example")[0]
+    response = await _put(ui_channel, {"hosts": ["*.hospital.example"], "network": "proxy"})
+    assert response.status == 200, response.text
+    body = json.loads(response.text)
+    assert body["hosts"] == ["hospital.example"] and body["network"] == "proxy"
+    assert body["preset"] == list(egress.RESEARCH_PRESET) and "api.openai.com" in body["llm_hosts"]
+    assert body["network_choices"] == ["full", "proxy", "none"]
+    saved = json.loads((Path(os.environ["MIRA_HOME"]) / "config.json").read_text())["tools"]["exec"]
+    assert saved == {"sandboxAllowedHosts": ["hospital.example"], "sandboxNetwork": "proxy"}
+    # Applied without a restart; model provider hosts stay refused.
+    assert egress.decide_host("mirror.hospital.example")[0]
+    await _put(ui_channel, {"hosts": ["api.openai.com"]})
+    assert not egress.decide_host("api.openai.com")[0]
+    status = json.loads((await ui_channel._handle_get_sandbox_allowlist(None)).text)
+    assert status["hosts"] == ["api.openai.com"] and status["network"] == "proxy"
+
+
+@pytest.mark.asyncio
+async def test_settings_api_refuses_bad_input_and_policy_locked_network(ui_channel) -> None:  # noqa: F811
+    assert (await _put(ui_channel, {"hosts": ["https://x.org/path"]})).status == 400
+    assert (await _put(ui_channel, {"network": "open"})).status == 400
+    assert (await _put(ui_channel, {})).status == 400
+    host_policy.POLICY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    host_policy.POLICY_PATH.write_text('[sandbox]\nnetwork = "proxy"\nallowed_hosts = ["mirror.hospital.example"]\n')
+    host_policy.reset_cache()
+    try:
+        locked = await _put(ui_channel, {"network": "full"})
+        assert locked.status == 403 and json.loads(locked.text)["code"] == host_policy.LOCKED_ERROR_CODE
+        assert (await _put(ui_channel, {"network": "none"})).status == 200
+        status = json.loads((await ui_channel._handle_get_sandbox_allowlist(None)).text)
+        assert status["admin_hosts"] == ["mirror.hospital.example"]
+        assert status["network_choices"] == ["proxy", "none"]
+    finally:
+        host_policy.POLICY_PATH.unlink()
+        host_policy.reset_cache()

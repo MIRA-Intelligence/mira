@@ -1472,6 +1472,8 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/send-log/export", self._handle_send_log_export)
         self._app.router.add_get("/api/vault", self._handle_get_vault)
         self._app.router.add_put("/api/vault", self._handle_put_vault)
+        self._app.router.add_get("/api/sandbox/allowlist", self._handle_get_sandbox_allowlist)
+        self._app.router.add_put("/api/sandbox/allowlist", self._handle_put_sandbox_allowlist)
         self._app.router.add_get("/api/private-memory", self._handle_private_memory)
         self._app.router.add_post("/api/private-memory/promote", self._handle_promote_private_memory)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
@@ -2206,7 +2208,7 @@ class UiChannel(BaseChannel):
         elif origin in allowed:
             resp.headers["Access-Control-Allow-Origin"] = origin
 
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Mira-Request-Id"
         resp.headers["Access-Control-Expose-Headers"] = "X-Mira-Request-Id"
         return resp
@@ -3241,6 +3243,70 @@ class UiChannel(BaseChannel):
         vault.configure(VaultConfig(paths=cleaned))
         self._audit(source="ui", action="api_vault_updated", details={"paths": cleaned})
         return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_get_sandbox_allowlist(self, request: web.Request) -> web.Response:
+        """The hosts commands may reach through the sandbox egress proxy."""
+        from mira_engine.security import egress
+
+        config = config_loader.load_config(config_loader.get_config_path().expanduser().resolve())
+        return web.json_response(await asyncio.to_thread(egress.status, config))
+
+    async def _handle_put_sandbox_allowlist(self, request: web.Request) -> web.Response:
+        """Replace ``tools.exec.sandboxAllowedHosts`` and/or set ``sandboxNetwork``; applied at once."""
+        from mira_engine.security import egress
+        from mira_engine.utils.locks import atomic_write_text
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        if not isinstance(body, dict) or not ({"hosts", "network"} & set(body)):
+            return web.json_response({"error": "body must be {\"hosts\": [host, ...], \"network\": mode}"},
+                                     status=400)
+        updates: dict[str, Any] = {}
+        if "hosts" in body:
+            if not isinstance(body["hosts"], list):
+                return web.json_response({"error": "hosts must be a list"}, status=400)
+            try:
+                updates["sandboxAllowedHosts"] = egress.validate_hosts(body["hosts"])
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+        if "network" in body:
+            network = body["network"]
+            if network not in ("full", "proxy", "none"):
+                return web.json_response({"error": "network must be full, proxy or none"}, status=400)
+            if network not in egress.network_choices():
+                return web.json_response(
+                    {"error": f"the host policy does not allow sandbox network {network!r}",
+                     "code": LOCKED_ERROR_CODE}, status=403)
+            updates["sandboxNetwork"] = network
+        config_path = config_loader.get_config_path().expanduser().resolve()
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        except (OSError, ValueError) as exc:
+            return web.json_response({"error": f"cannot read {config_path}: {exc}"}, status=500)
+        if not isinstance(data, dict):
+            data = {}
+        tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
+        exec_section = tools.get("exec") if isinstance(tools.get("exec"), dict) else {}
+        data["tools"] = {**tools, "exec": {**exec_section, **updates}}
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(config_path, json.dumps(data, indent=2, ensure_ascii=False))
+        except OSError as exc:
+            return web.json_response({"error": f"cannot save {config_path}: {exc}"}, status=500)
+        config = config_loader.load_config(config_path)
+        # The exec tool picks up a new sandboxNetwork through the runtime reload.
+        if "sandboxNetwork" in updates and self._on_runtime_config_updated is not None:
+            try:
+                await self._on_runtime_config_updated(config, self.projects_root)
+            except Exception as exc:
+                logger.exception("Failed to apply the sandbox network change")
+                return web.json_response({"error": f"failed to apply: {exc}"}, status=500)
+        else:
+            egress.configure(config)
+        self._audit(source="ui", action="api_sandbox_allowlist_updated", details=updates)
+        return web.json_response(await asyncio.to_thread(egress.status, config))
 
     async def _handle_private_memory(self, request: web.Request) -> web.Response:
         """The private MEMORY.md (what the private Dream learned), for the user to review."""
