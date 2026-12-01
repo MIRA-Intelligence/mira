@@ -684,6 +684,16 @@ class OutboundConfig(Base):
     send_log_retention_days: int = Field(default=30, ge=1, le=3650)  # 发送记录 older than this is deleted
 
 
+class VaultConfig(Base):
+    """Folders of private files that only the ``vault`` tool reads (security/vault.py).
+
+    ``<MIRA_HOME>/vault`` is always a vault; ``paths`` adds more (e.g.
+    ``~/Documents/patients``). Only the user changes them, in Mira's settings.
+    """
+
+    paths: list[str] = Field(default_factory=list)
+
+
 class ToolsConfig(Base):
     """Tools configuration."""
 
@@ -705,6 +715,7 @@ class Config(BaseSettings):
     api: ApiConfig = Field(default_factory=ApiConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    vault: VaultConfig = Field(default_factory=VaultConfig)
 
     # The user's own values of settings the host policy overrides
     # (security/host_policy.py), keyed by config.json path; save_config writes

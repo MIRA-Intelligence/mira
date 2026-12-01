@@ -22,7 +22,7 @@ from mira_engine.agent.tools.bg import (
 )
 from mira_engine.agent.tools.sandbox import SandboxSpec, bwrap_argv, sandbox_available
 from mira_engine.config.paths import get_media_dir
-from mira_engine.security import outbound
+from mira_engine.security import outbound, vault
 from mira_engine.security.network import contains_internal_url
 
 if TYPE_CHECKING:
@@ -850,6 +850,11 @@ class ExecTool(Tool):
 
         if contains_internal_url(cmd):
             return "Error: Command blocked by safety guard (internal/private URL detected)"
+
+        # Best effort where no sandbox hides the vault: naming it is refused.
+        if vault.is_vault(cwd) or any(vault.is_vault(raw.strip()) for raw in self._extract_absolute_paths(cmd)):
+            return ("Error: Command blocked: it uses a vault folder. Shell commands cannot touch the "
+                    "vault; use the vault tool (copy a file into a private chat to work on it).")
 
         if self.restrict_to_workspace:
             if re.search(r"(?:^|\s)\.\.(?:$|\s|/|\\)", cmd) or "..\\" in cmd or "../" in cmd:

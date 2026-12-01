@@ -1440,6 +1440,8 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/sessions/{session_id}/send-log", self._handle_send_log)
         self._app.router.add_get("/api/sessions/{session_id}/send-log/{record_id}", self._handle_send_log_record)
         self._app.router.add_get("/api/send-log/export", self._handle_send_log_export)
+        self._app.router.add_get("/api/vault", self._handle_get_vault)
+        self._app.router.add_put("/api/vault", self._handle_put_vault)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
@@ -3163,6 +3165,47 @@ class UiChannel(BaseChannel):
             charset="utf-8",
             headers={"Content-Disposition": _attachment_disposition(f"mira-send-log-{stamp}.{fmt}")},
         )
+
+    async def _handle_get_vault(self, request: web.Request) -> web.Response:
+        """The vault folders with what the settings page warns about."""
+        from mira_engine.security import vault
+
+        return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_put_vault(self, request: web.Request) -> web.Response:
+        """Replace ``vault.paths``; the only way they change (agents cannot write the config)."""
+        from mira_engine.config.schema import VaultConfig
+        from mira_engine.security import vault
+        from mira_engine.security.host_policy import HostPolicyError
+        from mira_engine.utils.locks import atomic_write_text
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        paths = body.get("paths") if isinstance(body, dict) else None
+        if not isinstance(paths, list):
+            return web.json_response({"error": "body must be {\"paths\": [folder, ...]}"}, status=400)
+        config_path = config_loader.get_config_path().expanduser().resolve()
+        try:
+            cleaned = vault.validate_paths(paths, config_loader.load_config(config_path))
+        except (ValueError, HostPolicyError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        except (OSError, ValueError) as exc:
+            return web.json_response({"error": f"cannot read {config_path}: {exc}"}, status=500)
+        if not isinstance(data, dict):
+            data = {}
+        data["vault"] = {**(data.get("vault") if isinstance(data.get("vault"), dict) else {}), "paths": cleaned}
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(config_path, json.dumps(data, indent=2, ensure_ascii=False))
+        except OSError as exc:
+            return web.json_response({"error": f"cannot save {config_path}: {exc}"}, status=500)
+        vault.configure(VaultConfig(paths=cleaned))
+        self._audit(source="ui", action="api_vault_updated", details={"paths": cleaned})
+        return web.json_response(await asyncio.to_thread(vault.status))
 
     async def _handle_skill_history(self, request: web.Request) -> web.Response:
         """Page backwards through persisted load facts, never infer success from old audits."""

@@ -19,16 +19,15 @@ from mira_engine.agent.tools.schema import (
 )
 from mira_engine.config.loader import get_config_path, get_home_dir
 from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir
-from mira_engine.security import outbound
+from mira_engine.security import outbound, vault
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
 
 def _is_under(path: Path, directory: Path) -> bool:
     directory = directory.resolve()
-    if sys.platform == "darwin":
-        # APFS is case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
-        inner, outer = str(path).casefold(), str(directory).casefold()
-        return inner == outer or inner.startswith(outer.rstrip("/") + "/")
+    if sys.platform in ("darwin", "win32"):
+        # APFS and NTFS are case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
+        return vault.inside(path, directory)
     try:
         path.relative_to(directory)
         return True
@@ -64,11 +63,19 @@ def _is_engine_owned(path: Path) -> bool:
 
 
 def _is_private_data(path: Path) -> bool:
-    """``MIRA_HOME/private``: private chats' history and the send log, with full payloads.
+    """``MIRA_HOME/private`` (private chats' history, the send log with full
+    payloads) or a vault folder.
 
-    No agent reads it: a normal session could otherwise pass it on.
+    No file tool reads them: a normal session could otherwise pass them on.
+    Vault files are read only through the audited ``vault`` tool.
     """
-    return _is_under(path, get_home_dir().expanduser().resolve() / "private")
+    return _is_under(path, get_home_dir().expanduser().resolve() / "private") or vault.is_vault(path)
+
+
+def _private_data_error(path: Path) -> str:
+    if vault.is_vault(path):
+        return f"{path} is in the vault; file tools cannot open it. Use the vault tool to read vault files."
+    return f"{path} holds Mira's private records; agents may not open it."
 
 
 def _resolve_path(
@@ -183,7 +190,7 @@ class _FsTool(Tool):
             extra_allowed_dirs=extra_allowed_dirs,
         )
         if _is_private_data(resolved):
-            raise PermissionError(f"{resolved} holds Mira's private records; agents may not open it.")
+            raise PermissionError(_private_data_error(resolved))
         return resolved
 
     def _resolve_writable(self, path: str) -> Path:
@@ -556,7 +563,7 @@ class ListDirTool(_FsTool):
             if recursive:
                 for item in sorted(dir_path.rglob("*")):
                     rel = item.relative_to(dir_path)
-                    if any(part in self._IGNORE_DIRS for part in rel.parts) or _is_private_data(item):
+                    if any(part in self._IGNORE_DIRS for part in rel.parts) or _is_private_data(item.resolve()):
                         continue
                     entries.append(str(rel))
             else:
