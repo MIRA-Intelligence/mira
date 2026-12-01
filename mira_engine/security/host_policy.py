@@ -24,6 +24,9 @@ lets administrators restrict what agents may do on a shared host::
     mode = "strict"                # "strict": nothing; "confirm" (default): ask the user
     allowed_hosts = ["pubmed.ncbi.nlm.nih.gov"]  # web_fetch hosts allowed without asking
 
+    [vault]                        # where users may keep vault folders
+    allowed_roots = ["/home", "/data/clinical"]
+
     [[groups]]                     # overrides for members of a Unix group,
     name = "mira-trusted"          # applied in file order after the base
     tools.exec = true
@@ -33,7 +36,9 @@ Each setting is either enforced or left to the user: ``restrict_to_workspace =
 true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"/"seatbelt"``, ``network =
 "none"/"proxy"`` (``proxy`` only replaces ``full``) and ``outbound.mode = "strict"`` are enforced; the opposite values (or no value) leave the choice to
 the user's own config. A group entry can therefore relax the base policy for
-its members. Path lists are combined. An invalid policy file stops the engine
+its members. Path lists are combined. ``vault.allowed_roots`` limits the
+folders a user can add as a vault (the default ``<MIRA_HOME>/vault`` is always
+allowed); without it any folder can be one. An invalid policy file stops the engine
 from starting rather than being ignored.
 """
 
@@ -59,6 +64,7 @@ _SANDBOX_MODES = {"", "off", "bwrap", "seatbelt"}
 _NETWORK_MODES = {"full", "none", "proxy"}
 _OUTBOUND_KEYS = {"mode", "allowed_hosts"}
 _OUTBOUND_MODES = {"confirm", "strict"}
+_VAULT_KEYS = {"allowed_roots"}
 
 # Config paths (by alias, as written in config.json) the policy can enforce.
 RESTRICT_PATH = ("tools", "restrictToWorkspace")
@@ -94,6 +100,7 @@ class HostPolicy:
     read_write_paths: tuple[str, ...] = ()
     outbound_strict: bool = False
     outbound_allowed_hosts: tuple[str, ...] = ()
+    vault_allowed_roots: tuple[str, ...] = ()
 
     @property
     def active(self) -> bool:
@@ -122,6 +129,7 @@ class HostPolicy:
             "locked": self.locked_settings(),
             "plugin_install": not self.plugin_install_disabled,
             "outbound_strict": self.outbound_strict,
+            "vault_allowed_roots": list(self.vault_allowed_roots),
         }
 
 
@@ -185,6 +193,10 @@ def _apply_layer(state: dict[str, Any], layer: dict[str, Any], where: str, path:
         _require(isinstance(hosts, list) and all(isinstance(h, str) and h.strip() for h in hosts),
                  path, "outbound.allowed_hosts must be a list of host names")
         state["outbound_allowed_hosts"] = [*state["outbound_allowed_hosts"], *(h.strip().lower() for h in hosts)]
+    vault = _check_section(layer.get("vault", {}), _VAULT_KEYS, f"{where}vault", path)
+    if "allowed_roots" in vault:
+        state["vault_allowed_roots"] = [*state["vault_allowed_roots"],
+                                        *_paths(vault["allowed_roots"], "vault.allowed_roots", path)]
 
 
 def _user_groups() -> set[str]:
@@ -212,10 +224,10 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise HostPolicyError(f"{path}: {exc}") from None
-    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "groups"})
+    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "vault", "groups"})
     _require(not unknown, path, f"unknown section(s): {', '.join(unknown)}")
     state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": [],
-                             "sandbox_allowed_hosts": []}
+                             "sandbox_allowed_hosts": [], "vault_allowed_roots": []}
     _apply_layer(state, data, "", path)
     entries = data.get("groups", [])
     _require(isinstance(entries, list), path, "[[groups]] must be an array of tables")
@@ -223,13 +235,13 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
     matched: list[str] = []
     for index, entry in enumerate(entries):
         _require(isinstance(entry, dict), path, f"groups[{index}] must be a table")
-        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound"})
+        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "vault"})
         _require(not unknown, path, f"unknown key(s) in groups[{index}]: {', '.join(unknown)}")
         name = entry.get("name")
         _require(isinstance(name, str) and bool(name), path, f"groups[{index}].name must be a group name")
         # Validate every entry, even ones that do not apply to this user.
         layer_state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": [],
-                                       "sandbox_allowed_hosts": []}
+                                       "sandbox_allowed_hosts": [], "vault_allowed_roots": []}
         _apply_layer(layer_state, entry, f"groups.{name}.", path)
         if name in member_of:
             matched.append(name)
@@ -249,6 +261,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         read_write_paths=tuple(dict.fromkeys(state["read_write_paths"])),
         outbound_strict=state.get("outbound_mode") == "strict",
         outbound_allowed_hosts=tuple(dict.fromkeys(state["outbound_allowed_hosts"])),
+        vault_allowed_roots=tuple(dict.fromkeys(state["vault_allowed_roots"])),
     )
 
 

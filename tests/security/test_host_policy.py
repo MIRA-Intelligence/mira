@@ -66,6 +66,21 @@ read_write_paths = ["/scratch"]
     ]
 
 
+def test_vault_roots_combine_across_groups() -> None:
+    text = """
+[vault]
+allowed_roots = ["/data/clinical"]
+
+[[groups]]
+name = "research"
+vault.allowed_roots = ["/data/research/"]
+"""
+    assert parse_policy(text, POLICY, groups=set()).vault_allowed_roots == ("/data/clinical",)
+    policy = parse_policy(text, POLICY, groups={"research"})
+    assert policy.vault_allowed_roots == ("/data/clinical", "/data/research")
+    assert policy.summary()["vault_allowed_roots"] == ["/data/clinical", "/data/research"]
+
+
 def test_permissive_values_enforce_nothing() -> None:
     policy = parse_policy("""
 [tools]
@@ -117,6 +132,8 @@ tools.exec = false
     ("[[groups]]\ntools.exec = false\n", "groups[0].name"),
     ("[[groups]]\nname = 'x'\nsandbox.network = 'some'\n", "sandbox.network"),
     ("not toml = = 1", "policy.toml"),
+    ("[vault]\nallowed_roots = ['relative']\n", "vault.allowed_roots"),
+    ("[vault]\npaths = ['/x']\n", "unknown key(s) in [vault]: paths"),
 ])
 def test_invalid_policy_is_an_error(text: str, message: str) -> None:
     with pytest.raises(HostPolicyError, match=message.replace("(", r"\(").replace(")", r"\)").replace("[", r"\[")):

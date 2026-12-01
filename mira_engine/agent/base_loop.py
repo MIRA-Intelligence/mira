@@ -64,6 +64,7 @@ from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
+from mira_engine.agent.tools.vault import VaultTool
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -514,6 +515,7 @@ class BaseAgentLoop:
         if self._knowledge_scope is not None:
             self.tools.register(KnowledgeSearchTool(self._knowledge_scope))
             self.tools.register(KnowledgeReadTool(self._knowledge_scope))
+        self.tools.register(VaultTool())
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
         self.tools.register(WorkflowInteractionTool())

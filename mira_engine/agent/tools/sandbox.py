@@ -108,12 +108,13 @@ def private_dirs() -> tuple[Path, ...]:
 
     A sandbox may reach the network, so anything it can read can leave the
     machine (``curl -F @...``). The long-term mind (USER.md, MEMORY.md, the
-    history) therefore stays out of every sandbox, as does ``MIRA_HOME/private``
-    (private chats' history, the send log).
+    history) therefore stays out of every sandbox, as do ``MIRA_HOME/private``
+    (private chats' history, the send log) and the vault folders.
     """
     from mira_engine.config.paths import get_home_dir, get_mind_dir
+    from mira_engine.security import vault
 
-    return (get_mind_dir().resolve(), (get_home_dir().expanduser() / "private").resolve())
+    return (get_mind_dir().resolve(), (get_home_dir().expanduser() / "private").resolve(), *vault.roots())
 
 
 def _exposes(path: Path, private: tuple[Path, ...]) -> bool:
@@ -161,15 +162,22 @@ class SandboxSpec:
             resolved = (_resolve(value) for value in values if str(value).strip())
             return tuple(dict.fromkeys(path for path in resolved if path is not None))
 
+        from mira_engine.security import vault
+
         private = private_dirs()
         read_only, read_write = paths(read_only_paths), paths(read_write_paths)
         # Admin and user paths are mounted before the Mira home is masked, so
         # only one inside private data could show it: refuse rather than hide it.
         for path in (*read_only, *read_write):
             if any(_inside(path, p) for p in private):
-                raise ValueError(f"{path} is private (the long-term mind, private chats, the send log) and cannot be mounted in the sandbox")
+                raise ValueError(f"{path} is private (the long-term mind, private chats, the send log, the vault) and cannot be mounted in the sandbox")
+            if (root := vault.contained_in(path)) is not None:
+                raise ValueError(f"{path} contains the vault {root}; remove it from the sandbox paths or move the vault")
+        workspace_path = Path(workspace).expanduser().resolve()
+        if vault.is_vault(workspace_path):
+            raise ValueError(f"{workspace_path} is in the vault; commands cannot run there")
         return cls(
-            workspace=Path(workspace).expanduser().resolve(),
+            workspace=workspace_path,
             network=network == "full",
             read_only=read_only,
             read_write=read_write,
@@ -245,6 +253,10 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
     if _inside(mira_home, workspace):
         # A workspace that contains the Mira home (e.g. the home directory).
         args += mask_mira_home(only_inside=True)
+    for path in private_dirs():
+        # A vault inside the workspace is hidden behind an empty folder.
+        if path != workspace and _inside(path, workspace) and not _inside(path, mira_home) and path.is_dir():
+            args += ["--tmpfs", str(path)]
     if spec.proxy is not None and spec.proxy.socket is not None:
         args += ["--bind", str(spec.proxy.socket), str(spec.proxy.socket)]
     args += ["--chdir", str(target_cwd), "--"]
