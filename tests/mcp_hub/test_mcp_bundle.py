@@ -86,7 +86,7 @@ def _paper2agent_zip() -> bytes:
     })
 
 
-def _stage(data: bytes, tmp_path: Path) -> tuple[str, list[str]]:
+def _stage(data: bytes, tmp_path: Path) -> tuple[str, int]:
     archive = tmp_path / "bundle.zip"
     archive.write_bytes(data)
     token = bundle.new_token()
@@ -94,8 +94,8 @@ def _stage(data: bytes, tmp_path: Path) -> tuple[str, list[str]]:
 
 
 def test_plan_inferred_from_a_paper2agent_bundle(tmp_path) -> None:
-    token, warnings = _stage(_paper2agent_zip(), tmp_path)
-    plan = bundle.read_plan(token, warnings)
+    token, skipped = _stage(_paper2agent_zip(), tmp_path)
+    plan = bundle.read_plan(token, skipped)
 
     assert plan.source == "inferred"
     assert plan.name == "x"
@@ -106,7 +106,7 @@ def test_plan_inferred_from_a_paper2agent_bundle(tmp_path) -> None:
     assert plan.env == {"PYTHONPATH": "src:repo/X"}
     assert plan.tool_timeout == bundle.DEFAULT_TOOL_TIMEOUT
     # The shipped .venv and caches are dropped, not extracted.
-    assert any("Skipped" in w for w in plan.warnings)
+    assert plan.skipped_entries == 3
     root = bundle.bundle_root(bundle.staged_dir(token))
     assert not (root / "repo/X/.venv").exists()
     assert not (root / "src/__pycache__").exists()

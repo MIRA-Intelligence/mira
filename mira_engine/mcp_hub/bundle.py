@@ -28,7 +28,7 @@ import secrets
 import shutil
 import zipfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -69,7 +69,7 @@ class BundlePlan:
     inputs: list[dict[str, Any]]
     tool_timeout: int
     source: str  # "manifest" or "inferred"
-    warnings: list[str] = field(default_factory=list)
+    skipped_entries: int = 0  # bundled environment/cache files left out when staging
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -105,8 +105,8 @@ def _skipped(parts: tuple[str, ...]) -> bool:
     return bool(set(parts) & SKIPPED_DIRS) or (bool(parts) and parts[-1] == ".DS_Store")
 
 
-def stage_archive(archive: Path, token: str) -> list[str]:
-    """Extract a ZIP into the staging area. Returns warnings."""
+def stage_archive(archive: Path, token: str) -> int:
+    """Extract a ZIP into the staging area. Returns how many entries were skipped."""
     dest = _staging_root() / token
     dest.mkdir(parents=True, exist_ok=False)
     skipped = 0
@@ -144,11 +144,11 @@ def stage_archive(archive: Path, token: str) -> list[str]:
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise
-    return _skip_warning(skipped)
+    return skipped
 
 
-def stage_directory(source: Path, token: str) -> list[str]:
-    """Copy a bundle folder into the staging area. Returns warnings."""
+def stage_directory(source: Path, token: str) -> int:
+    """Copy a bundle folder into the staging area. Returns how many entries were skipped."""
     dest = _staging_root() / token
     skipped = 0
 
@@ -166,13 +166,7 @@ def stage_directory(source: Path, token: str) -> list[str]:
     if any(p.is_symlink() for p in dest.rglob("*")):
         shutil.rmtree(dest, ignore_errors=True)
         raise BundleError("the folder contains symlinks; package it as a ZIP without them")
-    return _skip_warning(skipped)
-
-
-def _skip_warning(skipped: int) -> list[str]:
-    if not skipped:
-        return []
-    return [f"Skipped {skipped} bundled environment or cache entries; MIRA builds its own environment."]
+    return skipped
 
 
 def bundle_root(staged: Path) -> Path:
@@ -250,9 +244,8 @@ def _relative_file(root: Path, value: Any, label: str) -> str:
     return PurePosixPath(rel).as_posix()
 
 
-def read_plan(token: str, extra_warnings: list[str] | None = None) -> BundlePlan:
+def read_plan(token: str, skipped_entries: int = 0) -> BundlePlan:
     root = bundle_root(staged_dir(token))
-    warnings = list(extra_warnings or [])
     manifest_path = root / MANIFEST
     if manifest_path.is_file():
         try:
@@ -282,8 +275,6 @@ def read_plan(token: str, extra_warnings: list[str] | None = None) -> BundlePlan
             if (root / rel).is_file():
                 requirements = rel
                 break
-    if not requirements:
-        warnings.append("No requirements.txt found; the environment will only have Python itself.")
 
     usage = _usage_text(root)
     python = str(manifest.get("python") or _usage_python(usage)).strip()
@@ -319,7 +310,7 @@ def read_plan(token: str, extra_warnings: list[str] | None = None) -> BundlePlan
         inputs=inputs,
         tool_timeout=tool_timeout,
         source=source,
-        warnings=warnings,
+        skipped_entries=skipped_entries,
     )
 
 
@@ -382,8 +373,10 @@ async def install_bundle(
         python = python_env.venv_python_path(venv)
         if plan.requirements:
             # Requirements may hold paths relative to the bundle root (e.g. "-e repo/X").
-            await _run([str(uv.path), "pip", "install", "--python", str(python), "-r", plan.requirements],
-                       cwd=dest, env=uv_env, log=log)
+            # Compile now: a fresh scientific stack otherwise compiles on the server's first start,
+            # which can take longer than an MCP client waits.
+            await _run([str(uv.path), "pip", "install", "--compile-bytecode", "--python", str(python),
+                        "-r", plan.requirements], cwd=dest, env=uv_env, log=log)
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise

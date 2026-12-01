@@ -38,6 +38,8 @@ ConfigUpdatedFn = Callable[[Config], Awaitable[None]]
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 # First runs of npx/uvx download the package, so a test may take a while.
 TEST_TIMEOUT_S = 120
+# A freshly installed bundle's first start also builds caches (fonts, numba, ...).
+BUNDLE_FIRST_START_TIMEOUT_S = 600
 # Fields a PATCH may change; everything else in the config is left as is.
 _EDITABLE = {"command", "args", "url", "tool_timeout", "enabled_tools"}
 MAX_BUNDLE_UPLOAD_BYTES = 2 * 1024**3
@@ -289,7 +291,7 @@ class McpHttpApi:
         token = bundle.new_token()
         try:
             if request.content_type.startswith("multipart/"):
-                warnings = await self._stage_upload(request, token)
+                skipped = await self._stage_upload(request, token)
             else:
                 body = await self._json(request)
                 raw = str(body.get("path") or "").strip()
@@ -297,12 +299,12 @@ class McpHttpApi:
                     return _error("upload a ZIP as 'file' or give a local 'path'", 400)
                 path = Path(raw).expanduser()
                 if path.is_dir():
-                    warnings = await asyncio.to_thread(bundle.stage_directory, path, token)
+                    skipped = await asyncio.to_thread(bundle.stage_directory, path, token)
                 elif path.is_file() and path.suffix.lower() == ".zip":
-                    warnings = await asyncio.to_thread(bundle.stage_archive, path, token)
+                    skipped = await asyncio.to_thread(bundle.stage_archive, path, token)
                 else:
                     return _error(f"not a folder or .zip file: {raw}", 400)
-            plan = await asyncio.to_thread(bundle.read_plan, token, warnings)
+            plan = await asyncio.to_thread(bundle.read_plan, token, skipped)
         except bundle.BundleError as exc:
             bundle.discard(token)
             return _error(str(exc), 400)
@@ -312,7 +314,7 @@ class McpHttpApi:
         self._audit("api_mcp_bundle_staged", {"token": token, "source": plan.source, "entry": plan.entry})
         return web.json_response(plan.to_dict())
 
-    async def _stage_upload(self, request: web.Request, token: str) -> list[str]:
+    async def _stage_upload(self, request: web.Request, token: str) -> int:
         try:
             reader = await request.multipart()
         except Exception:
@@ -408,8 +410,8 @@ class McpHttpApi:
                 await asyncio.to_thread(bundle.remove_bundle, name)
                 raise bundle.BundleError(payload.get("error") or f"could not save the server ({response.status})")
             job["overview"] = payload
-            log("Starting the server to list its tools")
-            job["test"] = await probe_server(server, timeout=TEST_TIMEOUT_S)
+            log("Starting the server to list its tools (the first start can take a few minutes)")
+            job["test"] = await probe_server(server, timeout=BUNDLE_FIRST_START_TIMEOUT_S)
             job["state"] = "succeeded"
         except (bundle.BundleError, PythonEnvError, OSError) as exc:
             job["state"], job["error"] = "failed", str(exc)
