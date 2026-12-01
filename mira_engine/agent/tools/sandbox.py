@@ -1,6 +1,10 @@
-"""bubblewrap sandbox for agent shell commands (``tools.exec.sandbox = "bwrap"``).
+"""Sandbox backends for agent shell commands (``tools.exec.sandbox``).
 
-The sandbox starts from an empty root and mounts only what a command needs:
+A backend turns a :class:`SandboxSpec` (what one command may see) into the
+argv that runs the command confined. :func:`get_backend` maps the configured
+mode to its backend; ``""`` means no sandbox.
+
+``bwrap`` (bubblewrap, Linux) starts from an empty root and mounts only what a command needs:
 
 - system directories read-only (``/usr``, ``/etc``, ``/opt``, ...), ``/proc``
   (own pid namespace), a minimal ``/dev`` plus GPU device nodes, ``/sys``
@@ -33,6 +37,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from mira_engine.config.paths import get_media_dir
 
@@ -240,9 +245,43 @@ def reset_probe_cache() -> None:
         _probe_cache.clear()
 
 
+# ── backends ─────────────────────────────────────────────────────────
+
+
+class SandboxBackend(Protocol):
+    name: str
+
+    def available(self, network: bool = True) -> tuple[bool, str]:
+        """Whether the backend works on this host, and why not."""
+
+    def argv(self, spec: SandboxSpec, cwd: str | Path | None = None,
+             env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str] | None]:
+        """The argv prefix (append the command) and the environment to run it with."""
+
+
+class BwrapBackend:
+    name = BWRAP
+
+    def available(self, network: bool = True) -> tuple[bool, str]:
+        return sandbox_available(network)
+
+    def argv(self, spec: SandboxSpec, cwd: str | Path | None = None,
+             env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str] | None]:
+        return bwrap_argv(spec, cwd), env
+
+
+_BACKENDS: dict[str, SandboxBackend] = {BWRAP: BwrapBackend()}
+
+
+def get_backend(mode: str | None) -> SandboxBackend | None:
+    """The backend for ``tools.exec.sandbox``; None for no sandbox or an unknown mode."""
+    return _BACKENDS.get(mode or "")
+
+
 def sandbox_status(mode: str, *, network: str = "full") -> dict[str, object]:
     """Sandbox state for /api/status."""
-    if mode != "bwrap":
+    backend = get_backend(mode)
+    if backend is None:
         return {"mode": mode or None, "network": None, "available": None, "reason": None}
-    ok, reason = sandbox_available(network != "none")
+    ok, reason = backend.available(network != "none")
     return {"mode": mode, "network": network, "available": ok, "reason": reason or None}
