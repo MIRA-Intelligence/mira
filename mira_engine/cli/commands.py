@@ -1443,9 +1443,10 @@ def gateway(
     cron_store_path = _workspace_cron_store(config)
     cron = CronService(cron_store_path)
 
-    from mira_engine.security import outbound
+    from mira_engine.security import egress, outbound
 
     outbound.configure(config.tools.outbound)
+    egress.configure(config)
     # Create agent with cron service
     agent = AgentLoop(
         bus=bus,
@@ -1615,6 +1616,7 @@ def gateway(
         next_workspace = projects_root.expanduser()
 
         outbound.configure(next_config.tools.outbound)
+        egress.configure(next_config)
         await agent.reconfigure_runtime(
             provider=next_provider,
             model=next_config.agents.defaults.primary_model,
