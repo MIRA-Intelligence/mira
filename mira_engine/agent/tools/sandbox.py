@@ -205,6 +205,11 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
         # A vault inside the workspace is hidden behind an empty folder.
         if path != workspace and _inside(path, workspace) and not _inside(path, mira_home) and path.is_dir():
             args += ["--tmpfs", str(path)]
+    from mira_engine.security.outbound import private_records_in
+
+    for record in private_records_in(workspace):
+        # Private conversations' logs in the workspace read as empty files.
+        args += ["--ro-bind", "/dev/null", str(record)]
     args += ["--chdir", str(target_cwd), "--"]
     return args
 

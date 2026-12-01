@@ -8,6 +8,9 @@ Before this layout, the prompt told the model "Project Directory:
 projects/<chat-id>" without saying what it was relative to, so files ended up
 in ``<workspace>/.mira/projects/<chat-id>`` or ``<workspace>/projects/<chat-id>``.
 A chat that already has such a folder keeps using it.
+
+A private chat works in ``MIRA_HOME/private/chats/<chat-id>/`` instead; files
+from before it became private stay where they were.
 """
 
 from __future__ import annotations
@@ -35,6 +38,23 @@ def chat_workdir(workspace: Path, chat_id: str) -> Path:
         if legacy.is_dir():
             return legacy
     return current
+
+
+def private_chat_workdir(chat_id: str) -> Path:
+    """A private chat's folder: ``MIRA_HOME/private/chats/<chat-id>``.
+
+    Only that chat's own turns can see it; normal sessions' tools cannot.
+    """
+    from mira_engine.config.loader import get_home_dir
+
+    return get_home_dir().expanduser().resolve() / "private" / CHATS_DIRNAME / validate_project_id(chat_id)
+
+
+def ensure_private_chat_workdir(chat_id: str) -> Path:
+    path = private_chat_workdir(chat_id)
+    for directory in (path.parent.parent, path.parent, path):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
 
 
 def ensure_chat_workdir(workspace: Path, chat_id: str) -> Path:

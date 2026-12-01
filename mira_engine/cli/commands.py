@@ -1486,7 +1486,7 @@ def gateway(
         from mira_engine.agent.tools.message import MessageTool
 
         if job.id == DREAM_JOB_ID:
-            await agent.dream.run()
+            await agent.run_dreams()
             return None
         reminder_note = (
             "[Scheduled Task] Timer finished.\n\n"

@@ -34,7 +34,7 @@ from mira_engine.observability import correlation_id, diagnostic_context, emit_e
 from mira_engine.agent.context import ContextBuilder
 from mira_engine.agent.token_usage import record_token_usage, track_token_usage
 from mira_engine.agent.hook import AgentHook, AgentHookContext, CompositeHook
-from mira_engine.agent.memory import Consolidator, Dream, MemoryStore
+from mira_engine.agent.memory import Consolidator, Dream, MemoryStore, PrivateMemoryStore
 from mira_engine.agent.python_runtime_hint import build_python_runtime_hint
 from mira_engine.agent.routing import RoutedProviderManager
 from mira_engine.agent.runner import AgentRunner
@@ -279,6 +279,19 @@ class BaseAgentLoop:
             max_batch_size=dream_config.max_batch_size,
             max_iterations=dream_config.max_iterations,
         )
+        # Private chats' history goes to MIRA_HOME/private/mind and is folded there.
+        self.private_dream = Dream(
+            store=PrivateMemoryStore(),
+            provider=self.provider,
+            model=dream_config.model_override or self.model,
+            max_batch_size=dream_config.max_batch_size,
+            max_iterations=dream_config.max_iterations,
+        )
+
+    async def run_dreams(self) -> bool:
+        """The shared Dream, then the private one; True if either did work."""
+        did_work = await self.dream.run()
+        return await self.private_dream.run() or did_work
 
     def configure_dream(self, config: DreamConfig) -> None:
         """Apply the configured Dream batch size, tool budget and model override."""

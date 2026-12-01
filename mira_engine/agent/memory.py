@@ -28,6 +28,7 @@ from mira_engine.utils.helpers import (
 from mira_engine.utils.locks import (
     atomic_write_text,
     interprocess_lock,
+    locked_update_text,
     locked_write_text,
 )
 from mira_engine.utils.prompt_templates import render_template
@@ -545,13 +546,20 @@ class MemoryStore:
             global_term = ""
         if _is_memory_scaffold(local_term):
             local_term = ""
-        if not self.is_project:
-            return f"## Long-term Memory\n{local_term}" if local_term else ""
         parts = []
-        if global_term:
-            parts.append(f"## Long-term Memory\n{global_term}")
-        if local_term:
-            parts.append(f"## Project Memory\n{local_term}")
+        if not self.is_project:
+            if local_term:
+                parts.append(f"## Long-term Memory\n{local_term}")
+        else:
+            if global_term:
+                parts.append(f"## Long-term Memory\n{global_term}")
+            if local_term:
+                parts.append(f"## Project Memory\n{local_term}")
+        if outbound.get_turn().sensitive:
+            # Private sessions also read what the private Dream learned; nothing flows back.
+            private_term = _read_text(private_mind_dir() / "MEMORY.md").strip()
+            if private_term and not _is_memory_scaffold(private_term):
+                parts.append(f"## Private Memory\n{private_term}")
         return "\n\n".join(parts)
 
     @staticmethod
@@ -783,6 +791,77 @@ history_entry: the key events, decisions, and facts learned about the user. Star
             return False
 
 
+class PrivateMemoryStore(MemoryStore):
+    """The private mind in ``MIRA_HOME/private/mind``: private chats' history and the
+    MEMORY.md the private Dream folds it into.
+
+    Private sessions read it next to the shared mind; nothing in it flows back
+    there except what the user promotes (``promote_private_fact``).
+    """
+
+    def __init__(self, max_history_entries: int = 1000):
+        from mira_engine.config.paths import get_mind_dir, get_workspace_path
+
+        self.workspace = get_workspace_path(None)
+        self.max_history_entries = max_history_entries
+        self.is_project = False
+        self.mind_dir = self.memory_dir = private_mind_dir()
+        self.memory_file = self.memory_dir / "MEMORY.md"
+        self.history_file = self.memory_dir / "HISTORY.md"
+        self.history_jsonl_file = self.memory_dir / "history.jsonl"
+        self.legacy_history_file = self.history_file
+        self._legacy_history_backup_file = self.memory_dir / "HISTORY.md.bak"
+        self._dream_cursor_file = self.memory_dir / ".dream_cursor"
+        # There is no private SOUL.md or USER.md: facts about the user go to MEMORY.md.
+        self.soul_file = self.memory_dir / "SOUL.md"
+        self.user_file = self.memory_dir / "USER.md"
+        self.global_memory_file = get_mind_dir() / "MEMORY.md"
+        self._mind_history_file = self.history_jsonl_file
+        self._git = GitStore(self.mind_dir, tracked_files=["MEMORY.md"])
+
+    def ensure_mind_files(self) -> None:
+        if not _read_text(self.memory_file).strip():
+            atomic_write_text(self.memory_file, _PRIVATE_MEMORY_SEED)
+
+
+_PRIVATE_MEMORY_SEED = "# Private Memory\n"
+_PRIVATE_DREAM_NOTE = (
+    "\n\nThis is the PRIVATE memory, built only from the user's private conversations. "
+    "Only MEMORY.md exists here: record every finding, including facts about the user, as "
+    "[MEMORY]. There is no SOUL.md or USER.md to edit."
+)
+
+
+def promote_private_fact(text: str) -> None:
+    """Move one line the user chose from the private MEMORY.md to the shared one.
+
+    Only the user does this, through Mira's interface; no agent or Dream can.
+    """
+    from mira_engine.config.paths import get_mind_dir
+
+    line = text.strip()
+    if not line or "\n" in line:
+        raise ValueError("promote one line at a time")
+    private_file = private_mind_dir() / "MEMORY.md"
+    shared_file = get_mind_dir() / "MEMORY.md"
+    with interprocess_lock(private_file):
+        lines = _read_text(private_file).splitlines()
+        matches = [i for i, existing in enumerate(lines) if existing.strip() == line]
+        if not matches:
+            raise LookupError("that line is not in the private memory")
+
+        def add(shared: str) -> str:
+            shared = shared or _MIND_MEMORY_SEED
+            heading = "## From private conversations"
+            if heading not in shared:
+                shared = shared.rstrip("\n") + f"\n\n{heading}\n"
+            return shared.rstrip("\n") + f"\n{line}\n"
+
+        locked_update_text(shared_file, add)
+        del lines[matches[0]]
+        atomic_write_text(private_file, "\n".join(lines) + "\n")
+
+
 class Consolidator:
     """Lightweight consolidation: summarize old messages into history."""
 
@@ -964,7 +1043,12 @@ class Consolidator:
 
 
 class Dream:
-    """Two-phase processor that folds the mind's unprocessed history into MEMORY.md, USER.md and SOUL.md."""
+    """Two-phase processor that folds the mind's unprocessed history into MEMORY.md, USER.md and SOUL.md.
+
+    Given a :class:`PrivateMemoryStore`, it is the private Dream: it reads private
+    chats' history and edits only the private MEMORY.md, as a private turn (its
+    requests are logged with their content, like a private chat's).
+    """
 
     def __init__(
         self,
@@ -978,6 +1062,7 @@ class Dream:
         if store.is_project:
             raise ValueError("Dream edits the mind in MIRA_HOME, not a project's memory")
         self.store = store
+        self.private = isinstance(store, PrivateMemoryStore)
         self.provider = provider
         self.model = model
         self.max_batch_size = max_batch_size
@@ -991,11 +1076,23 @@ class Dream:
 
         tools = ToolRegistry()
         mind = self.store.mind_dir
-        tools.register(ReadFileTool(workspace=mind, allowed_dir=mind))
-        tools.register(EditFileTool(workspace=mind, allowed_dir=mind, protect_mind=False))
+        private_root = mind if self.private else None
+        tools.register(ReadFileTool(workspace=mind, allowed_dir=mind, private_root=private_root))
+        tools.register(EditFileTool(workspace=mind, allowed_dir=mind, protect_mind=False, private_root=private_root))
         return tools
 
     async def run(self) -> bool:
+        if not self.private:
+            return await self._run()
+        scope = outbound.TurnScope(session_key="dream:private", channel="system", sensitivity=outbound.SENSITIVE,
+                                   attended=False, write_root=str(self.store.mind_dir))
+        token = outbound.set_turn(scope)
+        try:
+            return await self._run()
+        finally:
+            outbound.current_turn.reset(token)
+
+    async def _run(self) -> bool:
         last_cursor = self.store.get_last_dream_cursor()
         entries = self.store.read_unprocessed_history(since_cursor=last_cursor)
         if not entries:
@@ -1012,10 +1109,14 @@ class Dream:
         current_user = self.store.read_user() or "(empty)"
         file_context = (
             f"## Current Date\n{current_date}\n\n"
-            f"## Current MEMORY.md ({len(current_memory)} chars)\n{current_memory}\n\n"
-            f"## Current SOUL.md ({len(current_soul)} chars)\n{current_soul}\n\n"
-            f"## Current USER.md ({len(current_user)} chars)\n{current_user}"
+            f"## Current MEMORY.md ({len(current_memory)} chars)\n{current_memory}"
         )
+        if not self.private:
+            file_context += (
+                f"\n\n## Current SOUL.md ({len(current_soul)} chars)\n{current_soul}\n\n"
+                f"## Current USER.md ({len(current_user)} chars)\n{current_user}"
+            )
+        note = _PRIVATE_DREAM_NOTE if self.private else ""
 
         try:
             phase1_response = await self.provider.chat_with_retry(
@@ -1023,7 +1124,7 @@ class Dream:
                 messages=[
                     {
                         "role": "system",
-                        "content": render_template("agent/dream_phase1.md", strip=True),
+                        "content": render_template("agent/dream_phase1.md", strip=True) + note,
                     },
                     {"role": "user", "content": f"## Conversation History\n{history_text}\n\n{file_context}"},
                 ],
@@ -1038,7 +1139,7 @@ class Dream:
 
         phase2_prompt = f"## Analysis Result\n{analysis}\n\n{file_context}"
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": render_template("agent/dream_phase2.md", strip=True)},
+            {"role": "system", "content": render_template("agent/dream_phase2.md", strip=True) + note},
             {"role": "user", "content": phase2_prompt},
         ]
         try:
