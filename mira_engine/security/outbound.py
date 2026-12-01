@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import threading
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
@@ -39,7 +39,8 @@ if TYPE_CHECKING:
     from mira_engine.config.schema import OutboundConfig
 
 Sensitivity = Literal["normal", "sensitive"]
-OutboundKind = Literal["network", "message", "mcp", "install"]
+# "write": a private turn writing outside its own folder ("writing down").
+OutboundKind = Literal["network", "message", "mcp", "install", "write"]
 Action = Literal["allow", "confirm", "deny"]
 
 SENSITIVE: Sensitivity = "sensitive"
@@ -78,8 +79,46 @@ def set_turn(scope: TurnScope) -> Token:
     return current_turn.set(scope)
 
 
+# Sessions that became private during a turn (by reading the vault), with their
+# new folder. Tool calls and subagents run in their own tasks, so the turn's
+# context variable cannot carry this; later turns start private (marks.json).
+_upgraded: dict[str, str] = {}
+_upgrade_lock = threading.Lock()
+
+
 def get_turn() -> TurnScope:
-    return current_turn.get() or TurnScope()
+    scope = current_turn.get() or TurnScope()
+    if scope.sensitive or not scope.session_key:
+        return scope
+    with _upgrade_lock:
+        write_root = _upgraded.get(scope.session_key)
+    if write_root is None:
+        return scope
+    return replace(scope, sensitivity=SENSITIVE, write_root=write_root)
+
+
+def upgrade_turn(reason: str) -> TurnScope:
+    """Make the current session private for good, from this moment on.
+
+    Used when a normal session reads the vault: the rest of the turn is gated
+    like a private one, and a chat moves its work to its private folder.
+    """
+    scope = get_turn()
+    if scope.sensitive or not scope.session_key:
+        return scope
+    write_root = scope.write_root
+    if not scope.session_key.startswith("project:") and scope.channel == "ui" and scope.chat_id:
+        from mira_engine.chats import ensure_private_chat_workdir
+
+        try:
+            write_root = str(ensure_private_chat_workdir(scope.chat_id))
+        except (OSError, ValueError) as exc:
+            logger.warning("No private folder for chat {}: {}", scope.chat_id, exc)
+    mark_private(session_key=scope.session_key)
+    with _upgrade_lock:
+        _upgraded[scope.session_key] = write_root
+    logger.info("Session {} is now private: {}", scope.session_key, reason)
+    return get_turn()
 
 
 @dataclass(frozen=True)
@@ -221,12 +260,17 @@ def _marks_path() -> Path:
     return _private_dir() / "marks.json"
 
 
+_MARK_KEYS = ("sessions", "projects", "vault_projects")
+
+
 def _read_marks() -> dict[str, list[str]]:
     try:
         data = json.loads(_marks_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"sessions": [], "projects": []}
-    return {key: [str(v) for v in data.get(key, []) if isinstance(v, str)] for key in ("sessions", "projects")}
+        return {key: [] for key in _MARK_KEYS}
+    if not isinstance(data, dict):
+        return {key: [] for key in _MARK_KEYS}
+    return {key: [str(v) for v in data.get(key, []) if isinstance(v, str)] for key in _MARK_KEYS}
 
 
 def _project_key(project_dir: str | Path) -> str:
@@ -315,6 +359,24 @@ def private_records_in(root: Path) -> list[Path]:
         return []
 
 
+def grant_vault_project(project_dir: str | Path) -> None:
+    """The user agreed to work on this vault folder as a (private) project."""
+    from mira_engine.utils.locks import atomic_write_text
+
+    mark_private(project_dir=project_dir)
+    with _marks_lock:
+        marks = _read_marks()
+        if (key := _project_key(project_dir)) not in marks["vault_projects"]:
+            marks["vault_projects"].append(key)
+            path = _marks_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(path, json.dumps(marks, ensure_ascii=False, indent=1))
+
+
+def vault_projects() -> list[str]:
+    return _read_marks()["vault_projects"]
+
+
 def engine_state_in(root: Path) -> tuple[Path, ...]:
     """Files inside a folder the engine acts on later; a private turn may not write them."""
     from mira_engine.config.paths import get_workspace_path
@@ -325,6 +387,39 @@ def engine_state_in(root: Path) -> tuple[Path, ...]:
     return tuple(paths)
 
 
+# Files outside its folder a private session's user allowed it to write, per session.
+_write_grants: dict[str, set[str]] = {}
+
+
+def _engine_state(path: Path) -> bool:
+    """Engine state anywhere: a ``.mira`` folder, or the main workspace's cron
+    jobs and HEARTBEAT.md. A later normal or scheduled turn acts on these."""
+    from mira_engine.agent.tools.sandbox import _inside
+    from mira_engine.config.paths import get_workspace_path
+
+    if ".mira" in path.parts:
+        return True
+    workspace = get_workspace_path(None).resolve(strict=False)
+    return any(_inside(path, state.resolve(strict=False)) for state in engine_state_in(workspace))
+
+
+def needs_write_down(path: Path) -> bool:
+    """Whether a private turn writing ``path`` must ask the user first: outside
+    its own folder, not engine state (always refused), not already allowed."""
+    from mira_engine.agent.tools.sandbox import _inside
+
+    turn = get_turn()
+    if not turn.sensitive or not turn.write_root:
+        return False
+    if _inside(path, Path(turn.write_root).resolve(strict=False)) or _engine_state(path):
+        return False  # its own folder, or refused outright by private_write_error
+    return str(path) not in _write_grants.get(turn.session_key, set())
+
+
+def grant_write_down(session_key: str, path: str) -> None:
+    _write_grants.setdefault(session_key, set()).add(path)
+
+
 def private_write_error(path: Path) -> str | None:
     """Why a private turn may not write ``path``, or None."""
     from mira_engine.agent.tools.sandbox import _inside
@@ -333,11 +428,14 @@ def private_write_error(path: Path) -> str | None:
     if not turn.sensitive or not turn.write_root:
         return None
     root = Path(turn.write_root).resolve(strict=False)
-    if not _inside(path, root):
-        return (f"{path} is outside this private session's folder ({root}); "
-                "a private session only writes inside its own folder")
-    if any(_inside(path, state.resolve(strict=False)) for state in engine_state_in(root)):
+    if any(_inside(path, state.resolve(strict=False)) for state in engine_state_in(root)) or (
+            not _inside(path, root) and _engine_state(path)):
         return f"{path} is Mira's own state; a private session may not change it"
+    if not _inside(path, root):
+        if str(path) in _write_grants.get(turn.session_key, set()):
+            return None
+        return (f"{path} is outside this private session's folder ({root}); "
+                "writing there needs the user's confirmation, which was not given")
     return None
 
 
@@ -388,6 +486,8 @@ async def check(tool: "Tool", params: dict[str, Any]) -> str | None:
 
         if await broker.ask(turn, req, policy.confirm_timeout):
             decision = Decision("allow", "confirmed by the user")
+            if req.kind == "write":
+                grant_write_down(turn.session_key, req.target)
         else:
             decision = Decision("deny", "the user did not allow it")
     audit(req, turn, decision)
