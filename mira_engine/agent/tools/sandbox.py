@@ -54,6 +54,8 @@ from mira_engine.config.paths import get_media_dir
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mira_engine.security.egress import Endpoint
+
 BWRAP = "bwrap"
 _SYSTEM_READ_ONLY = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
                      "/nix")
@@ -141,13 +143,16 @@ class SandboxSpec:
     # ``protect`` (engine state inside the workspace) mounted read-only.
     private: bool = False
     protect: tuple[Path, ...] = field(default=())
+    # ``network="proxy"``: no network of its own, only the egress proxy
+    # (security/egress.py); set per command, since each gets its own token.
+    proxy: "Endpoint | None" = None
 
     @classmethod
     def build(
         cls,
         workspace: str | Path,
         *,
-        network: str = "full",
+        network: str = "full",  # "full", "none" or "proxy" (no network until the proxy is attached)
         read_only_paths: list[str] | tuple[str, ...] = (),
         read_write_paths: list[str] | tuple[str, ...] = (),
         extra_read_only: list[Path] | tuple[Path, ...] = (),
@@ -165,7 +170,7 @@ class SandboxSpec:
                 raise ValueError(f"{path} is private (the long-term mind, private chats, the send log) and cannot be mounted in the sandbox")
         return cls(
             workspace=Path(workspace).expanduser().resolve(),
-            network=network != "none",
+            network=network == "full",
             read_only=read_only,
             read_write=read_write,
             # The engine passes the mind with the skill dirs for its own file tools.
@@ -240,6 +245,8 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
     if _inside(mira_home, workspace):
         # A workspace that contains the Mira home (e.g. the home directory).
         args += mask_mira_home(only_inside=True)
+    if spec.proxy is not None and spec.proxy.socket is not None:
+        args += ["--bind", str(spec.proxy.socket), str(spec.proxy.socket)]
     args += ["--chdir", str(target_cwd), "--"]
     return args
 
@@ -375,6 +382,8 @@ def seatbelt_profile(spec: SandboxSpec) -> str:
     rules += deny("file-read* file-write*", [home / name for name in _CREDENTIALS])
     if spec.network:
         rules.append("(allow network*)")
+    elif spec.proxy is not None:
+        rules.append(f'(allow network-outbound (remote ip "localhost:{spec.proxy.port}"))')
     return "\n".join(rules) + "\n"
 
 
@@ -403,6 +412,18 @@ def _seatbelt_probe(network: bool) -> tuple[bool, str]:
 
 # ── backends ─────────────────────────────────────────────────────────
 
+PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def proxy_env(env: dict[str, str] | None, url: str) -> dict[str, str]:
+    """``env`` with every proxy variable pointing at the egress proxy."""
+    env = dict(env if env is not None else os.environ)
+    env.pop("NO_PROXY", None)
+    env.pop("no_proxy", None)
+    env.update(dict.fromkeys(PROXY_VARIABLES, url))
+    return env
+
+
 
 class SandboxBackend(Protocol):
     name: str
@@ -423,7 +444,16 @@ class BwrapBackend:
 
     def argv(self, spec: SandboxSpec, cwd: str | Path | None = None,
              env: dict[str, str] | None = None) -> tuple[list[str], dict[str, str] | None]:
-        return bwrap_argv(spec, cwd), env
+        argv = bwrap_argv(spec, cwd)
+        if spec.proxy is None or spec.proxy.socket is None:
+            return argv, env
+        from mira_engine.security.egress import RELAY, RELAY_PORT, relay_python
+
+        python = relay_python()
+        if python is None:
+            raise ValueError("the sandbox proxy needs python3 on this host")
+        argv += [python, "-I", "-c", RELAY, str(spec.proxy.socket), str(RELAY_PORT)]
+        return argv, proxy_env(env, spec.proxy.url(RELAY_PORT))
 
 
 class SeatbeltBackend:
@@ -443,6 +473,8 @@ class SeatbeltBackend:
         env.setdefault("UV_PYTHON_INSTALL_DIR", str(python))
         env["HOME"] = str(_sandbox_home(mira_home, spec.private))
         env["TMPDIR"] = str(_sandbox_tmp(mira_home, spec.private)) + "/"
+        if spec.proxy is not None:
+            env = proxy_env(env, spec.proxy.url())
         return seatbelt_argv(spec, cwd), env
 
 
@@ -459,5 +491,5 @@ def sandbox_status(mode: str, *, network: str = "full") -> dict[str, object]:
     backend = get_backend(mode)
     if backend is None:
         return {"mode": mode or None, "network": None, "available": None, "reason": None}
-    ok, reason = backend.available(network != "none")
+    ok, reason = backend.available(network == "full")
     return {"mode": mode, "network": network, "available": ok, "reason": reason or None}

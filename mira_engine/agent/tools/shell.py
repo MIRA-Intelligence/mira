@@ -22,6 +22,7 @@ from mira_engine.agent.tools.bg import (
 )
 from mira_engine.agent.tools.sandbox import (
     BWRAP,
+    PROXY_VARIABLES,
     SEATBELT,
     SandboxBackend,
     SandboxSpec,
@@ -29,7 +30,7 @@ from mira_engine.agent.tools.sandbox import (
     sandbox_available,
 )
 from mira_engine.config.paths import get_media_dir
-from mira_engine.security import outbound
+from mira_engine.security import egress, outbound
 from mira_engine.security.network import contains_internal_url
 
 if TYPE_CHECKING:
@@ -411,13 +412,24 @@ class ExecTool(Tool):
 
         return self.sandbox_network == "none" or load_host_policy().network_disabled
 
+    def _network_mode(self, offline: bool = False) -> str:
+        """``full``, ``none`` or ``proxy`` (only allowlisted hosts, through security/egress.py)."""
+        from mira_engine.security.host_policy import load_host_policy
+
+        policy = load_host_policy()
+        if offline or policy.network_disabled:
+            return "none"
+        if policy.network_proxy and self.sandbox_network == "full":
+            return "proxy"
+        return self.sandbox_network
+
     def _sandbox_spec(self, *, offline: bool = False) -> SandboxSpec:
         from mira_engine.security.host_policy import load_host_policy
 
         policy = load_host_policy()
         spec = SandboxSpec.build(
             self._private_root() if offline else self._workspace(),
-            network="none" if offline or policy.network_disabled else self.sandbox_network,
+            network=self._network_mode(offline),
             read_only_paths=[*self.sandbox_read_only_paths, *policy.read_only_paths],
             # A private session writes only to its own folder.
             read_write_paths=[] if offline else list(policy.read_write_paths),
@@ -453,6 +465,16 @@ class ExecTool(Tool):
                 f"but it is unavailable on this host: {reason}.{hint}")
 
     async def execute(self, command: str, working_dir: str | None = None, **kwargs: Any) -> str:
+        tokens: list[str] = []
+        try:
+            result = await self._execute(command, working_dir, tokens, **kwargs)
+        finally:
+            # A background job keeps its proxy token while it runs.
+            denied = [] if kwargs.get("background") else [h for t in tokens for h in egress.proxy().close(t)]
+        return result + egress.denied_note(list(dict.fromkeys(denied)))
+
+    async def _execute(self, command: str, working_dir: str | None, egress_tokens: list[str],
+                       **kwargs: Any) -> str:
         if error := self._working_dir_error(working_dir):
             return error
         if working_dir and not Path(working_dir).expanduser().is_absolute():
@@ -491,6 +513,10 @@ class ExecTool(Tool):
                 return f"Error: cannot prepare the sandbox: {exc}"
             if error := self._sandbox_error(backend, sandbox_spec):
                 return error
+            if self._network_mode(offline) == "proxy":
+                endpoint = await egress.proxy().open(outbound.get_turn())
+                egress_tokens.append(endpoint.token)
+                sandbox_spec = replace(sandbox_spec, proxy=endpoint)
         elif self.sandbox:
             return f"Error: unknown sandbox backend {self.sandbox!r} (tools.exec.sandbox)"
 
@@ -514,7 +540,10 @@ class ExecTool(Tool):
         argv: list[str] | None = None
         if backend is not None and sandbox_spec is not None:
             # The whole shell runs inside; no login profile, only the curated env.
-            prefix, env = backend.argv(sandbox_spec, cwd, env)
+            try:
+                prefix, env = backend.argv(sandbox_spec, cwd, env)
+            except ValueError as exc:
+                return f"Error: cannot prepare the sandbox: {exc}"
             argv = [*prefix, "bash", "-c", spawn_command]
             cwd = str(sandbox_spec.workspace)
 
@@ -713,7 +742,10 @@ class ExecTool(Tool):
                 # dependencies, so it is sandboxed like any other command.
                 uv_binary = Path(args[0])
                 extra = spec.extra_read_only + ((uv_binary,) if uv_binary.is_absolute() else ())
-                return [*sandbox.argv(replace(spec, extra_read_only=extra), cwd)[0], *args]
+                prefix, env = sandbox.argv(replace(spec, extra_read_only=extra), cwd, {})
+                # Downloads go through the egress proxy when the sandbox has one.
+                proxy = [f"{key}={env[key]}" for key in PROXY_VARIABLES if env and key in env]
+                return [*prefix, *(["/usr/bin/env", *proxy] if proxy else []), *args]
 
         return ensure_project_venv(cwd, runtime, wrap=wrap)
 
