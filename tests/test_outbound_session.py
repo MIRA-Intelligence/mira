@@ -44,6 +44,13 @@ def _clean_scope():
     broker.cancel_all()
 
 
+@pytest.fixture(autouse=True)
+def _linux_sandbox(monkeypatch):
+    # A private turn without a configured sandbox uses the platform's; these
+    # tests describe bwrap (Seatbelt is covered in tests/tools/test_seatbelt.py).
+    monkeypatch.setattr(shell_mod, "_PLATFORM_SANDBOX", "bwrap")
+
+
 # ── the loop sets, keeps and scopes sensitivity ─────────────────────
 
 

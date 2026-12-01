@@ -43,6 +43,13 @@ def _clean_scope():
     token = outbound.current_turn.set(None)
     yield
     outbound.current_turn.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def _linux_sandbox(monkeypatch):
+    # A private turn without a configured sandbox uses the platform's; these
+    # tests describe bwrap (Seatbelt is covered in tests/tools/test_seatbelt.py).
+    monkeypatch.setattr(shell_mod, "_PLATFORM_SANDBOX", "bwrap")
     broker.set_sender(None)
     broker.cancel_all()
 
