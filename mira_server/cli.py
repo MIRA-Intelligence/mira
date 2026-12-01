@@ -281,7 +281,7 @@ def _check_host_policy(report: _Report) -> None:
     if policy.sandbox != "bwrap":
         report.warn("the host policy does not set sandbox.mode = \"bwrap\"")
         return
-    ok, reason = sandbox_available(not policy.network_disabled)
+    ok, reason = sandbox_available(not (policy.network_disabled or policy.network_proxy))
     if ok:
         report.ok("bwrap sandbox works on this host")
     else:

@@ -19,7 +19,7 @@ flowchart LR
   subgraph PC[Doctor's computer / user session on Mira Server]
     UI[Desktop] <--> E[Engine]
     E --- M[(MIRA_HOME<br/>conversations, long-term memory, private data, send log)]
-    E --> SB[Command sandbox<br/>bwrap, Linux]
+    E --> SB[Command sandbox<br/>bwrap on Linux, Seatbelt on macOS]
   end
   E -->|conversation context| LLM[Model provider chosen by the user]
   E -.->|team providers| S[Mira Server /llm proxy] -->|team key| LLM
@@ -44,7 +44,7 @@ flowchart LR
 | Skill Hub | hub.mira-intelligence.com | No user content (downloads the index and Skill packages) | Outbound gate. Host policy `plugin_install = false` disables it. |
 | MCP servers | Servers the user configured | Tool arguments | Outbound gate |
 | Messages to outside channels | DingTalk, Feishu, WeChat, etc. (all off by default) | Message text, attachments | Outbound gate. A private session's messages go only to the Mira window. |
-| Running commands | Whatever the command contacts | Unknown | Linux: bwrap sandbox, with the network off in private sessions. macOS/Windows: each command in a private session needs confirmation. |
+| Running commands | Whatever the command contacts | Unknown | Private sessions: commands run in a sandbox with the network off (bwrap on Linux, Seatbelt on macOS). Windows: each command in a private session needs confirmation. Normal sessions: sandboxed only if `tools.exec.sandbox` is set; with `sandboxNetwork = "proxy"` commands reach only allowlisted hosts (never model providers), and each connection is written to the send log. |
 | Version check | api.github.com | IP address, version number | Desktop: Settings → App Updates → "Check for updates automatically" turns it off; manual checks still work. |
 | User feedback | The developers' feedback channel | The feedback text, optional contact, an anonymous client handle, version, OS, page, locale | Sent only when the user clicks Submit. Failed reports are never resent on their own: the user resends or discards them in Settings. TLS certificates are always verified. |
 | Model list / connection test | The provider being configured | The API key | Only when the user clicks |
@@ -143,9 +143,8 @@ We reviewed every piece of networking code in the engine, Mira Server and the de
 
 - **Automatic de-identification / pseudonymization:** not available; users remove identifying information themselves.
 - **Hospital mode / a single egress** (all traffic only through the hospital's server, enforced by the kernel): not available; being designed. Today the engine reaches user-configured providers, web search, Skill Hub and the like directly.
-- **Command sandbox on macOS / Windows:** not available.
-  - In normal sessions, commands the agent runs can read local files, including the send log.
-  - In private sessions each command needs confirmation.
+- **Command sandbox for normal sessions:** off unless `tools.exec.sandbox` is set (`bwrap` on Linux, `seatbelt` on macOS). Without it, commands the agent runs in a normal session can read local files, including the send log.
+- **Windows:** no command sandbox. In private sessions each command needs confirmation.
 - **Server administrators:** root on Mira Server can read every user's data.
 - **Model providers:** what happens after data is sent is governed by the provider's terms and agreements, which Mira cannot verify.
 - **Normal sessions:** outbound actions are recorded, not stopped. Use a private session for content that needs control.

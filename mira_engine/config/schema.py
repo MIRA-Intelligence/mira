@@ -664,8 +664,13 @@ class ExecToolConfig(Base):
     enable: bool = True
     timeout: int = 60
     path_append: str = ""
-    sandbox: str = ""  # sandbox backend: "" (none) or "bwrap"
-    sandbox_network: Literal["full", "none"] = "full"  # "none": no network inside the sandbox
+    sandbox: str = ""  # sandbox backend: "" (none), "bwrap" (Linux) or "seatbelt" (macOS)
+    # "none": no network inside the sandbox; "proxy": only allowlisted hosts,
+    # through the engine's egress proxy (security/egress.py)
+    sandbox_network: Literal["full", "none", "proxy"] = "full"
+    # Hosts a "proxy" sandbox may reach besides the built-in research preset.
+    # Model provider hosts are refused even when listed.
+    sandbox_allowed_hosts: list[str] = Field(default_factory=list)
     # Extra host paths visible read-only inside the sandbox (e.g. a conda
     # install). Paths inside the Mira home (config, tokens) are never mounted.
     sandbox_read_only_paths: list[str] = Field(default_factory=list)
