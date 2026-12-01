@@ -40,7 +40,8 @@ if TYPE_CHECKING:
 
 Sensitivity = Literal["normal", "sensitive"]
 # "write": a private turn writing outside its own folder ("writing down").
-OutboundKind = Literal["network", "message", "mcp", "install", "write"]
+# "unsandboxed": re-running a command outside the offline sandbox it failed in.
+OutboundKind = Literal["network", "message", "mcp", "install", "write", "unsandboxed"]
 Action = Literal["allow", "confirm", "deny"]
 
 SENSITIVE: Sensitivity = "sensitive"
@@ -468,6 +469,28 @@ def audit(req: OutboundRequest, turn: TurnScope, decision: Decision) -> None:
     send_log.append(record)
 
 
+async def request(req: OutboundRequest, *, confirmed: str = "confirmed by the user") -> Decision:
+    """Decide on ``req``, asking the user when needed, and audit the outcome.
+
+    ``confirmed`` is the reason recorded when the user allows it.
+    """
+    turn = get_turn()
+    # Normal sessions never depend on the host policy file being readable.
+    policy = effective_policy() if turn.sensitive else _configured
+    decision = decide(req, turn, policy)
+    if decision.action == "confirm":
+        from mira_engine.security.outbound_confirm import broker
+
+        if await broker.ask(turn, req, policy.confirm_timeout):
+            decision = Decision("allow", confirmed)
+            if req.kind == "write":
+                grant_write_down(turn.session_key, req.target)
+        else:
+            decision = Decision("deny", "the user did not allow it")
+    audit(req, turn, decision)
+    return decision
+
+
 async def check(tool: "Tool", params: dict[str, Any]) -> str | None:
     """``None`` lets the call run; otherwise the error the model sees instead."""
     try:
@@ -477,20 +500,7 @@ async def check(tool: "Tool", params: dict[str, Any]) -> str | None:
         req = OutboundRequest(tool=tool.name, kind="network", target="unknown")
     if req is None:
         return None
-    turn = get_turn()
-    # Normal sessions never depend on the host policy file being readable.
-    policy = effective_policy() if turn.sensitive else _configured
-    decision = decide(req, turn, policy)
-    if decision.action == "confirm":
-        from mira_engine.security.outbound_confirm import broker
-
-        if await broker.ask(turn, req, policy.confirm_timeout):
-            decision = Decision("allow", "confirmed by the user")
-            if req.kind == "write":
-                grant_write_down(turn.session_key, req.target)
-        else:
-            decision = Decision("deny", "the user did not allow it")
-    audit(req, turn, decision)
+    decision = await request(req)
     if decision.action == "allow":
         return None
     return (f"Error: blocked by Mira's outbound gate ({decision.reason}). Nothing was sent. "
