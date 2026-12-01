@@ -21,7 +21,7 @@ This page answers four questions: what leaves your computer, what never does, wh
 - **Files are never uploaded whole.** Only the parts Mira actually reads to answer you enter the conversation sent to the model.
 - **In a private conversation (🔒):**
   - Before anything uses the network (search, fetching a page, sending a message, calling an outside service), Mira asks you. If you say no, nothing is sent. Background work that nobody can confirm is refused.
-  - Commands run in a sandbox without network (Linux). On computers without a sandbox, every command needs your confirmation.
+  - Commands run in a sandbox without network (Linux and Mac). On computers without a sandbox (Windows), every command needs your confirmation.
   - Writing a file outside the private folder needs your confirmation, once per file.
   - Replies go only to the Mira window, never to WeChat, Feishu or other outside channels.
   - Private conversations go only into a separate "private memory" that normal conversations never read. Only you can move a line from it into the shared memory, in Settings → Private memory.
@@ -43,7 +43,7 @@ Click **"↗ Send log"** in the status bar:
 - **A provider's promises are its own terms.** The badge summarizes published terms; your agreement with the provider is what counts. Your IT team can set the terms you actually signed in the configuration.
 - **A provider outside your country** means data crosses borders. Whether that is allowed is your hospital's decision under the applicable law. You can use a domestic or locally hosted model instead.
 - **On a team server (Mira Server)**, the server administrator (root) can technically see every user's data.
-- **macOS has no command sandbox yet.** In normal conversations, commands the agent runs can read files on your computer. In private conversations each command asks you first.
+- **Commands in normal conversations are not sandboxed by default.** Commands the agent runs can read files on your computer; your IT team can turn the sandbox on for normal conversations too. Windows has no sandbox, so in private conversations each command asks you first.
 - **A "hospital mode"**, in which all traffic goes only through the hospital's server, is not available yet; it is being designed.
 
 The data flow, threat model and audit format are described in the [compliance document](compliance.en.md).

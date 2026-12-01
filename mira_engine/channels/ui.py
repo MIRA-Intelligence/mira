@@ -144,11 +144,15 @@ def vault_protection_payload() -> dict[str, Any]:
     Where they cannot (Windows, or no working sandbox), every command in a
     private session needs the user's confirmation, or is refused in strict mode.
     """
-    from mira_engine.agent.tools.sandbox import sandbox_available
+    from mira_engine.agent.tools.shell import private_sandbox_available
 
     if sys.platform == "win32":
         return {"complete": False, "reason": "Windows has no command sandbox"}
-    ok, reason = sandbox_available(False)
+    try:
+        mode = config_loader.load_config().tools.exec.sandbox
+    except Exception:  # noqa: BLE001 - status must not fail
+        mode = ""
+    ok, reason = private_sandbox_available(mode)
     return {"complete": ok, "reason": reason or None}
 
 

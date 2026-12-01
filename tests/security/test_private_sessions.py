@@ -280,7 +280,22 @@ def test_status_reports_incomplete_vault_protection(monkeypatch) -> None:
     monkeypatch.setattr(ui_mod.sys, "platform", "win32")
     assert ui_mod.vault_protection_payload() == {"complete": False, "reason": "Windows has no command sandbox"}
     monkeypatch.setattr(ui_mod.sys, "platform", "linux")
-    import mira_engine.agent.tools.sandbox as sandbox_mod
+    import mira_engine.agent.tools.shell as shell_mod
+    from mira_engine.agent.tools.sandbox import BWRAP, SEATBELT
 
-    monkeypatch.setattr(sandbox_mod, "sandbox_available", lambda network=True: (True, ""))
+    probed: list[str] = []
+
+    def available(backend, network):
+        probed.append(backend.name)
+        return (not network, "")
+
+    monkeypatch.setattr(shell_mod, "_available", available)
     assert ui_mod.vault_protection_payload()["complete"] is True
+    # Seatbelt counts on macOS (#289), and a configured sandbox is the one checked.
+    monkeypatch.setattr(shell_mod, "_PLATFORM_SANDBOX", SEATBELT)
+    assert ui_mod.vault_protection_payload()["complete"] is True
+    assert probed[-1] == SEATBELT
+    monkeypatch.setattr(ui_mod.config_loader, "load_config",
+                        lambda: type("C", (), {"tools": type("T", (), {"exec": type("E", (), {"sandbox": BWRAP})()})()})())
+    ui_mod.vault_protection_payload()
+    assert probed[-1] == BWRAP

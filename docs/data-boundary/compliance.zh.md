@@ -19,7 +19,7 @@ flowchart LR
   subgraph PC[医生电脑 / Mira Server 用户会话]
     UI[桌面端] <--> E[引擎]
     E --- M[(MIRA_HOME<br/>对话、长期记忆、私密数据、发送记录)]
-    E --> SB[命令沙箱<br/>bwrap, Linux]
+    E --> SB[命令沙箱<br/>Linux: bwrap，macOS: Seatbelt]
   end
   E -->|对话上下文| LLM[用户选择的模型提供方]
   E -.->|团队提供方| S[Mira Server /llm 代理] -->|团队密钥| LLM
@@ -44,7 +44,7 @@ flowchart LR
 | Skill Hub | hub.mira-intelligence.com | 无用户内容（下载索引和 Skill 包） | 外发闸门；主机策略 `plugin_install = false` 可禁用 |
 | MCP 服务器 | 用户配置的服务器 | 工具参数 | 外发闸门 |
 | 发消息到外部渠道 | 钉钉、飞书、微信等（默认全部关闭） | 消息内容、附件 | 外发闸门；私密会话的消息只发回 Mira 窗口 |
-| 命令执行 | 命令自身访问的任何地址 | 不确定 | Linux：bwrap 沙箱，私密会话断网；macOS/Windows：私密会话每条命令需确认 |
+| 命令执行 | 命令自身访问的任何地址 | 不确定 | 私密会话：命令在断网的沙箱中运行（Linux 用 bwrap，macOS 用 Seatbelt）；Windows：私密会话每条命令需确认。普通会话：设置了 `tools.exec.sandbox` 才进沙箱；`sandboxNetwork = "proxy"` 时命令只能访问白名单主机（永远不能直连模型提供方），每次连接写入发送记录 |
 | 版本检查 | api.github.com | IP 地址、版本号 | 桌面端"设置 → 应用更新 → 自动检查更新"可关闭；手动检查不受影响 |
 | 用户反馈 | 开发团队的反馈通道 | 用户填写的反馈、可选联系方式、匿名客户端标识、版本、系统、页面、语言 | 只在用户点击提交时发送；失败的反馈不会自动重发，由用户在设置里选择重新发送或丢弃；始终校验 TLS 证书 |
 | 模型列表 / 测试连接 | 用户正在配置的提供方 | API 密钥 | 只在用户点击时 |
@@ -162,7 +162,8 @@ GET /api/send-log/export?format=jsonl|csv&from=YYYY-MM-DD&to=YYYY-MM-DD&session=
 
 - **自动脱敏 / 假名化**：未提供。依赖使用者自行处理。
 - **院内模式 / 单一出口**（所有流量只经医院服务器，由内核强制）：未提供，正在设计中。目前用户自己配置的提供方、网页搜索、Skill Hub 等由引擎直接访问外网。
-- **macOS / Windows 命令沙箱**：未提供。普通会话中智能体运行的命令能读取本机文件（包括发送记录）；私密会话中每条命令需用户确认。
+- **普通会话的命令沙箱**：默认不开启，需设置 `tools.exec.sandbox`（Linux 为 `bwrap`，macOS 为 `seatbelt`）。不开启时，普通会话中智能体运行的命令能读取本机文件（包括发送记录）。
+- **Windows**：没有命令沙箱，私密会话中每条命令需用户确认。
 - **服务器管理员**：Mira Server 上的 root 用户能读取所有用户数据。
 - **模型提供方**：数据发出后的处理以提供方条款和协议为准，Mira 无法验证。
 - **普通会话**：普通会话中的外发只记录、不拦截；需要控制的内容请使用私密会话。
