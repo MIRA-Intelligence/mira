@@ -204,6 +204,19 @@ class _FsTool(Tool):
     def _in_private_root(self, path: Path) -> bool:
         return self._private_root is not None and _is_under(path, self._private_root)
 
+    def _write_down_request(self, path: Any, content: Any) -> outbound.OutboundRequest | None:
+        """A private turn writing outside its own folder asks the user first (once per file)."""
+        if not isinstance(path, str) or not path or not outbound.get_turn().sensitive:
+            return None
+        try:
+            target = self._resolve(path)
+        except (OSError, PermissionError, RuntimeError, ValueError):
+            return None  # execute() reports why
+        if not outbound.needs_write_down(target):
+            return None
+        return outbound.OutboundRequest(tool=self.name, kind="write", target=str(target),
+                                        summary=str(content or ""))
+
     def _resolve_writable(self, path: str) -> Path:
         fp = self._resolve(path)
         if self._protect_mind and _is_under(fp, get_mind_dir().resolve()):
@@ -364,6 +377,9 @@ class WriteFileTool(_FsTool):
     def description(self) -> str:
         return "Write content to a file. Creates parent directories as needed."
 
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        return self._write_down_request(params.get("path"), params.get("content"))
+
     async def execute(
         self,
         path: str | None = None,
@@ -428,6 +444,9 @@ class EditFileTool(_FsTool):
             "Edit a file by replacing old_text with new_text. "
             "Tolerates minor whitespace/indentation differences."
         )
+
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        return self._write_down_request(params.get("path"), params.get("new_text"))
 
     async def execute(
         self,

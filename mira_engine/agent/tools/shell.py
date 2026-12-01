@@ -141,6 +141,18 @@ def _available(backend: SandboxBackend, network: bool) -> tuple[bool, str]:
     return sandbox_available(network) if backend.name == BWRAP else backend.available(network)
 
 
+def private_sandbox_available(mode: str | None) -> tuple[bool, str]:
+    """Whether a private session's commands can run sandboxed without network.
+
+    ``mode`` is ``tools.exec.sandbox``; without one, private sessions use the
+    platform's sandbox (Seatbelt on macOS, bwrap elsewhere).
+    """
+    backend = get_backend(mode or _PLATFORM_SANDBOX)
+    if backend is None:
+        return False, f"unknown sandbox backend {mode!r}"
+    return _available(backend, False)
+
+
 _SENSITIVE_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "COOKIE")
 
 # Runtime-relevant variables we transparently forward to subprocesses.

@@ -62,6 +62,12 @@ class VaultTool(Tool):
             return "Error: action must be list, search, read or copy"
         target = (path or "").strip()
         label = target if action != "search" else f"{query or ''!r} in {target or 'all vaults'}"
+        # Anything but the list of vault folders shows vault content: the
+        # session becomes private, for the rest of this turn and for good.
+        touches_content = action != "list" or bool(target)
+        was_private = outbound.get_turn().sensitive
+        if touches_content and action == "copy":
+            outbound.upgrade_turn("copied a vault file")
         try:
             result = await asyncio.to_thread(handler, target, query=query or "", offset=offset, limit=limit)
         except PermissionError as exc:
@@ -71,6 +77,10 @@ class VaultTool(Tool):
             vault.audit(action, label, allowed=False, reason=str(exc))
             return f"Error: {exc}"
         vault.audit(action, label, allowed=True, reason="vault access")
+        if touches_content and not was_private:
+            outbound.upgrade_turn("read the vault")
+            result += ("\n\n[This conversation is now private because it read the vault: from here on, "
+                       "anything that would leave this computer needs the user's confirmation.]")
         return result
 
     # ── helpers ──────────────────────────────────────────────────────

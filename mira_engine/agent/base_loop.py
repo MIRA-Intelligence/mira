@@ -1594,8 +1594,8 @@ class BaseAgentLoop:
     ) -> None:
         metadata = dict(msg.metadata or {})
         metadata.update({"_turn_event": event, "turn_id": turn_id})
-        if (scope := outbound.current_turn.get()) is not None:
-            metadata["sensitivity"] = scope.sensitivity  # lets the UI show a private session as such
+        if outbound.current_turn.get() is not None:
+            metadata["sensitivity"] = outbound.get_turn().sensitivity  # lets the UI show a private session as such
         if stop_reason is not None:
             metadata["stop_reason"] = stop_reason
         await self.bus.publish_outbound(OutboundMessage(
