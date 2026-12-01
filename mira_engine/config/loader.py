@@ -110,6 +110,10 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
 
     data = restore_user_values(config, config.model_dump(by_alias=True))
     data = team_layer.restore_team_values(config, data)
+    channels = data.get("channels")
+    if isinstance(channels, dict):
+        for name in config.channels.unchanged_defaults():
+            channels.pop(name, None)
 
     # config.json is shared across all instances; serialize concurrent writes
     # and replace atomically so a crashed/racing writer never leaves a partial
