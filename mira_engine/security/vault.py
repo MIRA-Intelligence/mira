@@ -131,8 +131,25 @@ def root_of(path: Path) -> Path | None:
 
 
 def is_vault(path: str | Path) -> bool:
+    """Whether ``path`` is in a vault, apart from the current turn's own vault project."""
     resolved = resolve(path)
-    return resolved is not None and root_of(resolved) is not None
+    if resolved is None or root_of(resolved) is None:
+        return False
+    return not _own_vault_project(resolved)
+
+
+def _own_vault_project(path: Path) -> bool:
+    """A vault folder the user opened as a project is read-write for that project's
+    (private) turns; the rest of the vault stays closed to them."""
+    from mira_engine.security.outbound import get_turn, vault_projects
+
+    turn = get_turn()
+    if not turn.sensitive or not turn.write_root:
+        return False
+    root = resolve(turn.write_root)
+    if root is None or not inside(path, root):
+        return False
+    return any(_key(root) == _key(Path(p)) for p in vault_projects())
 
 
 def contained_in(path: Path) -> Path | None:

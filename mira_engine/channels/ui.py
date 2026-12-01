@@ -138,6 +138,24 @@ def sandbox_status_payload() -> dict[str, Any]:
     return sandbox_status(exec_config.sandbox, network=exec_config.sandbox_network)
 
 
+def vault_protection_payload() -> dict[str, Any]:
+    """Whether private sessions' commands run in a sandbox without network here.
+
+    Where they cannot (Windows, or no working sandbox), every command in a
+    private session needs the user's confirmation, or is refused in strict mode.
+    """
+    from mira_engine.agent.tools.shell import private_sandbox_available
+
+    if sys.platform == "win32":
+        return {"complete": False, "reason": "Windows has no command sandbox"}
+    try:
+        mode = config_loader.load_config().tools.exec.sandbox
+    except Exception:  # noqa: BLE001 - status must not fail
+        mode = ""
+    ok, reason = private_sandbox_available(mode)
+    return {"complete": ok, "reason": reason or None}
+
+
 def _knowledge_config() -> KnowledgeConfig:
     try:
         return config_loader.load_config().tools.knowledge
@@ -2881,6 +2899,7 @@ class UiChannel(BaseChannel):
             "projects_root": str(self.projects_root),
             "policy": host_policy_payload(),
             "sandbox": sandbox_status_payload(),
+            "vault_protection": vault_protection_payload(),
         })
 
     async def _handle_sessions(self, _request: web.Request) -> web.Response:
@@ -4149,6 +4168,28 @@ class UiChannel(BaseChannel):
             if project_parent_dir is not None and not isinstance(project_parent_dir, str):
                 return web.json_response({"error": "project_parent_dir must be a string"}, status=400)
 
+        # A project folder in the vault becomes read-write and private, so the
+        # user has to agree first; the rest of the vault stays closed.
+        from mira_engine.security import vault
+
+        target = None
+        if project_dir:
+            target = vault.resolve(project_dir)
+        elif project_parent_dir:
+            target = vault.resolve(Path(project_parent_dir) / project_id)
+        vault_root = vault.root_of(target) if target is not None else None
+        if vault_root is not None:
+            if target == vault_root:
+                return web.json_response({"error": f"{vault_root} is a whole vault folder; choose a folder inside it"},
+                                         status=400)
+            if body.get("vault_consent") is not True:
+                return web.json_response({
+                    "error": f"{target} is in the vault {vault_root}",
+                    "code": "vault_consent_required",
+                    "vault": str(vault_root),
+                    "project_dir": str(target),
+                }, status=409)
+
         try:
             ref = self.project_registry.create_project(
                 project_id=project_id,
@@ -4168,8 +4209,17 @@ class UiChannel(BaseChannel):
         except (OSError, ValueError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+        if vault_root is not None:
+            from mira_engine.security.outbound import grant_vault_project
+
+            grant_vault_project(ref.project_dir)
+            self._audit(source="ui", action="api_vault_project_granted", project_dir=ref.project_dir,
+                        details={"vault": str(vault_root)})
         meta = self._ensure_project_meta(ref.project_dir)
         changed = False
+        if vault_root is not None:
+            meta["sensitivity"] = SENSITIVE
+            changed = True
         run_mode = body.get("run_mode")
         if isinstance(run_mode, str):
             meta["run_mode"] = _normalize_run_mode(run_mode)

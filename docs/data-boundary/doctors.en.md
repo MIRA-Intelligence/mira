@@ -22,8 +22,10 @@ This page answers four questions: what leaves your computer, what never does, wh
 - **In a private conversation (🔒):**
   - Before anything uses the network (search, fetching a page, sending a message, calling an outside service), Mira asks you. If you say no, nothing is sent. Background work that nobody can confirm is refused.
   - Commands run in a sandbox without network (Linux and Mac). On computers without a sandbox (Windows), every command needs your confirmation.
+  - Writing a file outside the private folder needs your confirmation, once per file.
   - Replies go only to the Mira window, never to WeChat, Feishu or other outside channels.
-  - Private conversations never enter Mira's long-term memory.
+  - Private conversations go only into a separate "private memory" that normal conversations never read. Only you can move a line from it into the shared memory, in Settings → Private memory.
+- **The vault** (Settings → Vault): only Mira's vault tool can read its files, and every read is recorded in the send log. File tools and commands cannot see them. A conversation that reads the vault becomes private automatically.
 - **Mira's long-term memory** (your preferences and lasting notes) goes to your chosen model as background with each conversation. It is never sent anywhere else as an attachment and never appears inside the command sandbox. About every 2 hours, Mira sends recent normal conversations to your chosen model to update this memory; private conversations are left out.
 
 ## 3. Where can I see what was sent?

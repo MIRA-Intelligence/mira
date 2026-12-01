@@ -64,9 +64,30 @@ flowchart LR
   - `[outbound]` in `/etc/mira/policy.toml` can force strict mode or set allowed hosts.
   - If the policy file cannot be read, private sessions behave as strict.
 - **Other limits in a private session:**
-  - It writes files only inside its own folder, and never touches engine state (scheduled jobs, the heartbeat file).
+  - It writes freely only inside its own folder: `MIRA_HOME/private/chats/<id>` for a chat, or the project folder.
+  - Writing outside that folder needs the user's confirmation, once per file. In strict mode or an unattended turn it is refused.
+  - It never writes engine state (`.mira`, scheduled jobs, the heartbeat file).
   - Replies and scheduled deliveries go only to the Mira window.
-  - Its history is kept in `MIRA_HOME/private/mind` and never enters the shared long-term memory.
+
+### The vault and the private compartment
+
+- **The vault.** Folders of private files.
+  - `MIRA_HOME/vault` is always one, and the user adds others in Settings → Vault. Only the user changes the list; host policy `[vault] allowed_roots` limits where vault folders may be.
+  - Only the `vault` tool reads them. It can list, search, read (text is extracted from PDF and Word files) and copy. Every call is written to the send log, without the file's content. Extracted text is cached in `MIRA_HOME/private/index`.
+  - The file tools (read, write, edit, list, grep, glob) refuse vault folders. Paths are compared after resolving symlinks, and without regard to case on macOS and Windows.
+  - The command sandbox never sees the vault. A vault inside the workspace is masked, and a sandbox path that contains a vault is a configuration error. Without a sandbox, a command that names a vault path is refused; this is best effort.
+- **Reading the vault makes a conversation private.**
+  - The moment a normal conversation reads vault content, it becomes private. Outbound actions in the rest of that turn already need confirmation.
+  - From then on the chat works in its private folder, and `vault.copy` copies only into a private folder.
+- **A vault folder opened as a project.** This needs the user's explicit consent. That folder then becomes a read-write private project, open only to that project's own turns; the rest of the vault stays closed.
+- **The private compartment** (`MIRA_HOME/private`, 0700).
+  - `mind/` holds private conversations' history and the `MEMORY.md` that the private Dream builds from it. Private sessions read it in addition to the shared memory; normal sessions never do.
+  - Nothing flows back from it to the shared memory, except one line at a time that the user moves in Settings → Private memory.
+  - Private conversations' session logs are invisible to every agent's file tools and read as empty files in the sandbox.
+- **`taint_mode` and the outbound mode.**
+  - `taint_mode` is the outbound setting `tools.outbound.mode`: `confirm` (the default; every outbound action is confirmed) or `strict` (nothing is sent, and a private session cannot run commands without a sandbox).
+  - On Mira Server, host policy `[outbound] mode = "strict"` locks it.
+  - Where there is no command sandbox (Windows, or no working sandbox), the interface says that vault protection is incomplete on this platform.
 
 ## 5. Send log and audit export
 
