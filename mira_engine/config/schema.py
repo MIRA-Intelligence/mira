@@ -66,6 +66,8 @@ class ChannelsConfig(Base):
     send_max_retries: int = Field(default=3, ge=0, le=10)  # Max delivery attempts (initial send included)
     transcription_provider: str = "groq"  # Voice transcription backend: "groq" or "openai"
     _enable_builtin_access: bool = False
+    # Built-in sections created only because code read them; see unchanged_defaults().
+    _filled_defaults: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     @classmethod
     def builtin_channel_names(cls) -> tuple[str, ...]:
@@ -106,9 +108,25 @@ class ChannelsConfig(Base):
         }
         value = defaults[name]
         extras[name] = value
+        self._filled_defaults[name] = value.model_dump(by_alias=True)
         return value
 
+    def unchanged_defaults(self) -> list[str]:
+        """Sections filled in by a read and never changed: they are not the user's to save.
+
+        An absent ``ui`` section means "on" to the gateway, while the filled-in
+        default says ``enabled: false``; writing it back would turn the UI off.
+        """
+        extras = self.model_extra or {}
+        return [
+            name
+            for name, dumped in self._filled_defaults.items()
+            if isinstance(extras.get(name), BaseModel) and extras[name].model_dump(by_alias=True) == dumped
+        ]
+
     def __getattr__(self, item: str) -> Any:
+        if item.startswith("_"):
+            return super().__getattr__(item)  # pydantic private attributes
         if item in self.builtin_channel_names() and object.__getattribute__(self, "_enable_builtin_access"):
             return self._ensure_builtin(item)
         extras = self.model_extra or {}
