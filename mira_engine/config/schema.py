@@ -646,7 +646,7 @@ class ExecToolConfig(Base):
     enable: bool = True
     timeout: int = 60
     path_append: str = ""
-    sandbox: str = ""  # sandbox backend: "" (none) or "bwrap"
+    sandbox: str = ""  # sandbox backend: "" (none), "bwrap" (Linux) or "seatbelt" (macOS)
     sandbox_network: Literal["full", "none"] = "full"  # "none": no network inside the sandbox
     # Extra host paths visible read-only inside the sandbox (e.g. a conda
     # install). Paths inside the Mira home (config, tokens) are never mounted.

@@ -14,7 +14,7 @@ lets administrators restrict what agents may do on a shared host::
     plugin_install = false         # refuse skill plugin install/uninstall
 
     [sandbox]
-    mode = "bwrap"                 # run shell commands in the bwrap sandbox
+    mode = "bwrap"                 # run shell commands in the bwrap sandbox ("seatbelt" on macOS)
     network = "none"               # "full" (default) or "none"
     read_only_paths = ["/data/reference"]
     read_write_paths = ["/scratch"]
@@ -29,7 +29,7 @@ lets administrators restrict what agents may do on a shared host::
     sandbox.network = "full"
 
 Each setting is either enforced or left to the user: ``restrict_to_workspace =
-true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"``, ``network =
+true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"/"seatbelt"``, ``network =
 "none"`` and ``outbound.mode = "strict"`` are enforced; the opposite values (or no value) leave the choice to
 the user's own config. A group entry can therefore relax the base policy for
 its members. Path lists are combined. An invalid policy file stops the engine
@@ -54,7 +54,7 @@ LOCKED_ERROR_CODE = "locked_by_policy"
 
 _TOOLS_KEYS = {"restrict_to_workspace", "exec", "mcp", "plugin_install"}
 _SANDBOX_KEYS = {"mode", "network", "read_only_paths", "read_write_paths"}
-_SANDBOX_MODES = {"", "off", "bwrap"}
+_SANDBOX_MODES = {"", "off", "bwrap", "seatbelt"}
 _NETWORK_MODES = {"full", "none"}
 _OUTBOUND_KEYS = {"mode", "allowed_hosts"}
 _OUTBOUND_MODES = {"confirm", "strict"}

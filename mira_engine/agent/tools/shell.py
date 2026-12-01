@@ -22,6 +22,7 @@ from mira_engine.agent.tools.bg import (
 )
 from mira_engine.agent.tools.sandbox import (
     BWRAP,
+    SEATBELT,
     SandboxBackend,
     SandboxSpec,
     get_backend,
@@ -130,6 +131,8 @@ def _is_python_command(command: str) -> bool:
     return False
 
 _IS_WINDOWS = sys.platform == "win32"
+# The sandbox a private turn's commands use when none is configured.
+_PLATFORM_SANDBOX = SEATBELT if sys.platform == "darwin" else BWRAP
 
 
 def _available(backend: SandboxBackend, network: bool) -> tuple[bool, str]:
@@ -382,14 +385,16 @@ class ExecTool(Tool):
         return "Error: Command blocked by safety guard (working_dir outside the workspace)"
 
     def _offline_for_turn(self) -> bool:
-        """A private session's commands run in bwrap with no network when it can.
+        """A private session's commands run sandboxed with no network when they can.
 
-        That holds even when no sandbox is configured: being private is the
-        user's request that nothing leaves the machine unseen.
+        That holds even when no sandbox is configured (bwrap on Linux, Seatbelt
+        on macOS): being private is the user's request that nothing leaves the
+        machine unseen.
         """
-        if not outbound.get_turn().sensitive or _IS_WINDOWS or self.sandbox not in (None, "", BWRAP):
+        if not outbound.get_turn().sensitive or _IS_WINDOWS:
             return False
-        return _available(get_backend(BWRAP), False)[0]
+        backend = self._backend(offline=True)
+        return backend is not None and _available(backend, False)[0]
 
     def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
         if self._offline_for_turn():
@@ -433,8 +438,8 @@ class ExecTool(Tool):
         return outbound.get_turn().write_root or self._workspace()
 
     def _backend(self, offline: bool = False) -> SandboxBackend | None:
-        """The configured sandbox; a private turn without one runs in bwrap."""
-        return get_backend(self.sandbox or (BWRAP if offline else ""))
+        """The configured sandbox; a private turn without one uses the platform's."""
+        return get_backend(self.sandbox or (_PLATFORM_SANDBOX if offline else ""))
 
     def _sandbox_error(self, backend: SandboxBackend, spec: SandboxSpec) -> str | None:
         if _IS_WINDOWS:
