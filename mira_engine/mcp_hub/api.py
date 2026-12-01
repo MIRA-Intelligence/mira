@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
+import shutil
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -21,8 +25,10 @@ from mira_engine.agent.tools.mcp import (
 )
 from mira_engine.config import loader as config_loader
 from mira_engine.config.schema import Config, MCPServerConfig
+from mira_engine.runtime.python_env import PythonEnvError
 from mira_engine.security import host_policy
 
+from . import bundle
 from .catalog import build_server_config, catalog_entry, catalog_payload
 
 AuditFn = Callable[[str, dict[str, Any]], None]
@@ -34,6 +40,9 @@ _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 TEST_TIMEOUT_S = 120
 # Fields a PATCH may change; everything else in the config is left as is.
 _EDITABLE = {"command", "args", "url", "tool_timeout", "enabled_tools"}
+MAX_BUNDLE_UPLOAD_BYTES = 2 * 1024**3
+STAGING_MAX_AGE_S = 24 * 3600
+_KEPT_JOBS = 20
 
 
 def _error(message: str, status: int, **extra: Any) -> web.Response:
@@ -63,6 +72,7 @@ def _server_payload(name: str, cfg: MCPServerConfig, status: dict[str, Any] | No
         "header_keys": sorted(cfg.headers),
         "tool_timeout": cfg.tool_timeout,
         "enabled_tools": list(cfg.enabled_tools),
+        "bundle": bool(cfg.bundle),
         "status": state,
     }
 
@@ -77,6 +87,8 @@ class McpHttpApi:
         self._on_config_updated = on_config_updated
         self._audit = audit or (lambda action, details: None)
         self._write_lock = asyncio.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._tasks: set[asyncio.Task] = set()
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_get("/api/mcp", self.overview)
@@ -84,6 +96,10 @@ class McpHttpApi:
         app.router.add_patch("/api/mcp/servers/{name}", self.update)
         app.router.add_delete("/api/mcp/servers/{name}", self.uninstall)
         app.router.add_post("/api/mcp/servers/{name}/test", self.test)
+        app.router.add_post("/api/mcp/bundles", self.inspect_bundle)
+        app.router.add_delete("/api/mcp/bundles/{token}", self.discard_bundle)
+        app.router.add_post("/api/mcp/bundles/{token}/install", self.install_bundle)
+        app.router.add_get("/api/mcp/bundles/jobs/{job_id}", self.bundle_job)
 
     @staticmethod
     async def _json(request: web.Request) -> dict[str, Any]:
@@ -228,12 +244,19 @@ class McpHttpApi:
 
     async def uninstall(self, request: web.Request) -> web.Response:
         name = request.match_info["name"]
+        removed: list[MCPServerConfig] = []
 
         def change(config: Config) -> None:
-            if config.tools.mcp_servers.pop(name, None) is None:
+            cfg = config.tools.mcp_servers.pop(name, None)
+            if cfg is None:
                 raise KeyError(f"no MCP server named '{name}'")
+            removed.append(cfg)
 
-        return await self._mutate("api_mcp_server_removed", {"name": name}, change)
+        response = await self._mutate("api_mcp_server_removed", {"name": name}, change)
+        # The config no longer starts it, so its files and environment can go too.
+        if response.status == 200 and removed and removed[0].bundle:
+            await asyncio.to_thread(bundle.remove_bundle, removed[0].bundle)
+        return response
 
     async def test(self, request: web.Request) -> web.Response:
         """Start the server on its own, list what it offers, then stop it again."""
@@ -245,6 +268,184 @@ class McpHttpApi:
         result = await probe_server(cfg, timeout=TEST_TIMEOUT_S)
         self._audit("api_mcp_server_tested", {"name": name, "ok": result["ok"]})
         return web.json_response(result)
+
+
+    # ── Bundles: stage (upload or local path), then install as a background job ──
+
+    def _policy_error(self) -> web.Response | None:
+        if self._locked():
+            return _error(
+                "MCP servers are disabled by the host policy",
+                403,
+                code=host_policy.PolicyLockedError.code,
+            )
+        return None
+
+    async def inspect_bundle(self, request: web.Request) -> web.Response:
+        """Stage a ZIP upload (multipart field ``file``) or ``{"path"}`` and return the install plan."""
+        if (locked := self._policy_error()) is not None:
+            return locked
+        await asyncio.to_thread(_prune_staging)
+        token = bundle.new_token()
+        try:
+            if request.content_type.startswith("multipart/"):
+                warnings = await self._stage_upload(request, token)
+            else:
+                body = await self._json(request)
+                raw = str(body.get("path") or "").strip()
+                if not raw:
+                    return _error("upload a ZIP as 'file' or give a local 'path'", 400)
+                path = Path(raw).expanduser()
+                if path.is_dir():
+                    warnings = await asyncio.to_thread(bundle.stage_directory, path, token)
+                elif path.is_file() and path.suffix.lower() == ".zip":
+                    warnings = await asyncio.to_thread(bundle.stage_archive, path, token)
+                else:
+                    return _error(f"not a folder or .zip file: {raw}", 400)
+            plan = await asyncio.to_thread(bundle.read_plan, token, warnings)
+        except bundle.BundleError as exc:
+            bundle.discard(token)
+            return _error(str(exc), 400)
+        except OSError as exc:
+            bundle.discard(token)
+            return _error(f"could not read the bundle: {exc}", 400)
+        self._audit("api_mcp_bundle_staged", {"token": token, "source": plan.source, "entry": plan.entry})
+        return web.json_response(plan.to_dict())
+
+    async def _stage_upload(self, request: web.Request, token: str) -> list[str]:
+        try:
+            reader = await request.multipart()
+        except Exception:
+            raise bundle.BundleError("expected multipart/form-data") from None
+        upload = bundle.bundles_root() / ".staging" / f"{token}.zip"
+        upload.parent.mkdir(parents=True, exist_ok=True)
+        received = False
+        try:
+            while (part := await reader.next()) is not None:
+                if part.name != "file" or received:
+                    await part.release()
+                    continue
+                if not (part.filename or "").lower().endswith(".zip"):
+                    raise bundle.BundleError("upload a .zip file")
+                size = 0
+                with upload.open("wb") as fh:
+                    while chunk := await part.read_chunk():
+                        size += len(chunk)
+                        if size > MAX_BUNDLE_UPLOAD_BYTES:
+                            raise bundle.BundleError("the ZIP is larger than 2 GB")
+                        fh.write(chunk)
+                received = True
+            if not received:
+                raise bundle.BundleError("no file uploaded (use form field 'file')")
+            return await asyncio.to_thread(bundle.stage_archive, upload, token)
+        finally:
+            upload.unlink(missing_ok=True)
+
+    async def discard_bundle(self, request: web.Request) -> web.Response:
+        await asyncio.to_thread(bundle.discard, request.match_info["token"])
+        return web.json_response({"ok": True})
+
+    async def install_bundle(self, request: web.Request) -> web.Response:
+        """Start installing a staged bundle; poll ``/api/mcp/bundles/jobs/{id}`` for progress."""
+        if (locked := self._policy_error()) is not None:
+            return locked
+        token = request.match_info["token"]
+        body = await self._json(request)
+        try:
+            plan = await asyncio.to_thread(bundle.read_plan, token)
+        except bundle.BundleError as exc:
+            return _error(str(exc), 404)
+        name = str(body.get("name") or plan.name).strip()
+        if not _NAME.match(name):
+            return _error("name must be 1-32 letters, digits, '-' or '_', starting with a letter or digit", 400)
+        entry = str(body.get("entry") or plan.entry)
+        if entry not in plan.entry_candidates:
+            return _error(f"unknown entry point: {entry}", 400)
+        raw_env = body.get("env") or {}
+        if not isinstance(raw_env, dict):
+            return _error("env must be an object", 400)
+        env = {**plan.env, **{str(k): str(v) for k, v in raw_env.items() if v is not None}}
+        missing = [item["key"] for item in plan.inputs if item["required"] and not env.get(item["key"])]
+        if missing:
+            return _error(f"missing required values: {', '.join(missing)}", 400)
+        config = config_loader.load_config(config_loader.get_config_path().expanduser().resolve())
+        if name in config.tools.mcp_servers:
+            return _error(f"an MCP server named '{name}' is already installed", 400)
+        if any(job["name"] == name and job["state"] == "running" for job in self._jobs.values()):
+            return _error(f"'{name}' is already being installed", 409)
+
+        job = {"id": secrets.token_hex(8), "name": name, "state": "running", "log": [],
+               "error": "", "test": None, "overview": None, "started_at": time.time()}
+        self._jobs[job["id"]] = job
+        for old in [j for j in self._jobs.values() if j["state"] != "running"][:-_KEPT_JOBS]:
+            self._jobs.pop(old["id"], None)
+        task = asyncio.create_task(self._run_install(job, plan, name, entry, env, config))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        self._audit("api_mcp_bundle_install_started", {"name": name, "entry": entry, "source": plan.source})
+        return web.json_response(_job_payload(job), status=202)
+
+    async def _run_install(self, job: dict[str, Any], plan: bundle.BundlePlan, name: str,
+                           entry: str, env: dict[str, str], config: Config) -> None:
+        def log(line: str) -> None:
+            job["log"].append(line)
+            del job["log"][:-300]
+
+        try:
+            server = await bundle.install_bundle(
+                plan, name=name, entry=entry, env=env, python_cfg=config.tools.exec.python, log=log,
+            )
+            log("Registering the server")
+
+            def change(cfg: Config) -> None:
+                if name in cfg.tools.mcp_servers:
+                    raise ValueError(f"an MCP server named '{name}' is already installed")
+                cfg.tools.mcp_servers[name] = server
+
+            response = await self._mutate("api_mcp_bundle_installed", {"name": name, "entry": entry}, change)
+            payload = json.loads(response.text or "{}")
+            if response.status != 200:
+                await asyncio.to_thread(bundle.remove_bundle, name)
+                raise bundle.BundleError(payload.get("error") or f"could not save the server ({response.status})")
+            job["overview"] = payload
+            log("Starting the server to list its tools")
+            job["test"] = await probe_server(server, timeout=TEST_TIMEOUT_S)
+            job["state"] = "succeeded"
+        except (bundle.BundleError, PythonEnvError, OSError) as exc:
+            job["state"], job["error"] = "failed", str(exc)
+        except Exception as exc:
+            logger.exception("MCP bundle install failed")
+            job["state"], job["error"] = "failed", f"{type(exc).__name__}: {exc}"
+        finally:
+            job["finished_at"] = time.time()
+            self._audit("api_mcp_bundle_install_finished", {"name": name, "state": job["state"]})
+
+    async def bundle_job(self, request: web.Request) -> web.Response:
+        job = self._jobs.get(request.match_info["job_id"])
+        if job is None:
+            return _error("unknown install job", 404)
+        return web.json_response(_job_payload(job))
+
+
+def _job_payload(job: dict[str, Any]) -> dict[str, Any]:
+    return {key: job[key] for key in ("id", "name", "state", "log", "error", "test", "overview")}
+
+
+def _prune_staging() -> None:
+    """Drop staged bundles nobody installed within a day."""
+    staging = bundle.bundles_root() / ".staging"
+    if not staging.is_dir():
+        return
+    cutoff = time.time() - STAGING_MAX_AGE_S
+    for path in staging.iterdir():
+        try:
+            if path.stat().st_mtime < cutoff:
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 async def probe_server(cfg: MCPServerConfig, *, timeout: float) -> dict[str, Any]:
