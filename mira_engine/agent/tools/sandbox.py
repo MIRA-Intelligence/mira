@@ -257,6 +257,11 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
         # A vault inside the workspace is hidden behind an empty folder.
         if path != workspace and _inside(path, workspace) and not _inside(path, mira_home) and path.is_dir():
             args += ["--tmpfs", str(path)]
+    from mira_engine.security.outbound import private_records_in
+
+    for record in private_records_in(workspace):
+        # Private conversations' logs in the workspace read as empty files.
+        args += ["--ro-bind", "/dev/null", str(record)]
     if spec.proxy is not None and spec.proxy.socket is not None:
         args += ["--bind", str(spec.proxy.socket), str(spec.proxy.socket)]
     args += ["--chdir", str(target_cwd), "--"]
@@ -392,6 +397,10 @@ def seatbelt_profile(spec: SandboxSpec) -> str:
     # Private data stays hidden unless the command runs inside it (a private chat's folder).
     rules += deny("file-read* file-write*", [p for p in private if not _inside(spec.workspace, p)])
     rules += deny("file-read* file-write*", [home / name for name in _CREDENTIALS])
+    from mira_engine.security.outbound import private_records_in
+
+    # Private conversations' logs in the workspace (bwrap shows them as empty files).
+    rules += deny("file-read* file-write*", list(private_records_in(spec.workspace)))
     if spec.network:
         rules.append("(allow network*)")
     elif spec.proxy is not None:

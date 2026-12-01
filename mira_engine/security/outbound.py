@@ -258,6 +258,63 @@ def mark_private(*, session_key: str | None = None, project_dir: str | Path | No
             atomic_write_text(path, json.dumps(marks, ensure_ascii=False, indent=1))
 
 
+def own_private_chat_dir() -> Path | None:
+    """This private turn's own folder in ``MIRA_HOME/private/chats``, if it has one.
+
+    It is the only place in the private compartment a turn's tools may write.
+    """
+    from mira_engine.agent.tools.sandbox import _inside
+
+    turn = get_turn()
+    if not turn.sensitive or not turn.write_root:
+        return None
+    root = Path(turn.write_root).resolve(strict=False)
+    chats = (_private_dir() / "chats").resolve(strict=False)
+    return root if _inside(root, chats) and root != chats else None
+
+
+def private_readable(path: Path) -> bool:
+    """Whether this turn's file tools may read ``path`` inside ``MIRA_HOME/private``:
+    a private turn reads its own folder and the private mind, nothing else."""
+    from mira_engine.agent.tools.sandbox import _inside
+
+    if (own := own_private_chat_dir()) is not None and _inside(path, own):
+        return True
+    return get_turn().sensitive and _inside(path, (_private_dir() / "mind").resolve(strict=False))
+
+
+def is_private_record(path: Path) -> bool:
+    """A private conversation's log (``.mira/sessions/<key>.jsonl``) or a private
+    project's history, wherever its workspace is. No agent reads these: they hold
+    the whole conversation, and a normal session could pass it on."""
+    from mira_engine.security.vault import _key
+    from mira_engine.utils.helpers import safe_filename
+
+    if path.suffix != ".jsonl":
+        return False
+    if path.parent.name == "sessions" and path.parent.parent.name == ".mira":
+        owner = path.parent.parent.parent
+    elif path.name == "history.jsonl" and path.parent.name == "memory":
+        owner = path.parent.parent
+    else:
+        return False
+    marks = _read_marks()
+    if _key(owner.resolve(strict=False)) in {_key(Path(p)) for p in marks["projects"]}:
+        return True
+    return path.parent.name == "sessions" and path.stem in {
+        safe_filename(key.replace(":", "_")) for key in marks["sessions"]
+    }
+
+
+def private_records_in(root: Path) -> list[Path]:
+    """The private conversation logs directly in ``root``'s ``.mira/sessions``."""
+    sessions = root / ".mira" / "sessions"
+    try:
+        return [p for p in sorted(sessions.glob("*.jsonl")) if is_private_record(p)]
+    except OSError:
+        return []
+
+
 def engine_state_in(root: Path) -> tuple[Path, ...]:
     """Files inside a folder the engine acts on later; a private turn may not write them."""
     from mira_engine.config.paths import get_workspace_path

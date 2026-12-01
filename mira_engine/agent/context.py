@@ -12,6 +12,7 @@ from mira_engine.agent.bootstrap_history import is_shipped_template
 from mira_engine.agent.memory import MemoryStore
 from mira_engine.agent.skill_turn import invoked_skill_names
 from mira_engine.agent.skills import SkillsLoader
+from mira_engine.security import outbound
 from mira_engine.utils.helpers import detect_image_mime
 from mira_engine.utils.prompt_templates import render_template
 
@@ -100,12 +101,16 @@ class ContextBuilder:
 - Use file tools when they are simpler or more reliable than shell commands.
 """
 
+        history_path = self.memory.history_jsonl_file
+        if outbound.get_turn().sensitive and not self.memory.is_project:
+            # A private chat's story is logged in the private mind, not the shared one.
+            history_path = outbound.private_mind_dir() / "history.jsonl"
         return render_template(
             "agent/identity.md",
             runtime=runtime,
             workspace_path=workspace_path,
             project_memory_path=str(self.memory.memory_file) if self.memory.is_project else "",
-            history_path=str(self.memory.history_jsonl_file),
+            history_path=str(history_path),
             mind_path=str(self.memory.mind_dir),
             platform_policy=platform_policy.strip(),
             channel=channel,

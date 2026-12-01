@@ -38,7 +38,7 @@ from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir
+from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
 from mira_engine.channels.base import BaseChannel
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
@@ -95,7 +95,7 @@ from mira_engine.security.host_policy import (
     PolicyLockedError,
     load_host_policy,
 )
-from mira_engine.security.outbound import SENSITIVE, TurnScope, mark_private, normalize_sensitivity
+from mira_engine.security.outbound import SENSITIVE, TurnScope, is_marked, mark_private, normalize_sensitivity
 from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
@@ -1285,9 +1285,21 @@ class UiChannel(BaseChannel):
         except (FileNotFoundError, ValueError):
             return None
 
-    def _ensure_chat_dir(self, chat_id: str) -> Path | None:
+    @staticmethod
+    def _chat_is_private(chat_id: str) -> bool:
+        return is_marked(session_key=f"ui:{chat_id}")
+
+    def _chat_folder(self, chat_id: str) -> Path:
+        """A chat's folder: in MIRA_HOME/private once the chat is private."""
+        if self._chat_is_private(chat_id):
+            return private_chat_workdir(chat_id)
+        return chat_workdir(self.projects_root, chat_id)
+
+    def _ensure_chat_dir(self, chat_id: str, *, private: bool = False) -> Path | None:
         """Create the Quick Chat working directory; ``None`` if the id or disk refuses."""
         try:
+            if private or self._chat_is_private(chat_id):
+                return ensure_private_chat_workdir(chat_id)
             return ensure_chat_workdir(self.projects_root, chat_id)
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)
@@ -1447,6 +1459,8 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/send-log/export", self._handle_send_log_export)
         self._app.router.add_get("/api/vault", self._handle_get_vault)
         self._app.router.add_put("/api/vault", self._handle_put_vault)
+        self._app.router.add_get("/api/private-memory", self._handle_private_memory)
+        self._app.router.add_post("/api/private-memory/promote", self._handle_promote_private_memory)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
@@ -2557,7 +2571,9 @@ class UiChannel(BaseChannel):
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
                     elif loop_mode == "normal":
-                        chat_dir = self._ensure_chat_dir(session_id)
+                        chat_dir = self._ensure_chat_dir(
+                            session_id, private=metadata.get("sensitivity") == SENSITIVE,
+                        )
                         if chat_dir is not None:
                             metadata["chat_dir"] = str(chat_dir)
                     if workflow_run is not None:
@@ -3212,6 +3228,41 @@ class UiChannel(BaseChannel):
         vault.configure(VaultConfig(paths=cleaned))
         self._audit(source="ui", action="api_vault_updated", details={"paths": cleaned})
         return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_private_memory(self, request: web.Request) -> web.Response:
+        """The private MEMORY.md (what the private Dream learned), for the user to review."""
+        from mira_engine.security.outbound import private_mind_dir
+
+        path = private_mind_dir() / "MEMORY.md"
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            content = ""
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        facts = [line.strip() for line in content.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        return web.json_response({"content": content, "facts": facts})
+
+    async def _handle_promote_private_memory(self, request: web.Request) -> web.Response:
+        """Move one private fact into the shared memory. Only the user does this."""
+        from mira_engine.agent.memory import promote_private_fact
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            return web.json_response({"error": "body must be {\"text\": line}"}, status=400)
+        try:
+            await asyncio.to_thread(promote_private_fact, text)
+        except LookupError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        self._audit(source="ui", action="api_private_memory_promoted", details={"characters": len(text)})
+        return await self._handle_private_memory(request)
 
     async def _handle_skill_history(self, request: web.Request) -> web.Response:
         """Page backwards through persisted load facts, never infer success from old audits."""
@@ -4051,7 +4102,7 @@ class UiChannel(BaseChannel):
         if request.query.get("delete_files") == "1":
             # Files go first: if that fails the chat stays listed and the user can retry.
             try:
-                folder = chat_workdir(self.projects_root, chat_id)
+                folder = self._chat_folder(chat_id)
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             if self.project_registry.project_id_for_dir(folder) is not None:
@@ -4749,7 +4800,7 @@ class UiChannel(BaseChannel):
         """Where a Quick Chat keeps its files; the folder may not exist before the first turn."""
         chat_id = request.match_info.get("chat_id", "")
         try:
-            path = chat_workdir(self.projects_root, chat_id)
+            path = self._chat_folder(chat_id)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({

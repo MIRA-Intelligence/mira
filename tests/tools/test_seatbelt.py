@@ -225,6 +225,27 @@ class TestRealSeatbelt:
         result = _run(SandboxSpec.build(workspace), script)
         assert result.stdout == "t\n", result.stderr
 
+    def test_vault_and_private_logs_inside_the_workspace_are_hidden(self, workspace: Path) -> None:
+        import json
+
+        from mira_engine.config.schema import VaultConfig
+        from mira_engine.security import outbound, vault
+
+        inner = workspace / "patients"
+        inner.mkdir()
+        (inner / "case.txt").write_text("张三")
+        log = workspace / ".mira" / "sessions" / "ui_chat-a.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({"role": "user", "content": "李四"}, ensure_ascii=False) + "\n")
+        outbound.mark_private(session_key="ui:chat-a")
+        vault.configure(VaultConfig(paths=[str(inner)]))
+        try:
+            result = _run(SandboxSpec.build(workspace), f"cat {inner}/case.txt; cat {log}; echo done")
+        finally:
+            vault.configure(None)
+        assert "张三" not in result.stdout and "李四" not in result.stdout
+        assert result.stdout.strip().endswith("done")
+
     async def test_private_turn_runs_offline_without_asking(self, workspace: Path) -> None:
         from mira_engine.agent.tools.shell import ExecTool
         from mira_engine.security import outbound
