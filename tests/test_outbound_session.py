@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 
 from mira_engine.agent.subagent import SubagentManager
+from mira_engine.agent.tools import sandbox as sandbox_mod
 from mira_engine.agent.tools import shell as shell_mod
 from mira_engine.agent.tools.cron import CronTool
 from mira_engine.agent.tools.shell import ExecTool
@@ -286,7 +287,7 @@ async def test_private_turn_runs_bwrap_without_network(tmp_path: Path, monkeypat
 async def test_normal_turn_keeps_the_configured_sandbox_network(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(shell_mod, "sandbox_available", lambda network=True: (True, ""))
     tool = ExecTool(working_dir=str(tmp_path), sandbox="bwrap", sandbox_network="full")
-    assert not _net_flag(shell_mod.bwrap_argv(tool._sandbox_spec(), tmp_path))
+    assert not _net_flag(sandbox_mod.bwrap_argv(tool._sandbox_spec(), tmp_path))
     unsandboxed = ExecTool(working_dir=str(tmp_path))
     assert not unsandboxed._offline_for_turn()
 
