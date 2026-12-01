@@ -47,6 +47,8 @@ drifts further and further down a wrong direction.
   question, the next round of a review).
 - **`spawn(task, role="student")`** runs a long job (training, a large sweep)
   in the background; the student's report arrives when it finishes.
+  `wait_subagents(ids)` blocks until the listed jobs finish and returns their
+  reports, for when the next step needs them.
 - Teammates do not see your context. Every task must be self-contained: the
   question, the approved design or the claim under review, the success
   criteria, and the exact file paths.

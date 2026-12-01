@@ -1,10 +1,12 @@
 """Subagent manager for background task execution."""
 
 import asyncio
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -55,6 +57,43 @@ DELEGATE_ROLES = tuple(ROLE_CONFIGS)
 _STEP_LIMIT_MESSAGE = (
     "Stopped after {max_iterations} steps before finishing. Work done so far is in the workspace."
 )
+# Finished subagent records kept for wait_subagents; the oldest go first.
+_MAX_FINISHED_RECORDS = 200
+
+
+def _iso(ts: float | None) -> str | None:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds") if ts else None
+
+
+@dataclass
+class SubagentRecord:
+    """Lifecycle of one spawned subagent, so a coordinator can wait for it."""
+
+    task_id: str
+    label: str
+    role: str | None
+    session_key: str | None
+    started_at: float
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
+    status: str = "running"  # running | ok | error | stopped | cancelled
+    finished_at: float | None = None
+    result: str = ""
+    # Set while a wait_subagents call owns the result: the subagent then skips
+    # its background announcement, and a queued one is dropped.
+    collected: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        duration = (self.finished_at or time.time()) - self.started_at
+        return {
+            "id": self.task_id,
+            "label": self.label,
+            "role": self.role,
+            "status": self.status,
+            "started_at": _iso(self.started_at),
+            "finished_at": _iso(self.finished_at),
+            "duration_s": round(duration, 1),
+            "result": self.result,
+        }
 
 
 @dataclass(frozen=True)
@@ -148,6 +187,7 @@ class SubagentManager:
         self._session_runtimes: dict[str, RoutedProviderManager] = {}
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
         self._session_tasks: dict[str, set[str]] = {}  # session_key -> {task_id, ...}
+        self._records: dict[str, SubagentRecord] = {}
         # Synchronous consult sessions: consult_id -> accumulated messages.
         # Lets the supervisor hold a multi-turn debate with the same critic.
         self._consult_sessions: dict[str, list[dict[str, Any]]] = {}
@@ -285,6 +325,9 @@ class SubagentManager:
         run_workspace = workspace or self.workspace
 
         runtime_key = session_key or f"subagent:{task_id}"
+        record = SubagentRecord(task_id, display_label, role, session_key, time.time())
+        self._records[task_id] = record
+        self._prune_records()
         # The task copies the session's outbound scope but runs after the turn
         # ends, when nobody is there to confirm what it sends.
         scope_token = outbound.current_turn.set(replace(outbound.get_turn(), attended=False))
@@ -303,11 +346,14 @@ class SubagentManager:
             )
         finally:
             outbound.current_turn.reset(scope_token)
+        record.task = bg_task
         self._running_tasks[task_id] = bg_task
         if session_key:
             self._session_tasks.setdefault(session_key, set()).add(task_id)
 
-        def _cleanup(_: asyncio.Task) -> None:
+        def _cleanup(done: asyncio.Task) -> None:
+            if record.status == "running":  # cancelled before it could finish
+                self._finish(record, "cancelled", "Cancelled before finishing.")
             self._running_tasks.pop(task_id, None)
             if session_key and (ids := self._session_tasks.get(session_key)):
                 ids.discard(task_id)
@@ -317,7 +363,68 @@ class SubagentManager:
         bg_task.add_done_callback(_cleanup)
 
         logger.info("Spawned subagent [{}]: {}", task_id, display_label)
-        return f"Subagent [{display_label}] started (id: {task_id}). I'll notify you when it completes."
+        return (
+            f"Subagent [{display_label}] started (id: {task_id}). Its report arrives when it "
+            "finishes; call wait_subagents to block until it does."
+        )
+
+    def _finish(self, record: SubagentRecord, status: str, result: str) -> None:
+        record.status = status
+        record.result = result
+        record.finished_at = time.time()
+
+    def _prune_records(self) -> None:
+        finished = [r for r in self._records.values() if r.status != "running"]
+        for record in sorted(finished, key=lambda r: r.finished_at or 0)[: max(0, len(finished) - _MAX_FINISHED_RECORDS)]:
+            self._records.pop(record.task_id, None)
+
+    def is_collected(self, task_id: str) -> bool:
+        """Whether wait_subagents already handed this subagent's result to the coordinator."""
+        record = self._records.get(task_id)
+        return record is not None and record.collected
+
+    async def wait(
+        self,
+        task_ids: list[str] | None,
+        session_key: str | None,
+        timeout: float,
+    ) -> list[dict[str, Any]]:
+        """Block until the given subagents finish (or ``timeout``) and return their records.
+
+        Without ``task_ids`` it waits for every subagent of this session whose
+        result has not been collected yet. Subagents of other sessions are
+        reported as unknown. Results returned here are not announced again.
+        """
+        if task_ids:
+            wanted = list(dict.fromkeys(task_ids))
+        else:
+            wanted = [
+                r.task_id for r in self._records.values()
+                if r.session_key == session_key and not r.collected
+            ]
+        records = []
+        unknown = []
+        for tid in wanted:
+            record = self._records.get(tid)
+            if record is None or record.session_key != session_key:
+                unknown.append(tid)
+            else:
+                records.append(record)
+        for record in records:
+            record.collected = True
+        pending = {r.task for r in records if r.status == "running" and r.task is not None}
+        try:
+            if pending:
+                await asyncio.wait(pending, timeout=timeout)
+        finally:
+            for record in records:
+                if record.status == "running":
+                    # Timed out (or the waiting turn was stopped): let it announce as usual.
+                    record.collected = False
+        return [r.to_dict() for r in records] + [
+            {"id": tid, "status": "unknown", "result": "No subagent with this id in this conversation."}
+            for tid in unknown
+        ]
 
     async def _run_subagent(
         self,
@@ -422,6 +529,9 @@ class SubagentManager:
     ) -> None:
         """Announce the subagent result to the main agent via the message bus."""
         status_text = {"ok": "completed successfully", "stopped": "stopped with its parent Run"}.get(status, "failed")
+        record = self._records.get(task_id)
+        if record is not None:
+            self._finish(record, status, result)
 
         policy = self._delegation_policy.get()
         if policy is not None:
@@ -434,8 +544,11 @@ class SubagentManager:
                           "_progress": True, "_subagent_result": True},
             ))
             return
+        if record is not None and record.collected:
+            logger.debug("Subagent [{}] result went to wait_subagents; not announcing", task_id)
+            return
 
-        announce_content = f"""[Subagent '{label}' {status_text}]
+        announce_content = f"""[Subagent '{label}' (id: {task_id}) {status_text}]
 
 Task: {task}
 
@@ -458,6 +571,7 @@ Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not men
                     # The report-back turn keeps the spawning session's privacy.
                     "sensitivity": outbound.SENSITIVE if outbound.get_turn().sensitive else None,
                     "_unattended": True,
+                    "subagent_task_id": task_id,
                 }.items()
                 if value
             },

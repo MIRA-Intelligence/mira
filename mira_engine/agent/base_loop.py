@@ -64,6 +64,7 @@ from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
+from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -227,7 +228,8 @@ class BaseAgentLoop:
 
         self._running = False
         self._mcp_servers = mcp_servers or {}
-        self._mcp_stack: AsyncExitStack | None = None
+        # (task, release): the task that owns the open MCP connections.
+        self._mcp_holder: tuple[asyncio.Task[None], asyncio.Event] | None = None
         self._mcp_connected = False
         self._mcp_connecting = False
         self._consolidating: set[str] = set()  # Session keys with consolidation in progress
@@ -306,6 +308,7 @@ class BaseAgentLoop:
         context_window_tokens: int | None = None,
         temperature: float | None | object = _KEEP,
         auto_max_rounds: int | None = None,
+        mcp_servers: dict | None = None,
     ) -> None:
         """Apply UI-saved runtime config to the live agent loop.
 
@@ -339,6 +342,7 @@ class BaseAgentLoop:
                 timezone=timezone,
                 channels_config=channels_config,
                 context_window_tokens=context_window_tokens,
+                mcp_servers=mcp_servers,
             )
 
         idle = not self._processing_lock.locked() and (
@@ -407,18 +411,19 @@ class BaseAgentLoop:
         timezone: str | None,
         channels_config: ChannelsConfig | None,
         context_window_tokens: int | None,
+        mcp_servers: dict | None = None,
     ) -> None:
         """Replace provider, workspace, tools and MCP connections (caller holds the lock)."""
         next_workspace = workspace.expanduser()
         workspace_changed = next_workspace != self.workspace
 
-        if self._mcp_stack:
-            try:
-                await self._mcp_stack.aclose()
-            finally:
-                self._mcp_stack = None
-                self._mcp_connected = False
-                self._mcp_connecting = False
+        await self._release_mcp()
+        if mcp_servers is not None:
+            from mira_engine.agent.tools.mcp import reset_mcp_status
+
+            # The new servers connect lazily on the next turn.
+            self._mcp_servers = mcp_servers
+            reset_mcp_status()
 
         self.provider = provider
         self.model = model or provider.get_default_model()
@@ -522,6 +527,7 @@ class BaseAgentLoop:
         self.tools.register(WorkflowCompletionTool())
         self.tools.register(WorkflowExperimentTool())
         self.tools.register(SpawnTool(manager=self.subagents))
+        self.tools.register(WaitSubagentsTool(manager=self.subagents))
         self.tools.register(ConsultRoleTool(manager=self.subagents))
         if self.cron_service:
             cron_tool = CronTool(self.cron_service)
@@ -562,26 +568,60 @@ class BaseAgentLoop:
         return skill_access_dirs
 
     async def _connect_mcp(self) -> None:
-        """Connect to configured MCP servers (one-time, lazy)."""
+        """Connect the configured MCP servers; called before each turn, a no-op once connected."""
         if self._mcp_connected or self._mcp_connecting or not self._mcp_servers:
             return
         self._mcp_connecting = True
         from mira_engine.agent.tools.mcp import connect_mcp_servers
+
+        await self._release_mcp(keep_connecting=True)
+        servers, tools = self._mcp_servers, self.tools
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
+
+        async def hold() -> None:
+            # MCP transports run anyio task groups, which must be closed by the
+            # task that opened them: one task owns the connections until released.
+            try:
+                async with AsyncExitStack() as stack:
+                    try:
+                        await connect_mcp_servers(servers, tools, stack)
+                    except Exception as exc:
+                        ready.set_exception(exc)
+                        return
+                    ready.set_result(None)
+                    await release.wait()
+            except (RuntimeError, BaseExceptionGroup):
+                pass  # MCP SDK cancel scope cleanup is noisy but harmless
+            finally:
+                if not ready.done():
+                    ready.cancel()
+
+        self._mcp_holder = (asyncio.create_task(hold(), name="mcp-connections"), release)
         try:
-            self._mcp_stack = AsyncExitStack()
-            await self._mcp_stack.__aenter__()
-            await connect_mcp_servers(self._mcp_servers, self.tools, self._mcp_stack)
+            await asyncio.shield(ready)
             self._mcp_connected = True
+        except asyncio.CancelledError:
+            if not ready.cancelled():
+                raise  # this turn was stopped; the next one retries
         except Exception as e:
             logger.error("Failed to connect MCP servers (will retry next message): {}", e)
-            if self._mcp_stack:
-                try:
-                    await self._mcp_stack.aclose()
-                except Exception:
-                    pass
-                self._mcp_stack = None
         finally:
             self._mcp_connecting = False
+
+    async def _release_mcp(self, *, keep_connecting: bool = False) -> None:
+        """Close the open MCP connections; the next turn reconnects."""
+        holder, self._mcp_holder = self._mcp_holder, None
+        self._mcp_connected = False
+        if not keep_connecting:
+            self._mcp_connecting = False
+        if holder is None:
+            return
+        task, release = holder
+        release.set()
+        _done, pending = await asyncio.wait({task}, timeout=10)
+        for stuck in pending:
+            stuck.cancel()
 
     @staticmethod
     def _project_ref_from_metadata(metadata: dict[str, Any] | None) -> ProjectRef | None:
@@ -728,7 +768,7 @@ class BaseAgentLoop:
                 if hasattr(exec_tool, "set_default_cwd"):
                     exec_tool.set_default_cwd(chat_dir)
 
-        for name in ("message", "spawn", "cron"):
+        for name in ("message", "spawn", "wait_subagents", "cron"):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
@@ -1548,6 +1588,8 @@ class BaseAgentLoop:
 
     async def _dispatch_with_context(self, msg: InboundMessage) -> None:
         """Process a message under the global lock."""
+        # Servers added or re-enabled since the last turn connect now.
+        await self._connect_mcp()
         if getattr(self, "_unified_session", False) and not msg.session_key_override:
             msg.session_key_override = UNIFIED_SESSION_KEY
 
@@ -1698,12 +1740,7 @@ class BaseAgentLoop:
         """Close MCP connections."""
         if self._consolidation_tasks:
             await asyncio.gather(*list(self._consolidation_tasks), return_exceptions=True)
-        if self._mcp_stack:
-            try:
-                await self._mcp_stack.aclose()
-            except (RuntimeError, BaseExceptionGroup):
-                pass  # MCP SDK cancel scope cleanup is noisy but harmless
-            self._mcp_stack = None
+        await self._release_mcp()
         # Drain background jobs alongside MCP because every shutdown path that
         # cares about clean teardown already calls ``close_mcp``. Best-effort:
         # we never let a stuck child block engine exit.
@@ -1752,6 +1789,9 @@ class BaseAgentLoop:
                                 else ("cli", msg.chat_id))
             logger.info("Processing system message from {}", msg.sender_id)
             meta = msg.metadata or {}
+            if (task_id := meta.get("subagent_task_id")) and self.subagents.is_collected(task_id):
+                # The coordinator already got this result from wait_subagents.
+                return None
             project_ref = self._project_ref_from_metadata(meta)
             chat_dir = None if project_ref else self._chat_dir_from_metadata(meta)
             raw_key = f"{channel}:{chat_id}"

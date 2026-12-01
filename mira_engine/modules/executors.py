@@ -22,7 +22,7 @@ from .profiles import profile_allows_team_tools, profile_system_instructions
 from .prompts import module_confirmation_instructions, module_system_instructions
 
 _LEGACY_OR_OUT_OF_BAND_TOOLS = frozenset(
-    {"set_plan", "cron", "message", "consult", "spawn"}
+    {"set_plan", "cron", "message", "consult", "spawn", "wait_subagents"}
 )
 _INITIATION_ONLY_TOOLS = frozenset(
     {"record_initiation_research_result", "pubmed_search"}
@@ -154,7 +154,7 @@ class NativeModuleExecutor(ABC):
         if context.run.module_type != "experiment":
             blocked = blocked | {"record_workflow_experiment"}
         if profile_allows_team_tools(context.agent_profile):
-            blocked = blocked - {"consult", "spawn"}
+            blocked = blocked - {"consult", "spawn", "wait_subagents"}
         return blocked
 
     async def execute(

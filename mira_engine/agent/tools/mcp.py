@@ -307,71 +307,145 @@ class MCPPromptWrapper(Tool):
         return "\n".join(parts) or "(no output)"
 
 
-async def connect_mcp_servers(
-    mcp_servers: dict, registry: ToolRegistry, stack: AsyncExitStack
-) -> None:
-    """Connect to configured MCP servers and register tools/resources/prompts."""
+# Last known connection state per configured server, for the UI's MCP page.
+# One agent loop per engine process connects MCP servers, so a module-level
+# board is enough. States: connected | failed | disabled.
+_mcp_status: dict[str, dict[str, Any]] = {}
+
+
+def mcp_status_snapshot() -> dict[str, dict[str, Any]]:
+    return {name: dict(status) for name, status in _mcp_status.items()}
+
+
+def reset_mcp_status() -> None:
+    """Forget connection states; servers reconnect lazily on the next turn."""
+    _mcp_status.clear()
+
+
+def _record_status(name: str, state: str, *, tools: list[str] | None = None, error: str = "") -> None:
+    _mcp_status[name] = {"state": state, "tools": tools or [], "error": error}
+
+
+def mcp_transport(cfg) -> str | None:
+    """The transport a server config uses, or None when it has no command or url."""
+    if cfg.type:
+        return cfg.type
+    if cfg.command:
+        return "stdio"
+    if cfg.url:
+        # Convention: URLs ending with /sse use SSE transport; others use streamableHttp
+        return "sse" if cfg.url.rstrip("/").endswith("/sse") else "streamableHttp"
+    return None
+
+
+async def open_mcp_session(cfg, stack: AsyncExitStack):
+    """Start one MCP server's transport and return its initialized ClientSession."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.sse import sse_client
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
 
-    for name, cfg in mcp_servers.items():
+    transport_type = mcp_transport(cfg)
+    if transport_type is None:
+        raise ValueError("no command or url configured")
+
+    if transport_type == "stdio":
+        params = StdioServerParameters(
+            command=cfg.command, args=cfg.args, env=cfg.env or None
+        )
+        read, write = await stack.enter_async_context(stdio_client(params))
+    elif transport_type == "sse":
+        def httpx_client_factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
+            auth: httpx.Auth | None = None,
+        ) -> httpx.AsyncClient:
+            merged_headers = {**(cfg.headers or {}), **(headers or {})}
+            return httpx.AsyncClient(
+                headers=merged_headers or None,
+                follow_redirects=True,
+                timeout=timeout,
+                auth=auth,
+            )
+
+        read, write = await stack.enter_async_context(
+            sse_client(cfg.url, httpx_client_factory=httpx_client_factory)
+        )
+    elif transport_type == "streamableHttp":
+        # Always provide an explicit httpx client so MCP HTTP transport does not
+        # inherit httpx's default 5s timeout and preempt the higher-level tool timeout.
+        http_client = await stack.enter_async_context(
+            httpx.AsyncClient(
+                headers=cfg.headers or None,
+                follow_redirects=True,
+                timeout=None,
+            )
+        )
+        read, write, _ = await stack.enter_async_context(
+            streamable_http_client(cfg.url, http_client=http_client)
+        )
+    else:
+        raise ValueError(f"unknown transport type '{transport_type}'")
+
+    session = await stack.enter_async_context(ClientSession(read, write))
+    await session.initialize()
+    return session
+
+
+class MCPConnectError(Exception):
+    """An MCP server failed to start or initialize; the message names the real cause."""
+
+
+def describe_mcp_error(exc: BaseException) -> str:
+    """Unwrap anyio exception groups so the message shows the real cause (e.g. HTTP 401)."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    if isinstance(exc, asyncio.CancelledError):
+        return "the server closed the connection during initialization"
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def connect_mcp_session(cfg, stack: AsyncExitStack):
+    """Open one server on its own exit stack, so a failing server cannot take down the caller.
+
+    When an HTTP server rejects the request (e.g. an expired token), the MCP SDK
+    cancels its transport task group: ``initialize()`` raises a bare
+    CancelledError, and the real error only surfaces when the transport is
+    closed. Turn that into an MCPConnectError naming the cause. A cancellation
+    of the calling task itself (a timeout, a stopped turn) still propagates.
+    """
+    server_stack = AsyncExitStack()
+    try:
+        session = await open_mcp_session(cfg, server_stack)
+    except BaseException as exc:
+        cause: BaseException = exc
         try:
-            transport_type = cfg.type
-            if not transport_type:
-                if cfg.command:
-                    transport_type = "stdio"
-                elif cfg.url:
-                    # Convention: URLs ending with /sse use SSE transport; others use streamableHttp
-                    transport_type = (
-                        "sse" if cfg.url.rstrip("/").endswith("/sse") else "streamableHttp"
-                    )
-                else:
-                    logger.warning("MCP server '{}': no command or url configured, skipping", name)
-                    continue
+            await server_stack.aclose()
+        except BaseException as close_exc:
+            if not isinstance(close_exc, asyncio.CancelledError):
+                cause = close_exc
+        task = asyncio.current_task()
+        if not isinstance(exc, Exception | asyncio.CancelledError) or (task is not None and task.cancelling()):
+            raise
+        raise MCPConnectError(describe_mcp_error(cause)) from exc
+    stack.push_async_exit(server_stack)
+    return session
 
-            if transport_type == "stdio":
-                params = StdioServerParameters(
-                    command=cfg.command, args=cfg.args, env=cfg.env or None
-                )
-                read, write = await stack.enter_async_context(stdio_client(params))
-            elif transport_type == "sse":
-                def httpx_client_factory(
-                    headers: dict[str, str] | None = None,
-                    timeout: httpx.Timeout | None = None,
-                    auth: httpx.Auth | None = None,
-                ) -> httpx.AsyncClient:
-                    merged_headers = {**(cfg.headers or {}), **(headers or {})}
-                    return httpx.AsyncClient(
-                        headers=merged_headers or None,
-                        follow_redirects=True,
-                        timeout=timeout,
-                        auth=auth,
-                    )
 
-                read, write = await stack.enter_async_context(
-                    sse_client(cfg.url, httpx_client_factory=httpx_client_factory)
-                )
-            elif transport_type == "streamableHttp":
-                # Always provide an explicit httpx client so MCP HTTP transport does not
-                # inherit httpx's default 5s timeout and preempt the higher-level tool timeout.
-                http_client = await stack.enter_async_context(
-                    httpx.AsyncClient(
-                        headers=cfg.headers or None,
-                        follow_redirects=True,
-                        timeout=None,
-                    )
-                )
-                read, write, _ = await stack.enter_async_context(
-                    streamable_http_client(cfg.url, http_client=http_client)
-                )
-            else:
-                logger.warning("MCP server '{}': unknown transport type '{}'", name, transport_type)
+async def connect_mcp_servers(
+    mcp_servers: dict, registry: ToolRegistry, stack: AsyncExitStack
+) -> None:
+    """Connect to configured MCP servers and register tools/resources/prompts."""
+    for name, cfg in mcp_servers.items():
+        if not getattr(cfg, "enabled", True):
+            _record_status(name, "disabled")
+            continue
+        try:
+            if mcp_transport(cfg) is None:
+                logger.warning("MCP server '{}': no command or url configured, skipping", name)
+                _record_status(name, "failed", error="no command or url configured")
                 continue
-
-            session = await stack.enter_async_context(ClientSession(read, write))
-            await session.initialize()
+            session = await connect_mcp_session(cfg, stack)
 
             tools = await session.list_tools()
             enabled_tools = set(cfg.enabled_tools)
@@ -456,5 +530,7 @@ async def connect_mcp_servers(
                 logger.debug("MCP: registered prompt '{}' from server '{}'", wrapper.name, name)
 
             logger.info("MCP server '{}': connected, {} entries registered", name, registered_count)
+            _record_status(name, "connected", tools=available_raw_names)
         except Exception as e:
             logger.error("MCP server '{}': failed to connect: {}", name, e)
+            _record_status(name, "failed", error=str(e) if isinstance(e, MCPConnectError) else describe_mcp_error(e))

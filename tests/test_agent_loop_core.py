@@ -126,6 +126,10 @@ def _make_loop(tmp_path: Path) -> BaseAgentLoop:
     loop.provider_factory = lambda _model: None
     loop._project_sessions = {}
     loop._TOOL_RESULT_MAX_CHARS = 20
+    loop._mcp_servers = {}
+    loop._mcp_holder = None
+    loop._mcp_connected = False
+    loop._mcp_connecting = False
     return loop
 
 
@@ -744,7 +748,8 @@ async def test_connect_and_close_mcp_paths(monkeypatch, tmp_path: Path) -> None:
     assert called["count"] == 1
 
     await loop.close_mcp()
-    assert loop._mcp_stack is None
+    assert loop._mcp_holder is None
+    assert loop._mcp_connected is False
 
     loop2 = _make_real_loop(tmp_path)
     loop2._mcp_servers = {"s": {"type": "stdio", "command": "echo"}}
