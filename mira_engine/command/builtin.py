@@ -338,6 +338,42 @@ async def cmd_plan(ctx: CommandContext) -> OutboundMessage:
     )
 
 
+async def cmd_sandbox(ctx: CommandContext) -> OutboundMessage:
+    """Show or change the command sandbox (Settings → Sandbox in a chat).
+
+    Only the user, typing in the Mira window, may switch protections: never
+    another channel (anyone who can message the bot) and never an unattended
+    turn (a scheduled job or heartbeat could carry an agent-written command).
+    """
+    from mira_engine.security import outbound, sandbox_settings
+
+    msg = ctx.msg
+    meta = {**dict(msg.metadata or {}), "render_as": "text"}
+
+    def reply(text: str) -> OutboundMessage:
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content=text, metadata=meta)
+
+    if msg.channel != "ui" or not outbound.get_turn().attended:
+        return reply("/sandbox 只能在 Mira 窗口中使用。/ /sandbox is only available in the Mira window.")
+    args = ctx.args.lower().split() if ctx.args else []
+    switch = {"on": True, "off": False}
+    try:
+        if not args:
+            config = None
+        elif len(args) == 1 and args[0] in switch:
+            config = await sandbox_settings.update(enabled=switch[args[0]])
+        elif len(args) == 2 and args[0] == "network":
+            config = await sandbox_settings.update(network=args[1])
+        elif len(args) == 2 and args[0] == "ask" and args[1] in switch:
+            config = await sandbox_settings.update(ask_outside=switch[args[1]])
+        else:
+            return reply(sandbox_settings.USAGE)
+    except sandbox_settings.SettingsError as exc:
+        return reply(f"未更改 / Not changed: {exc}")
+    state = await asyncio.to_thread(sandbox_settings.status, config)
+    return reply(sandbox_settings.describe(state))
+
+
 async def cmd_help(ctx: CommandContext) -> OutboundMessage:
     """Return available slash commands."""
     return OutboundMessage(
@@ -357,6 +393,7 @@ def build_help_text() -> str:
         "/restart — Restart the bot",
         "/status — Show bot status",
         "/plan — Enter interactive plan mode (project only)",
+        "/sandbox — Show or switch the command sandbox (Mira window only)",
         "/dream — Manually trigger Dream consolidation",
         "/dream-log — Show what the last Dream changed",
         "/dream-restore — Revert memory to a previous state",
@@ -378,4 +415,6 @@ def register_builtin_commands(router: CommandRouter) -> None:
     router.prefix("/dream-log ", cmd_dream_log)
     router.exact("/dream-restore", cmd_dream_restore)
     router.prefix("/dream-restore ", cmd_dream_restore)
+    router.exact("/sandbox", cmd_sandbox)
+    router.prefix("/sandbox ", cmd_sandbox)
     router.exact("/help", cmd_help)

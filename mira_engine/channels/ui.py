@@ -1128,6 +1128,11 @@ class UiChannel(BaseChannel):
         )
         self.restrict_to_workspace: bool = restrict_to_workspace
         self._on_runtime_config_updated = on_runtime_config_updated
+        if on_runtime_config_updated is not None:
+            from mira_engine.security import sandbox_settings
+
+            # /sandbox changes settings from a turn; they apply like the Settings page's.
+            sandbox_settings.set_applier(lambda config: on_runtime_config_updated(config, self.projects_root))
         # Resolved lazily when the app is built so constructing a channel never touches MIRA_HOME.
         self._configured_auth_token = auth_token
         self._auth_token: str | None = None
@@ -3245,68 +3250,40 @@ class UiChannel(BaseChannel):
         return web.json_response(await asyncio.to_thread(vault.status))
 
     async def _handle_get_sandbox_allowlist(self, request: web.Request) -> web.Response:
-        """The hosts commands may reach through the sandbox egress proxy."""
-        from mira_engine.security import egress
+        """The command sandbox: on/off, its network and the hosts it may reach through the egress proxy."""
+        from mira_engine.security import sandbox_settings
 
-        config = config_loader.load_config(config_loader.get_config_path().expanduser().resolve())
-        return web.json_response(await asyncio.to_thread(egress.status, config))
+        return web.json_response(await asyncio.to_thread(sandbox_settings.status))
 
     async def _handle_put_sandbox_allowlist(self, request: web.Request) -> web.Response:
-        """Replace ``tools.exec.sandboxAllowedHosts`` and/or set ``sandboxNetwork``; applied at once."""
-        from mira_engine.security import egress
-        from mira_engine.utils.locks import atomic_write_text
+        """Change ``{enabled, network, hosts, askOutside}``; saved to config.json and applied at once."""
+        from mira_engine.security import sandbox_settings
 
         try:
             body = await request.json()
         except (json.JSONDecodeError, TypeError):
             return web.json_response({"error": "invalid JSON"}, status=400)
-        if not isinstance(body, dict) or not ({"hosts", "network"} & set(body)):
-            return web.json_response({"error": "body must be {\"hosts\": [host, ...], \"network\": mode}"},
-                                     status=400)
-        updates: dict[str, Any] = {}
-        if "hosts" in body:
-            if not isinstance(body["hosts"], list):
-                return web.json_response({"error": "hosts must be a list"}, status=400)
-            try:
-                updates["sandboxAllowedHosts"] = egress.validate_hosts(body["hosts"])
-            except ValueError as exc:
-                return web.json_response({"error": str(exc)}, status=400)
-        if "network" in body:
-            network = body["network"]
-            if network not in ("full", "proxy", "none"):
-                return web.json_response({"error": "network must be full, proxy or none"}, status=400)
-            if network not in egress.network_choices():
-                return web.json_response(
-                    {"error": f"the host policy does not allow sandbox network {network!r}",
-                     "code": LOCKED_ERROR_CODE}, status=403)
-            updates["sandboxNetwork"] = network
-        config_path = config_loader.get_config_path().expanduser().resolve()
+        keys = {"enabled", "network", "hosts", "askOutside"}
+        if not isinstance(body, dict) or not (keys & set(body)):
+            return web.json_response(
+                {"error": "body must have enabled, network, hosts and/or askOutside"}, status=400)
+        if "hosts" in body and not isinstance(body["hosts"], list):
+            return web.json_response({"error": "hosts must be a list"}, status=400)
+        for key in ("enabled", "askOutside"):
+            if key in body and not isinstance(body[key], bool):
+                return web.json_response({"error": f"{key} must be true or false"}, status=400)
         try:
-            data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-        except (OSError, ValueError) as exc:
-            return web.json_response({"error": f"cannot read {config_path}: {exc}"}, status=500)
-        if not isinstance(data, dict):
-            data = {}
-        tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
-        exec_section = tools.get("exec") if isinstance(tools.get("exec"), dict) else {}
-        data["tools"] = {**tools, "exec": {**exec_section, **updates}}
-        try:
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(config_path, json.dumps(data, indent=2, ensure_ascii=False))
-        except OSError as exc:
-            return web.json_response({"error": f"cannot save {config_path}: {exc}"}, status=500)
-        config = config_loader.load_config(config_path)
-        # The exec tool picks up a new sandboxNetwork through the runtime reload.
-        if "sandboxNetwork" in updates and self._on_runtime_config_updated is not None:
-            try:
-                await self._on_runtime_config_updated(config, self.projects_root)
-            except Exception as exc:
-                logger.exception("Failed to apply the sandbox network change")
-                return web.json_response({"error": f"failed to apply: {exc}"}, status=500)
-        else:
-            egress.configure(config)
-        self._audit(source="ui", action="api_sandbox_allowlist_updated", details=updates)
-        return web.json_response(await asyncio.to_thread(egress.status, config))
+            config = await sandbox_settings.update(
+                enabled=body.get("enabled"), network=body.get("network"),
+                hosts=body.get("hosts"), ask_outside=body.get("askOutside"))
+        except sandbox_settings.SettingsError as exc:
+            payload: dict[str, Any] = {"error": str(exc)}
+            if exc.code:
+                payload["code"] = exc.code
+            return web.json_response(payload, status=exc.status)
+        self._audit(source="ui", action="api_sandbox_settings_updated",
+                    details={key: body[key] for key in keys if key in body})
+        return web.json_response(await asyncio.to_thread(sandbox_settings.status, config))
 
     async def _handle_private_memory(self, request: web.Request) -> web.Response:
         """The private MEMORY.md (what the private Dream learned), for the user to review."""
