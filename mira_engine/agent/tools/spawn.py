@@ -82,7 +82,9 @@ class SpawnTool(Tool):
         return (
             "Spawn a subagent to handle a task in the background. "
             "Use this for complex or time-consuming tasks that can run independently. "
-            "The subagent will complete the task and report back when done. "
+            "The subagent will complete the task and report back when done; to block "
+            "until it does (e.g. a barrier before the next phase), call wait_subagents "
+            "with the returned id. "
             "In team mode, pass role='student' for long experiments so it works as "
             "the team's executor."
         )

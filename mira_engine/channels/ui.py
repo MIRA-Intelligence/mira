@@ -48,6 +48,7 @@ from mira_engine.config.schema import Config, KnowledgeConfig, UiChannelConfig, 
 from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
 from mira_engine.knowledge.api import KnowledgeHttpApi
 from mira_engine.knowledge.service import KnowledgeService
+from mira_engine.mcp_hub.api import McpHttpApi
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
 from mira_engine.config.ui_runtime import (
     apply_ui_runtime_update,
@@ -1186,6 +1187,10 @@ class UiChannel(BaseChannel):
             self._knowledge,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
+        self._mcp_api = McpHttpApi(
+            on_config_updated=self._apply_mcp_config,
+            audit=lambda action, details: self._audit(source="ui", action=action, details=details),
+        )
         self._workflow_executor_id = uuid4().hex
         # Auto-mode experiment forms answer themselves with the recommended choice.
         self._auto_decider = AutoDecider(
@@ -1534,6 +1539,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_post("/api/projects/{session_id}/skill-plugins/state", self._handle_skill_plugins_state)
         self._app.router.add_delete("/api/projects/{session_id}/skill-plugins/{plugin_id}", self._handle_skill_plugins_uninstall)
         self._workflow_api.add_routes(self._app)
+        self._mcp_api.add_routes(self._app)
         if _knowledge_config().enabled:
             self._knowledge_api.add_routes(self._app)
             self._app.router.add_get("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
@@ -3525,6 +3531,11 @@ class UiChannel(BaseChannel):
         )
         payload["project_location"] = self._project_location_payload()
         return web.json_response(payload)
+
+    async def _apply_mcp_config(self, config: Config) -> None:
+        """Hand an MCP server change to the live agent, like a settings save does."""
+        if self._on_runtime_config_updated is not None:
+            await self._on_runtime_config_updated(config, self.projects_root)
 
     async def _handle_team_layer(self, request: web.Request) -> web.Response:
         """Mira Server pushes the team layer (config/team_layer.py) here."""

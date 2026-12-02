@@ -8,6 +8,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from mira_engine.agent.tools.mcp import (
+    mcp_status_snapshot,
+    reset_mcp_status,
     MCPResourceWrapper,
     MCPPromptWrapper,
     MCPToolWrapper,
@@ -49,10 +51,13 @@ def _fake_mcp_module(
     )
 
     class _FakeStdioServerParameters:
-        def __init__(self, command: str, args: list[str], env: dict | None = None) -> None:
+        def __init__(
+            self, command: str, args: list[str], env: dict | None = None, cwd: str | None = None
+        ) -> None:
             self.command = command
             self.args = args
             self.env = env
+            self.cwd = cwd
 
     class _FakeClientSession:
         def __init__(self, _read: object, _write: object) -> None:
@@ -630,3 +635,57 @@ async def test_connect_registers_resources_and_prompts(
     assert "mcp_test_tool_a" in registry.tool_names
     assert "mcp_test_resource_res_b" in registry.tool_names
     assert "mcp_test_prompt_prompt_c" in registry.tool_names
+
+
+@pytest.mark.asyncio
+async def test_connect_mcp_servers_skips_disabled_and_records_status(
+    fake_mcp_runtime: dict[str, object | None],
+) -> None:
+    reset_mcp_status()
+    fake_mcp_runtime["session"] = _make_fake_session(["demo"])
+    registry = ToolRegistry()
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    try:
+        await connect_mcp_servers(
+            {
+                "on": MCPServerConfig(command="fake"),
+                "off": MCPServerConfig(command="fake", enabled=False),
+                "broken": MCPServerConfig(),
+            },
+            registry,
+            stack,
+        )
+    finally:
+        await stack.aclose()
+
+    assert registry.tool_names == ["mcp_on_demo"]
+    status = mcp_status_snapshot()
+    assert status["on"] == {"state": "connected", "tools": ["demo"], "error": ""}
+    assert status["off"]["state"] == "disabled"
+    assert status["broken"]["state"] == "failed"
+    reset_mcp_status()
+    assert mcp_status_snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_connect_mcp_servers_records_connection_failure(
+    fake_mcp_runtime: dict[str, object | None],
+) -> None:
+    reset_mcp_status()
+
+    async def initialize() -> None:
+        raise RuntimeError("server crashed")
+
+    fake_mcp_runtime["session"] = SimpleNamespace(initialize=initialize)
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    try:
+        await connect_mcp_servers({"bad": MCPServerConfig(command="fake")}, ToolRegistry(), stack)
+    finally:
+        await stack.aclose()
+
+    status = mcp_status_snapshot()["bad"]
+    assert status["state"] == "failed"
+    assert "server crashed" in status["error"]
+    reset_mcp_status()
