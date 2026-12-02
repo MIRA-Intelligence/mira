@@ -29,6 +29,7 @@ import asyncio
 import base64
 import ipaddress
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -117,6 +118,80 @@ def configure(config: "Config | None") -> None:
     allowed = [*config.tools.exec.sandbox_allowed_hosts, *admin, *RESEARCH_PRESET]
     _policy = EgressPolicy(allowed_hosts=tuple(dict.fromkeys(h for h in map(_hostname, allowed) if h)),
                            llm_hosts=_llm_hosts(config))
+
+
+_HOST_LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+
+
+def validate_hosts(values: list[object]) -> list[str]:
+    """The user's allowlist entries, normalized; ``ValueError`` names the first bad one.
+
+    An entry is a host name, which also allows its subdomains (``*.`` and a
+    leading dot are accepted and dropped), or a URL whose host is taken. Paths,
+    ports, private addresses and anything not a host name are refused.
+    """
+    from mira_engine.security.network import _is_private
+
+    hosts: list[str] = []
+    for value in values:
+        raw = value.strip() if isinstance(value, str) else ""
+        if not raw:
+            raise ValueError("empty host")
+        host = raw.lower()
+        if "://" in host:
+            parsed = urlparse(host)
+            if parsed.path not in ("", "/") or parsed.query or parsed.port:
+                raise ValueError(f"{raw}: give a host name, not a full address")
+            host = parsed.hostname or ""
+        host = host.removeprefix("*.").lstrip(".").rstrip(".")
+        try:
+            address = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            address = None
+        if address is not None:
+            if _is_private(address):
+                raise ValueError(f"{raw}: private and local addresses are never reachable from a command")
+            host = str(address)
+        elif not (host and len(host) <= 253 and "." in host and all(map(_HOST_LABEL.match, host.split(".")))):
+            raise ValueError(f"{raw}: not a host name (for example pypi.org)")
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def status(config: "Config") -> dict[str, object]:
+    """The allowlist as the settings page shows it."""
+    from mira_engine.security.host_policy import HostPolicyError, load_host_policy
+
+    try:
+        admin = list(load_host_policy().sandbox_allowed_hosts)
+    except HostPolicyError:
+        admin = []
+    exec_config = config.tools.exec
+    return {
+        "hosts": list(exec_config.sandbox_allowed_hosts),
+        "admin_hosts": admin,
+        "preset": list(RESEARCH_PRESET),
+        "llm_hosts": list(_llm_hosts(config)),
+        "network": exec_config.sandbox_network,
+        "network_choices": network_choices(),
+        "sandbox": exec_config.sandbox or None,
+    }
+
+
+def network_choices() -> list[str]:
+    """The ``sandboxNetwork`` values the host policy leaves to the user."""
+    from mira_engine.security.host_policy import HostPolicyError, load_host_policy
+
+    try:
+        policy = load_host_policy()
+    except HostPolicyError:
+        return []
+    if policy.network_disabled:
+        return ["none"]
+    if policy.network_proxy:
+        return ["proxy", "none"]
+    return ["full", "proxy", "none"]
 
 
 def decide_host(host: str, policy: EgressPolicy | None = None) -> tuple[bool, str]:
