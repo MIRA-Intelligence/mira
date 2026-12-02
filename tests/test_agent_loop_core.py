@@ -1018,3 +1018,37 @@ async def test_stop_is_logged_with_its_request_id(
     assert all(fields["request_id"] == "stop-req-1" for _, fields in captured)
     assert captured[-1][1]["count"] == 0
     assert (await loop.bus.consume_outbound()).metadata["_stop_ack"] is True
+
+
+@pytest.mark.parametrize(("error_code", "expected"), [
+    ("mira_insufficient_credits", "credits_exhausted"),
+    ("mira_model_not_allowed", "model_not_allowed"),
+    ("rate_limit_exceeded", None),
+])
+async def test_model_refusals_reach_the_client_with_their_error_code(
+    monkeypatch, tmp_path: Path, error_code: str, expected: str | None,
+) -> None:
+    class _RefusingOnce(_NoopProvider):
+        refused = False
+
+        async def chat(self, **kwargs: Any) -> LLMResponse:
+            if self.refused:
+                return LLMResponse(content="ok")
+            self.refused = True
+            return LLMResponse(content="Error: refused", finish_reason="error", error_status_code=402,
+                               error_code=error_code)
+
+    loop = _make_real_loop(tmp_path)
+    loop.provider = _RefusingOnce()
+
+    response = await loop._process_message(
+        InboundMessage(channel="ui", sender_id="u", chat_id="PRJ-1", content="hi"))
+
+    assert response.content == "Error: refused"
+    assert response.metadata.get("error_code") == expected
+    assert response.metadata.get("_error", False) is (expected is not None)
+
+    # The next turn starts clean.
+    ok = await loop._process_message(InboundMessage(channel="ui", sender_id="u", chat_id="PRJ-1", content="again"))
+    assert ok.content == "ok"
+    assert "error_code" not in ok.metadata
