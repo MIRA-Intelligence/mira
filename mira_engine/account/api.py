@@ -297,6 +297,8 @@ class AccountHttpApi:
             await account_client.get_me(config, token, refresh=True, transport=self._transport)
         except account_client.AccountApiError:
             account_client.invalidate_me()
+        # Plan time can unlock models: list them now, not on the next miss.
+        await self._prefetch_models(config)
         return web.json_response(payload)
 
     def _cloud_error(self, exc: account_client.AccountApiError) -> web.Response:
@@ -351,7 +353,7 @@ class AccountHttpApi:
         return preferred[0].id if preferred else None
 
     async def _prefetch_models(self, config: Config) -> None:
-        """Fill the model cache (with each model's family) right after sign-in; best effort."""
+        """Fill the model cache (with each model's family) after sign-in or a redeem; best effort."""
         from mira_engine.providers.model_fetch import fetch_models_to_cache
 
         try:
