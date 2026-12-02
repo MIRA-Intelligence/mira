@@ -257,6 +257,7 @@ class SubagentManager:
                 sandbox_network=self.exec_config.sandbox_network,
                 sandbox_read_only_paths=self.exec_config.sandbox_read_only_paths,
                 sandbox_extra_dirs=sandbox_dirs,
+                sandbox_ask_outside=self.exec_config.sandbox_ask_outside,
                 python_runtime=self.exec_config.python,
             ))
         if _permitted("web_search"):

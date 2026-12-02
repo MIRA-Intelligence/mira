@@ -228,6 +228,15 @@ def _private_attachment(paths: tuple[str, ...]) -> str | None:
 def decide(req: OutboundRequest, turn: TurnScope, policy: OutboundPolicy) -> Decision:
     if blocked := _private_attachment(req.attachments):
         return Decision("deny", f"{blocked} is private data (the long-term memory) and is never sent")
+    if req.kind == "unsandboxed":
+        # Leaving the sandbox is the user's call in every session, made in Mira.
+        if not turn.attended:
+            return Decision("deny", "nobody is there to confirm running it outside the sandbox")
+        if turn.channel != "ui":
+            return Decision("deny", "running a command outside the sandbox is only asked in the Mira window")
+        if policy.mode == "strict":
+            return Decision("deny", "strict mode: commands never run outside the sandbox")
+        return Decision("confirm", "the sandbox stopped this command")
     if not turn.sensitive:
         return Decision("allow", "normal session")
     if not turn.attended:
@@ -475,8 +484,9 @@ async def request(req: OutboundRequest, *, confirmed: str = "confirmed by the us
     ``confirmed`` is the reason recorded when the user allows it.
     """
     turn = get_turn()
-    # Normal sessions never depend on the host policy file being readable.
-    policy = effective_policy() if turn.sensitive else _configured
+    # Normal sessions never depend on the host policy file being readable,
+    # except to leave the sandbox, where an unreadable policy means strict.
+    policy = effective_policy() if turn.sensitive or req.kind == "unsandboxed" else _configured
     decision = decide(req, turn, policy)
     if decision.action == "confirm":
         from mira_engine.security.outbound_confirm import broker
