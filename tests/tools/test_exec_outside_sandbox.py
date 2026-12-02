@@ -1,8 +1,10 @@
-"""A private session's command that the offline sandbox stopped may run outside
-it, but only if the user says so (mira_engine.agent.tools.shell)."""
+"""A command the sandbox stopped may run outside it, but only if the user says so
+(mira_engine.agent.tools.shell): a private session's offline sandbox, or a sandbox
+the user turned on (Settings → Sandbox, /sandbox)."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -37,16 +39,22 @@ def _private_turn(tmp_path: Path, *, attended: bool = True) -> Path:
     return own
 
 
-def _fake_tool(tmp_path: Path, monkeypatch, *, sandbox: str | None = None) -> tuple[ExecTool, list[bool]]:
-    """An exec tool whose commands fail in the offline sandbox and work outside it."""
-    tool = ExecTool(working_dir=str(tmp_path), sandbox=sandbox)
+def _normal_turn(channel: str = "ui", *, attended: bool = True) -> None:
+    outbound.set_turn(TurnScope(session_key=f"{channel}:chat-n", channel=channel, chat_id="chat-n",
+                                attended=attended))
+
+
+def _fake_tool(tmp_path: Path, monkeypatch, *, sandbox: str | None = None,
+               ask_outside: bool = True) -> tuple[ExecTool, list[bool]]:
+    """An exec tool whose commands fail in a sandbox and work outside it."""
+    tool = ExecTool(working_dir=str(tmp_path), sandbox=sandbox, sandbox_ask_outside=ask_outside)
     runs: list[bool] = []
     monkeypatch.setattr(shell_mod, "_available", lambda backend, network: (True, ""))
 
     async def run(command, working_dir, egress_tokens, **kwargs):
-        offline = tool._offline_for_turn()
-        runs.append(offline)
-        return DENIED if offline else "done\n\nExit code: 0"
+        sandboxed = tool._backend(tool._offline_for_turn()) is not None
+        runs.append(sandboxed)
+        return DENIED if sandboxed else "done\n\nExit code: 0"
 
     monkeypatch.setattr(tool, "_execute", run)
     return tool, runs
@@ -122,11 +130,12 @@ async def test_refused_without_asking(tmp_path: Path, monkeypatch, case: str) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["configured", "background", "normal session", "ordinary failure"])
+@pytest.mark.parametrize("case", ["ask option off", "background", "normal session", "ordinary failure"])
 async def test_no_question(tmp_path: Path, monkeypatch, case: str) -> None:
     if case != "normal session":
         _private_turn(tmp_path)
-    tool, runs = _fake_tool(tmp_path, monkeypatch, sandbox="seatbelt" if case == "configured" else None)
+    tool, runs = _fake_tool(tmp_path, monkeypatch, sandbox="seatbelt" if case == "ask option off" else None,
+                            ask_outside=case != "ask option off")
     if case == "ordinary failure":
         async def run(command, working_dir, egress_tokens, **kwargs):
             runs.append(tool._offline_for_turn())
@@ -158,6 +167,59 @@ async def test_a_sandbox_required_by_host_policy_is_never_left(tmp_path: Path, m
     assert runs == [True]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow", [True, False])
+async def test_a_sandbox_the_user_turned_on_asks_in_a_normal_session(tmp_path: Path, monkeypatch,
+                                                                     allow: bool) -> None:
+    _normal_turn()
+    tool, runs = _fake_tool(tmp_path, monkeypatch, sandbox="seatbelt")
+    ask = AsyncMock(return_value=allow)
+    monkeypatch.setattr(broker, "ask", ask)
+
+    out = await tool.execute(command="curl https://pypi.org")
+
+    ask.assert_called_once()
+    assert runs == ([True, False] if allow else [True])
+    assert ("ran with network access" in out) is allow
+    assert ("Do not try to work around the sandbox" in out) is not allow
+    [record] = _tool_records()
+    assert record["outbound_kind"] == "unsandboxed" and record["sensitivity"] == "normal"
+    assert record["decision"] == ("allow" if allow else "deny")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other channel", "unattended", "strict"])
+async def test_a_normal_session_is_refused_without_asking(tmp_path: Path, monkeypatch, case: str) -> None:
+    _normal_turn("telegram" if case == "other channel" else "ui", attended=case != "unattended")
+    if case == "strict":
+        outbound.configure(OutboundConfig(mode="strict"))
+    tool, runs = _fake_tool(tmp_path, monkeypatch, sandbox="seatbelt")
+    ask = AsyncMock(return_value=True)
+    monkeypatch.setattr(broker, "ask", ask)
+
+    out = await tool.execute(command="curl https://pypi.org")
+
+    ask.assert_not_called()
+    assert runs == [True] and "was not allowed" in out
+    assert _tool_records()[0]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_a_policy_sandbox_is_never_left_in_a_normal_session(tmp_path: Path, monkeypatch) -> None:
+    from mira_engine.security import host_policy
+
+    _normal_turn()
+    tool, runs = _fake_tool(tmp_path, monkeypatch, sandbox="bwrap")
+    monkeypatch.setattr(host_policy, "load_host_policy", lambda: host_policy.HostPolicy(sandbox="bwrap"))
+    ask = AsyncMock(return_value=True)
+    monkeypatch.setattr(broker, "ask", ask)
+
+    await tool.execute(command="curl https://pypi.org")
+
+    ask.assert_not_called()
+    assert runs == [True] and not _tool_records()
+
+
 _SEATBELT = sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
 
@@ -182,3 +244,30 @@ async def test_real_seatbelt_write_outside_the_private_folder(tmp_path: Path, mo
     assert "Operation not permitted" in ask.call_args.args[1].summary
     assert (outside / "note.txt").exists() is allow
     assert ("ran with network access" in out) is allow
+
+
+@pytest.mark.skipif(not _SEATBELT, reason="needs macOS sandbox-exec")
+@pytest.mark.asyncio
+async def test_real_seatbelt_switch_in_a_normal_session(tmp_path: Path, monkeypatch) -> None:
+    """Off: the command reads the real home. On: Seatbelt hides it, and the user may let it out."""
+    from mira_engine.agent.tools.sandbox import SeatbeltBackend, reset_probe_cache
+
+    reset_probe_cache()
+    if not SeatbeltBackend().available(False)[0]:
+        pytest.skip("sandbox-exec cannot run here")
+    secret = Path(os.environ["HOME"]) / "notes.txt"
+    secret.write_text("private note")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _normal_turn()
+    ask = AsyncMock(return_value=False)
+    monkeypatch.setattr(broker, "ask", ask)
+
+    off = await ExecTool(working_dir=str(workspace)).execute(command=f"cat {secret}")
+    assert "private note" in off
+    on = await ExecTool(working_dir=str(workspace), sandbox="seatbelt").execute(command=f"cat {secret}")
+    assert "private note" not in on.split("NOTE:")[0] and "Operation not permitted" in on
+    ask.assert_called_once()
+    ask.return_value = True
+    allowed = await ExecTool(working_dir=str(workspace), sandbox="seatbelt").execute(command=f"cat {secret}")
+    assert "private note" in allowed and "ran with network access" in allowed

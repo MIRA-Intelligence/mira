@@ -276,6 +276,7 @@ class ExecTool(Tool):
         sandbox_network: str = "full",
         sandbox_read_only_paths: list[str] | None = None,
         sandbox_extra_dirs: list[Path] | None = None,
+        sandbox_ask_outside: bool = True,
     ):
         self.timeout = timeout
         self.working_dir = working_dir
@@ -331,6 +332,7 @@ class ExecTool(Tool):
         self.restrict_to_workspace = restrict_to_workspace
         self.path_append = path_append
         self.sandbox = sandbox
+        self.sandbox_ask_outside = sandbox_ask_outside
         self.sandbox_network = sandbox_network
         self.sandbox_read_only_paths = list(sandbox_read_only_paths or [])
         # Directories commands may read besides the workspace (skills).
@@ -503,6 +505,8 @@ class ExecTool(Tool):
 
     def _backend(self, offline: bool = False) -> SandboxBackend | None:
         """The configured sandbox; a private turn without one uses the platform's."""
+        if _outside_sandbox.get():
+            return None  # the user allowed this command outside the sandbox
         return get_backend(self.sandbox or (_PLATFORM_SANDBOX if offline else ""))
 
     def _sandbox_error(self, backend: SandboxBackend, spec: SandboxSpec) -> str | None:
@@ -517,7 +521,7 @@ class ExecTool(Tool):
                 f"but it is unavailable on this host: {reason}.{hint}")
 
     async def execute(self, command: str, working_dir: str | None = None, **kwargs: Any) -> str:
-        automatic = self._automatic_sandbox(bool(kwargs.get("background")))
+        may_leave = self._may_leave_sandbox(bool(kwargs.get("background")))
         tokens: list[str] = []
         try:
             result = await self._execute(command, working_dir, tokens, **kwargs)
@@ -525,33 +529,37 @@ class ExecTool(Tool):
             # A background job keeps its proxy token while it runs.
             denied = [] if kwargs.get("background") else [h for t in tokens for h in egress.proxy().close(t)]
         result += egress.denied_note(list(dict.fromkeys(denied)))
-        if automatic and sandbox_denied(result):
+        if may_leave and sandbox_denied(result):
             return await self._offer_outside_sandbox(command, working_dir, result, **kwargs)
         return result
 
-    def _automatic_sandbox(self, background: bool) -> bool:
-        """Whether a foreground command runs in the offline sandbox only because the turn is private.
+    def _may_leave_sandbox(self, background: bool) -> bool:
+        """Whether the user may be asked to run a foreground command the sandbox stopped outside it.
 
-        A sandbox the user or the host policy configured is required, so
-        nothing may run outside it.
+        That holds for a private turn's offline sandbox and for a sandbox the
+        user turned on (unless ``sandboxAskOutside`` is off); a sandbox the host
+        policy requires is never left.
         """
         from mira_engine.security.host_policy import HostPolicyError, load_host_policy
 
-        if background or self.sandbox:
+        if background or _IS_WINDOWS or _outside_sandbox.get():
             return False
         try:
             if load_host_policy().sandbox:
                 return False
         except HostPolicyError:
             return False
+        if self.sandbox:
+            return self.sandbox_ask_outside and get_backend(self.sandbox) is not None
         return self._offline_for_turn()
 
     async def _offer_outside_sandbox(self, command: str, working_dir: str | None, result: str,
                                      **kwargs: Any) -> str:
-        """Ask the user whether a command the offline sandbox stopped may run outside it.
+        """Ask the user whether a command the sandbox stopped may run outside it.
 
-        Unattended and strict private turns are refused without asking
-        (outbound.decide); every answer is recorded in the send log.
+        Only an attended turn in the Mira window asks; unattended, strict-mode
+        and other channels' turns are refused without asking (outbound.decide).
+        Every answer is recorded in the send log.
         """
         excerpt = result[-_DENIAL_EXCERPT:]
         req = outbound.OutboundRequest(
@@ -559,7 +567,7 @@ class ExecTool(Tool):
             summary=f"{command}\n\n--- {'…' if len(result) > len(excerpt) else ''}output in the sandbox ---\n{excerpt}")
         decision = await outbound.request(req, confirmed="confirmed by the user: run outside the sandbox")
         if decision.action != "allow":
-            return (f"{result}\n\nNOTE: this private session runs commands in an offline sandbox, which "
+            return (f"{result}\n\nNOTE: commands here run in a sandbox, which "
                     f"looks like the reason this command failed. Running it outside the sandbox was not "
                     f"allowed ({decision.reason}). Do not try to work around the sandbox; tell the user "
                     "what failed and why.")
@@ -615,7 +623,7 @@ class ExecTool(Tool):
                 endpoint = await egress.proxy().open(outbound.get_turn())
                 egress_tokens.append(endpoint.token)
                 sandbox_spec = replace(sandbox_spec, proxy=endpoint)
-        elif self.sandbox:
+        elif self.sandbox and get_backend(self.sandbox) is None:
             return f"Error: unknown sandbox backend {self.sandbox!r} (tools.exec.sandbox)"
 
         # A chat's default folder shares the workspace venv instead of getting its own.

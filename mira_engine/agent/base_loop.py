@@ -518,6 +518,7 @@ class BaseAgentLoop:
                 sandbox=self.exec_config.sandbox or None,
                 sandbox_network=self.exec_config.sandbox_network,
                 sandbox_read_only_paths=self.exec_config.sandbox_read_only_paths,
+                sandbox_ask_outside=self.exec_config.sandbox_ask_outside,
                 sandbox_extra_dirs=skill_access_dirs,
                 background_registry=self._bg_registry,
                 enable_background=True,
