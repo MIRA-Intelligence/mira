@@ -21,7 +21,7 @@ This page answers four questions: what leaves your computer, what never does, wh
 - **Files are never uploaded whole.** Only the parts Mira actually reads to answer you enter the conversation sent to the model.
 - **In a private conversation (🔒):**
   - Before anything uses the network (search, fetching a page, sending a message, calling an outside service), Mira asks you. If you say no, nothing is sent. Background work that nobody can confirm is refused.
-  - Commands run in a sandbox without network (Linux and Mac). On computers without a sandbox (Windows), every command needs your confirmation.
+  - Commands run in a sandbox without network (Linux and Mac). If a command fails because of the sandbox, Mira asks whether to run it outside the sandbox, where it can reach the network and every file; if you say no, it is not run. On computers without a sandbox (Windows), every command needs your confirmation.
   - Writing a file outside the private folder needs your confirmation, once per file.
   - Replies go only to the Mira window, never to WeChat, Feishu or other outside channels.
   - Private conversations go only into a separate "private memory" that normal conversations never read. Only you can move a line from it into the shared memory, in Settings → Private memory.

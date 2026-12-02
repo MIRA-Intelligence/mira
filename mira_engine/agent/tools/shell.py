@@ -136,6 +136,46 @@ _IS_WINDOWS = sys.platform == "win32"
 _PLATFORM_SANDBOX = SEATBELT if sys.platform == "darwin" else BWRAP
 
 
+# What a command prints when the offline sandbox, not the command itself, made
+# it fail: no network (DNS, connect), or a path it may not read or write.
+_SANDBOX_DENIAL_RE = re.compile(
+    "|".join((
+        r"operation not permitted",
+        r"permission denied",
+        r"read-only file system",
+        r"permissionerror",
+        r"\[errno (?:1|13)\]",
+        r"sandbox",
+        r"deny\(1\)",
+        r"could not resolve host",
+        r"temporary failure in name resolution",
+        r"nodename nor servname",
+        r"name or service not known",
+        r"getaddrinfo",
+        r"failed to resolve",
+        r"network is unreachable",
+        r"no route to host",
+        r"failed to establish a new connection",
+        r"connectionerror",
+    )),
+    re.IGNORECASE,
+)
+_EXIT_CODE_RE = re.compile(r"\nExit code: (-?\d+)")
+# The tail of the failed output shown to the user when asking.
+_DENIAL_EXCERPT = 1500
+# Set while a command the user allowed outside the offline sandbox runs again.
+_outside_sandbox: ContextVar[bool] = ContextVar("mira_exec_outside_sandbox", default=False)
+
+
+def sandbox_denied(result: str) -> bool:
+    """Whether ``result`` (an exec tool result) looks like a failure caused by the sandbox.
+
+    A guess from the output; a wrong guess only costs the user one question.
+    """
+    codes = _EXIT_CODE_RE.findall(result)
+    return bool(codes) and codes[-1] != "0" and _SANDBOX_DENIAL_RE.search(result) is not None
+
+
 def _available(backend: SandboxBackend, network: bool) -> tuple[bool, str]:
     # bwrap's probe is looked up in this module so it can be replaced in one place.
     return sandbox_available(network) if backend.name == BWRAP else backend.available(network)
@@ -404,7 +444,7 @@ class ExecTool(Tool):
         on macOS): being private is the user's request that nothing leaves the
         machine unseen.
         """
-        if not outbound.get_turn().sensitive or _IS_WINDOWS:
+        if not outbound.get_turn().sensitive or _IS_WINDOWS or _outside_sandbox.get():
             return False
         backend = self._backend(offline=True)
         return backend is not None and _available(backend, False)[0]
@@ -477,13 +517,59 @@ class ExecTool(Tool):
                 f"but it is unavailable on this host: {reason}.{hint}")
 
     async def execute(self, command: str, working_dir: str | None = None, **kwargs: Any) -> str:
+        automatic = self._automatic_sandbox(bool(kwargs.get("background")))
         tokens: list[str] = []
         try:
             result = await self._execute(command, working_dir, tokens, **kwargs)
         finally:
             # A background job keeps its proxy token while it runs.
             denied = [] if kwargs.get("background") else [h for t in tokens for h in egress.proxy().close(t)]
-        return result + egress.denied_note(list(dict.fromkeys(denied)))
+        result += egress.denied_note(list(dict.fromkeys(denied)))
+        if automatic and sandbox_denied(result):
+            return await self._offer_outside_sandbox(command, working_dir, result, **kwargs)
+        return result
+
+    def _automatic_sandbox(self, background: bool) -> bool:
+        """Whether a foreground command runs in the offline sandbox only because the turn is private.
+
+        A sandbox the user or the host policy configured is required, so
+        nothing may run outside it.
+        """
+        from mira_engine.security.host_policy import HostPolicyError, load_host_policy
+
+        if background or self.sandbox:
+            return False
+        try:
+            if load_host_policy().sandbox:
+                return False
+        except HostPolicyError:
+            return False
+        return self._offline_for_turn()
+
+    async def _offer_outside_sandbox(self, command: str, working_dir: str | None, result: str,
+                                     **kwargs: Any) -> str:
+        """Ask the user whether a command the offline sandbox stopped may run outside it.
+
+        Unattended and strict private turns are refused without asking
+        (outbound.decide); every answer is recorded in the send log.
+        """
+        excerpt = result[-_DENIAL_EXCERPT:]
+        req = outbound.OutboundRequest(
+            tool=self.name, kind="unsandboxed", target="outside the sandbox",
+            summary=f"{command}\n\n--- {'…' if len(result) > len(excerpt) else ''}output in the sandbox ---\n{excerpt}")
+        decision = await outbound.request(req, confirmed="confirmed by the user: run outside the sandbox")
+        if decision.action != "allow":
+            return (f"{result}\n\nNOTE: this private session runs commands in an offline sandbox, which "
+                    f"looks like the reason this command failed. Running it outside the sandbox was not "
+                    f"allowed ({decision.reason}). Do not try to work around the sandbox; tell the user "
+                    "what failed and why.")
+        token = _outside_sandbox.set(True)
+        try:
+            rerun = await self.execute(command, working_dir, **kwargs)
+        finally:
+            _outside_sandbox.reset(token)
+        return (f"{rerun}\n\nNOTE: the user allowed this command to run outside the sandbox; it ran "
+                "with network access and access to all files.")
 
     async def _execute(self, command: str, working_dir: str | None, egress_tokens: list[str],
                        **kwargs: Any) -> str:
