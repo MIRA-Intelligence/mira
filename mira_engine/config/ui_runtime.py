@@ -239,7 +239,19 @@ def _build_provider_payload(config: Config) -> dict[str, dict[str, Any]]:
                 enabled=signed_in if explicit_enabled is None else bool(explicit_enabled),
                 managed_by="account",
             )
+            if signed_in and not models:
+                # Nothing to curate: offer the models the gateway allows this account.
+                providers[provider_name]["models"] = _account_models(provider_name)
     return providers
+
+
+def _account_models(provider_name: str) -> list[str]:
+    from mira_engine.providers.model_fetch import read_model_cache
+
+    cache = read_model_cache(provider_name)
+    if cache is None:
+        return []
+    return [m.config_model for m in cache.models if m.metadata.get("allowed", True)]
 
 
 def _account_signed_in(config: Config) -> bool:
