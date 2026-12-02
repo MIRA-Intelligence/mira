@@ -57,9 +57,9 @@ def _is_engine_owned(path: Path) -> bool:
         if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
             return True
     # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers;
-    # private/ records which sessions are private.
+    # private/ records which sessions are private; auth/ holds the Mira Account token.
     owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin",
-             home / "private")
+             home / "private", home / "auth")
     return any(_is_under(path, directory) for directory in owned)
 
 

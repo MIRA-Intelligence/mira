@@ -187,3 +187,23 @@ def test_runtime_api_cannot_turn_off_an_enforced_setting(tmp_path: Path) -> None
                                 current_projects_root=tmp_path)
     # Sending the enforced value back (the UI posts whole forms) is fine.
     apply_ui_runtime_update(cfg, {"runtime": {"restrict_to_workspace": True}}, current_projects_root=tmp_path)
+
+
+def test_providers_section_can_turn_off_mira_accounts() -> None:
+    text = """
+[providers]
+mira_account = false
+
+[[groups]]
+name = "staff"
+providers.mira_account = true
+"""
+    policy = parse_policy(text, POLICY, groups=set())
+    assert policy.mira_account_disabled
+    assert policy.summary()["mira_account"] is False
+    assert not parse_policy(text, POLICY, groups={"staff"}).mira_account_disabled
+    assert parse_policy("", POLICY, groups=set()).summary()["mira_account"] is True
+    with pytest.raises(HostPolicyError, match="providers.mira_account must be true or false"):
+        parse_policy("[providers]\nmira_account = 'no'\n", POLICY, groups=set())
+    with pytest.raises(HostPolicyError, match=r"unknown key\(s\) in \[providers\]: openai"):
+        parse_policy("[providers]\nopenai = false\n", POLICY, groups=set())

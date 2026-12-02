@@ -60,6 +60,10 @@ class ProviderSpec:
     # login) instead of pay-as-you-go tokens. The UI lists these separately.
     is_subscription: bool = False
 
+    # Signed in with a Mira Account (mira_engine/account) rather than a key:
+    # "configured" means signed in, and the sign-in state is managed there.
+    is_account: bool = False
+
     # Direct providers bypass LiteLLM entirely (e.g., CustomProvider)
     is_direct: bool = False
 
@@ -398,6 +402,27 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         model_overrides=(),
         is_oauth=True,  # OAuth-based authentication
         is_subscription=True,  # Billed against the user's subscription
+    ),
+    # Mira AI: Mira's own gateway, used with a Mira Account sign-in. No keywords
+    # and is_oauth, so it is never picked by model name or as a fallback; only
+    # an explicit provider or a "mira_ai/" model prefix selects it.
+    ProviderSpec(
+        name="mira_ai",
+        keywords=(),
+        env_key="",  # Device token from the Mira Account sign-in, no API key
+        display_name="Mira AI",
+        litellm_prefix="mira_ai",  # Config stores every model as mira_ai/<gateway id>
+        skip_prefixes=(),
+        env_extras=(),
+        is_gateway=False,
+        is_local=False,
+        detect_by_key_prefix="",
+        detect_by_base_keyword="",
+        default_api_base="https://api.mira-intelligence.com/v1",
+        strip_model_prefix=False,  # Gateway ids may contain "/" (Qwen/Qwen3-...)
+        model_overrides=(),
+        is_oauth=True,
+        is_account=True,
     ),
     # DeepSeek: routed natively through OpenAICompatProvider to sidestep
     # LiteLLM's buggy reasoning_content round-trip for thinking-mode models
