@@ -509,6 +509,10 @@ class BaseAgentLoop:
                 extra_allowed_dirs=skill_access_dirs,
             )
         )
+        from mira_engine.agent.tools import mcp_offline
+
+        # Private sessions call bundle MCP servers in the same sandbox as their commands.
+        mcp_offline.configure(self.exec_config.sandbox)
         if self.exec_config.enable:
             self.tools.register(ExecTool(
                 working_dir=str(self.workspace),
@@ -632,6 +636,9 @@ class BaseAgentLoop:
         self._mcp_connected = False
         if not keep_connecting:
             self._mcp_connecting = False
+        from mira_engine.agent.tools import mcp_offline
+
+        await mcp_offline.pool.close_all()
         if holder is None:
             return
         task, release = holder
