@@ -22,6 +22,7 @@ from mira_engine.agent.base_loop import (
     UNIFIED_SESSION_KEY,
     BaseAgentLoop,
     set_turn_stop_reason,
+    turn_error_metadata,
 )
 from mira_engine.agent.context import ContextBuilder
 from mira_engine.agent.skill_turn import (
@@ -1812,7 +1813,7 @@ class ResearchAgentLoop(BaseAgentLoop):
 
         preview = final_content[:120] + "..." if len(final_content) > 120 else final_content
         logger.info("Response to {}:{}: {}", msg.channel, msg.sender_id, preview)
-        response_metadata = dict(msg.metadata or {})
+        response_metadata = turn_error_metadata(dict(msg.metadata or {}))
         # Internal plan-event routing flags must not leak to the client.
         for _internal_key in ("_plan_event", "_plan_decision", "_plan_feedback"):
             response_metadata.pop(_internal_key, None)

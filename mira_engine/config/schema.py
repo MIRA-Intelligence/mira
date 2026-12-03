@@ -4,7 +4,15 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 from pydantic_settings import BaseSettings
 
@@ -528,6 +536,7 @@ class ProvidersConfig(Base):
     byteplus_coding_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus Coding Plan
     openai_codex: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # OpenAI Codex (OAuth)
     github_copilot: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # Github Copilot (OAuth)
+    mira_ai: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # Mira AI (Mira Account sign-in)
     qianfan: ProviderConfig = Field(default_factory=ProviderConfig)  # Qianfan (百度千帆)
 
     def entry(self, name: str) -> ProviderConfig | None:
@@ -538,6 +547,35 @@ class ProvidersConfig(Base):
             return None
         value = getattr(self, name, None)
         return value if isinstance(value, ProviderConfig) else None
+
+
+DEFAULT_ACCOUNT_BASE = "https://account.mira-intelligence.com"
+DEFAULT_GATEWAY_BASE = "https://api.mira-intelligence.com/v1"
+
+
+class AccountConfig(Base):
+    """Mira Account sign-in and the Mira AI gateway (mira_engine/account).
+
+    The endpoints are for development and end-to-end tests
+    (``MIRA_ACCOUNT__ACCOUNT_BASE``, ``MIRA_ACCOUNT__GATEWAY_BASE``); hosts
+    outside mira-intelligence.com are ignored unless
+    ``MIRA_ACCOUNT_ALLOW_INSECURE_HOSTS=1`` (see account/store.py).
+    """
+
+    enabled: bool = True
+    account_base: str = DEFAULT_ACCOUNT_BASE
+    gateway_base: str = DEFAULT_GATEWAY_BASE
+
+    @model_serializer(mode="wrap")
+    def _omit_defaults(self, handler: Any) -> dict[str, Any]:
+        # Saving the defaults would pin them in config.json, where they beat
+        # the environment overrides and outlive a change of the defaults.
+        data = handler(self)
+        for name, info in type(self).model_fields.items():
+            if getattr(self, name) == info.default:
+                data.pop(name, None)
+                data.pop(info.alias or name, None)
+        return data
 
 
 class HeartbeatConfig(Base):
@@ -715,6 +753,7 @@ class Config(BaseSettings):
     api: ApiConfig = Field(default_factory=ApiConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    account: AccountConfig = Field(default_factory=AccountConfig)
 
     # The user's own values of settings the host policy overrides
     # (security/host_policy.py), keyed by config.json path; save_config writes

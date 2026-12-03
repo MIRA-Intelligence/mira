@@ -40,6 +40,9 @@ class ModelInfo:
     display_name: str | None = None
     context_window_tokens: int | None = None
     capabilities: list[str] = field(default_factory=list)
+    # Provider-specific details worth keeping, e.g. Mira AI's family, tier,
+    # allowed, recommended and pricing (see _MIRA_AI_MODEL_FIELDS).
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -161,6 +164,8 @@ async def fetch_provider_models(config: Config, provider_name: str) -> ModelCach
 
     if provider_name == "github_copilot":
         return await _fetch_github_copilot_models(config)
+    if spec.is_account:
+        return await _fetch_mira_ai_models(config)
     if provider_name == "ollama":
         return await _fetch_ollama_models(config)
     if provider_name == "openai_codex":
@@ -191,6 +196,10 @@ def config_model_for_provider(model_id: str, provider_name: str) -> str:
     spec = find_by_name(_normalize_provider_name(provider_name))
     if not spec:
         return value
+    if spec.is_account:
+        # Gateway ids may contain "/" themselves (Qwen/Qwen3-...): always prefix.
+        prefix = f"{spec.litellm_prefix}/"
+        return value if value.startswith(prefix) else f"{prefix}{value}"
     if "/" not in value and spec.litellm_prefix:
         return f"{spec.litellm_prefix}/{value}"
     return value
@@ -212,6 +221,7 @@ def _cache_from_payload(payload: dict[str, Any]) -> ModelCache:
         if not model_id or not config_model:
             continue
         context = item.get("context_window_tokens", item.get("contextWindowTokens"))
+        metadata = item.get("metadata")
         models.append(
             ModelInfo(
                 id=model_id,
@@ -219,6 +229,7 @@ def _cache_from_payload(payload: dict[str, Any]) -> ModelCache:
                 display_name=item.get("display_name") or item.get("displayName") or None,
                 context_window_tokens=context if isinstance(context, int) else None,
                 capabilities=[str(v) for v in item.get("capabilities") or []],
+                metadata=dict(metadata) if isinstance(metadata, dict) else {},
             )
         )
     return ModelCache(
@@ -261,6 +272,45 @@ async def _fetch_github_copilot_models(config: Config) -> ModelCache:
         api_base=provider.api_base,
         account_id=getattr(get_github_copilot_login_status(), "account_id", None),
     )
+
+
+# Fields of the Mira AI gateway's model list kept in ModelInfo.metadata.
+_MIRA_AI_MODEL_FIELDS = ("family", "tier", "allowed", "recommended", "pricing", "max_output_tokens")
+
+
+async def _fetch_mira_ai_models(config: Config) -> ModelCache:
+    """List the Mira AI gateway's models with the signed-in account's device token."""
+    from mira_engine.account import store
+
+    if (reason := store.disabled_reason(config)) is not None:
+        raise ModelFetchError(reason)
+    token = store.load_token()
+    if token is None:
+        raise ModelFetchError("Sign in to your Mira account before fetching Mira AI models.")
+    api_base = store.gateway_base(config)
+    payload = await _get_json(
+        f"{api_base}/models",
+        headers={"Accept": "application/json", "Authorization": f"Bearer {token.access_token}"},
+        proxy=resolve_provider_proxy(config),
+    )
+    return mira_ai_model_cache(payload, api_base=api_base, account=token.account)
+
+
+def mira_ai_model_cache(
+    payload: dict[str, Any], *, api_base: str, account: dict[str, Any] | None = None,
+) -> ModelCache:
+    """A model cache from the Mira AI gateway's ``/v1/models`` answer."""
+    models = _parse_openai_compatible_models(payload, "mira_ai")
+    details = {
+        str(item.get("id")): item for item in payload.get("data") or [] if isinstance(item, dict)
+    }
+    for model in models:
+        item = details.get(model.id, {})
+        model.metadata = {key: item[key] for key in _MIRA_AI_MODEL_FIELDS if key in item}
+    user = account.get("user") if isinstance(account, dict) else None
+    account_id = user.get("id") if isinstance(user, dict) else None
+    return _new_cache(provider="mira_ai", models=models, api_base=api_base,
+                      account_id=str(account_id) if account_id else None)
 
 
 async def _fetch_ollama_models(config: Config) -> ModelCache:

@@ -102,6 +102,18 @@ def make_provider(
             api_base=config.get_api_base(resolved_model, provider_override),
             proxy=resolve_provider_proxy(config),
         )
+    if provider_name == "mira_ai" or resolved_model.startswith("mira_ai/"):
+        # Never raises: signed out (or disabled), each request fails with a clear
+        # message instead, so a mid-turn rebuild cannot take the engine down.
+        from mira_engine.account import store as account_store
+        from mira_engine.providers.mira_ai_provider import MiraAIProvider
+
+        return MiraAIProvider(
+            default_model=resolved_model,
+            api_base=account_store.gateway_base(config),  # pinned; providers.miraAi.apiBase is ignored
+            proxy=resolve_provider_proxy(config),
+            disabled_reason=account_store.disabled_reason(config),
+        )
 
     if is_custom_provider_id(provider_name):
         api_base = config.get_api_base(resolved_model, provider_override)

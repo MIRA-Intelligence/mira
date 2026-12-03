@@ -23,6 +23,9 @@ lets administrators restrict what agents may do on a shared host::
     mode = "strict"                # "strict": nothing; "confirm" (default): ask the user
     allowed_hosts = ["pubmed.ncbi.nlm.nih.gov"]  # web_fetch hosts allowed without asking
 
+    [providers]
+    mira_account = false           # no Mira Account sign-in, no Mira AI provider
+
     [[groups]]                     # overrides for members of a Unix group,
     name = "mira-trusted"          # applied in file order after the base
     tools.exec = true
@@ -30,7 +33,7 @@ lets administrators restrict what agents may do on a shared host::
 
 Each setting is either enforced or left to the user: ``restrict_to_workspace =
 true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"``, ``network =
-"none"`` and ``outbound.mode = "strict"`` are enforced; the opposite values (or no value) leave the choice to
+"none"``, ``outbound.mode = "strict"`` and ``mira_account = false`` are enforced; the opposite values (or no value) leave the choice to
 the user's own config. A group entry can therefore relax the base policy for
 its members. Path lists are combined. An invalid policy file stops the engine
 from starting rather than being ignored.
@@ -58,6 +61,7 @@ _SANDBOX_MODES = {"", "off", "bwrap"}
 _NETWORK_MODES = {"full", "none"}
 _OUTBOUND_KEYS = {"mode", "allowed_hosts"}
 _OUTBOUND_MODES = {"confirm", "strict"}
+_PROVIDERS_KEYS = {"mira_account"}
 
 # Config paths (by alias, as written in config.json) the policy can enforce.
 RESTRICT_PATH = ("tools", "restrictToWorkspace")
@@ -91,6 +95,7 @@ class HostPolicy:
     read_write_paths: tuple[str, ...] = ()
     outbound_strict: bool = False
     outbound_allowed_hosts: tuple[str, ...] = ()
+    mira_account_disabled: bool = False
 
     @property
     def active(self) -> bool:
@@ -119,6 +124,7 @@ class HostPolicy:
             "locked": self.locked_settings(),
             "plugin_install": not self.plugin_install_disabled,
             "outbound_strict": self.outbound_strict,
+            "mira_account": not self.mira_account_disabled,
         }
 
 
@@ -177,6 +183,9 @@ def _apply_layer(state: dict[str, Any], layer: dict[str, Any], where: str, path:
         _require(isinstance(hosts, list) and all(isinstance(h, str) and h.strip() for h in hosts),
                  path, "outbound.allowed_hosts must be a list of host names")
         state["outbound_allowed_hosts"] = [*state["outbound_allowed_hosts"], *(h.strip().lower() for h in hosts)]
+    providers = _check_section(layer.get("providers", {}), _PROVIDERS_KEYS, f"{where}providers", path)
+    if "mira_account" in providers:
+        state["mira_account"] = _bool(providers["mira_account"], "providers.mira_account", path)
 
 
 def _user_groups() -> set[str]:
@@ -204,7 +213,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise HostPolicyError(f"{path}: {exc}") from None
-    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "groups"})
+    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "providers", "groups"})
     _require(not unknown, path, f"unknown section(s): {', '.join(unknown)}")
     state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": []}
     _apply_layer(state, data, "", path)
@@ -214,7 +223,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
     matched: list[str] = []
     for index, entry in enumerate(entries):
         _require(isinstance(entry, dict), path, f"groups[{index}] must be a table")
-        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound"})
+        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "providers"})
         _require(not unknown, path, f"unknown key(s) in groups[{index}]: {', '.join(unknown)}")
         name = entry.get("name")
         _require(isinstance(name, str) and bool(name), path, f"groups[{index}].name must be a group name")
@@ -237,6 +246,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         read_write_paths=tuple(dict.fromkeys(state["read_write_paths"])),
         outbound_strict=state.get("outbound_mode") == "strict",
         outbound_allowed_hosts=tuple(dict.fromkeys(state["outbound_allowed_hosts"])),
+        mira_account_disabled=state.get("mira_account") is False,
     )
 
 

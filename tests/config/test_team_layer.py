@@ -361,3 +361,9 @@ async def test_endpoint_takes_subscription_caps_and_reports_them(config_path: Pa
     assert team_layer.get_team_layer().subscription_quota == {"openai_codex": {"five_hour": 80, "weekly": 90}}
     response = await channel._handle_subscription_usage(_request(None))
     assert json.loads(response.text)["providers"]["openai_codex"]["limits"] == {"five_hour": 80, "weekly": 90}
+
+
+def test_the_team_layer_never_reaches_the_users_mira_account() -> None:
+    layer = team_layer.parse_layer({"revision": "r1", "providers": {
+        "mira_ai": {"api_key": "proxy-token", "api_base": "https://team.example/v1"}}})
+    assert "mira_ai" not in layer.providers

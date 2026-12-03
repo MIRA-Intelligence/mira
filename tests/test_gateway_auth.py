@@ -430,3 +430,47 @@ def test_wildcard_opt_out_via_env_survives_migration(tmp_path: Path, monkeypatch
     origins = gateway_auth.allowed_origins(_load_ui_origins(tmp_path, {"corsOrigins": ["*"]}))
     assert "*" in origins
     assert gateway_auth.origin_allowed("https://any.example", origins)
+
+
+# ── Mira Account routes ──────────────────────────────────────────────
+
+
+async def test_account_routes_sit_behind_the_gateway_token(client: TestClient) -> None:
+    assert (await client.get("/api/account")).status == 401
+    assert (await client.post("/api/account/login/start", json={})).status == 401
+    resp = await client.get("/api/account", headers=AUTH)
+    assert resp.status == 200
+    assert (await resp.json())["signed_in"] is False
+
+
+async def test_use_mira_ai_goes_through_the_settings_save_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mira_engine.account import store
+
+    applied: list[Config] = []
+
+    async def on_updated(config: Config, _root: Path) -> None:
+        applied.append(config)
+
+    monkeypatch.delenv(gateway_auth.TOKEN_ENV, raising=False)
+    channel = _make_channel(tmp_path, monkeypatch, auth_token=TOKEN, on_runtime_config_updated=on_updated)
+    store.save_token("mk_token", account_base="https://account.mira-intelligence.com",
+                     account={"recommended_model": "deepseek-v3.2"})
+    test_client = TestClient(TestServer(channel._build_app()))
+    await test_client.start_server()
+    try:
+        resp = await test_client.post("/api/account/use-mira-ai", json={}, headers=AUTH)
+        body = await resp.json()
+    finally:
+        await test_client.close()
+
+    assert resp.status == 200
+    assert body["runtime"]["provider"] == "mira_ai"
+    assert body["runtime"]["model"] == "mira_ai/deepseek-v3.2"
+    assert body["runtime"]["setup_required"] is False
+    assert "policy" in body and "project_location" in body
+    assert [c.agents.defaults.model for c in applied] == ["mira_ai/deepseek-v3.2"]
+    saved = json.loads((tmp_path / "mira-home" / "config.json").read_text())
+    assert saved["agents"]["defaults"]["provider"] == "mira_ai"
+    assert "mk_token" not in json.dumps(saved)

@@ -188,7 +188,8 @@ def test_build_ui_runtime_payload_marks_bundle_placeholder_as_setup_required() -
 
     assert payload["runtime"]["setup_required"] is True
     assert "model access is still unconfigured" in payload["runtime"]["setup_message"]
-    assert payload["runtime"]["setup_code"] == "missing_api_base"
+    # Nothing is set up yet on a fresh desktop install: onboarding starts on this code.
+    assert payload["runtime"]["setup_code"] == "missing_runtime"
     assert payload["runtime"]["setup_subject"] == "Custom"
 
 
@@ -896,3 +897,95 @@ def test_save_ui_runtime_update_persists_custom_provider_changes(tmp_path) -> No
     assert saved["customProviders"]["custom_new"]["apiKey"] == "sk-new"
     reloaded = load_config(config_path)
     assert reloaded.providers.custom_providers["custom_new"].name == "New"
+
+
+def _runtime_payload(cfg: Config) -> dict:
+    return build_ui_runtime_payload(
+        cfg,
+        projects_root=Path("/tmp/workspace"),
+        config_path=Path("/tmp/config.json"),
+        persisted=True,
+    )
+
+
+def test_fresh_engine_with_auto_provider_needs_setup() -> None:
+    # Default model, no keys: auto-detection finds nothing, so nothing can answer.
+    runtime = _runtime_payload(Config())["runtime"]
+    assert runtime["setup_required"] is True
+    assert runtime["setup_code"] == "missing_runtime"
+    assert "anthropic/claude-opus-4-5" in runtime["setup_message"]
+
+
+def test_auto_provider_that_finds_a_configured_provider_is_set_up() -> None:
+    cfg = Config()
+    cfg.agents.defaults.model = "deepseek/deepseek-chat"
+    cfg.providers.deepseek.api_key = "sk-deepseek"
+    assert _runtime_payload(cfg)["runtime"]["setup_required"] is False
+
+
+def test_mira_ai_counts_as_configured_only_when_signed_in() -> None:
+    from mira_engine.account import store
+
+    cfg = Config()
+    cfg.agents.defaults.provider = "mira_ai"
+    cfg.agents.defaults.model = "mira_ai/deepseek-v3.2"
+
+    payload = _runtime_payload(cfg)
+    entry = payload["providers"]["mira_ai"]
+    assert entry["display_name"] == "Mira AI"
+    assert (entry["is_account"], entry["is_oauth"], entry["api_key_required"]) == (True, True, False)
+    assert entry["managed_by"] == "account"
+    assert (entry["configured"], entry["enabled"]) == (False, False)
+    assert payload["providers"]["deepseek"]["is_account"] is False
+    assert payload["runtime"]["setup_required"] is True
+    assert payload["runtime"]["setup_code"] == "account_signed_out"
+    assert payload["runtime"]["setup_subject"] == "Mira AI"
+
+    store.save_token("mk_token", account_base="https://account.mira-intelligence.com")
+    payload = _runtime_payload(cfg)
+    assert (payload["providers"]["mira_ai"]["configured"], payload["providers"]["mira_ai"]["enabled"]) == (True, True)
+    assert payload["runtime"]["setup_required"] is False
+    cfg.agents.defaults.provider = "auto"  # the mira_ai/ prefix selects it
+    assert _runtime_payload(cfg)["runtime"]["setup_required"] is False
+
+    store.delete_token()
+    assert _runtime_payload(cfg)["runtime"]["setup_code"] == "account_signed_out"
+
+
+def test_signed_in_mira_ai_lists_the_models_its_plan_allows() -> None:
+    from mira_engine.account import store
+    from mira_engine.providers.model_fetch import mira_ai_model_cache, write_model_cache
+
+    cfg = Config()
+    store.save_token("mk_token", account_base="https://account.mira-intelligence.com")
+    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == []  # nothing fetched yet
+
+    write_model_cache(mira_ai_model_cache({"data": [
+        {"id": "deepseek-v3.2", "allowed": True},
+        {"id": "qwen3-max", "allowed": False},
+        {"id": "Qwen/Qwen3-8B", "allowed": True},
+    ]}, api_base="https://api.mira-intelligence.com/v1"))
+    entry = _runtime_payload(cfg)["providers"]["mira_ai"]
+    assert entry["models"] == ["mira_ai/deepseek-v3.2", "mira_ai/Qwen/Qwen3-8B"]
+
+    store.delete_token()
+    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == []
+
+
+def test_mira_ai_turned_off_reports_why_and_cannot_be_selected() -> None:
+    from mira_engine.account import store
+
+    store.save_token("mk_token", account_base="https://account.mira-intelligence.com")
+    cfg = Config.model_validate({
+        "agents": {"defaults": {"provider": "mira_ai", "model": "mira_ai/deepseek-v3.2"}},
+        "account": {"enabled": False},
+    })
+    payload = _runtime_payload(cfg)
+    assert payload["providers"]["mira_ai"]["configured"] is False
+    assert payload["runtime"]["setup_code"] == "account_disabled"
+
+    other = Config.model_validate({"account": {"enabled": False}})
+    with pytest.raises(ValueError, match="account.enabled"):
+        apply_ui_runtime_update(other, {"runtime": {"provider": "mira_ai"}},
+                                current_projects_root=Path("/tmp/workspace"))
+    assert other.agents.defaults.provider == "auto"
