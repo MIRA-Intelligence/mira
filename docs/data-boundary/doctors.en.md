@@ -23,6 +23,7 @@ This page answers four questions: what leaves your computer, what never does, wh
   - Before anything uses the network (search, fetching a page, sending a message, calling an outside service), Mira asks you. If you say no, nothing is sent. Background work that nobody can confirm is refused.
   - Commands run in a sandbox without network (Linux and Mac). If a command fails because of the sandbox, Mira asks whether to run it outside the sandbox, where it can reach the network and every file; if you say no, it is not run. On computers without a sandbox (Windows), every command needs your confirmation.
   - Writing a file outside the private folder needs your confirmation, once per file.
+  - Paper tools installed from a bundle on the MCP page run offline here, in the same sandbox, and only see this conversation's folder, so Mira does not ask. Remote MCP servers ("Remote · third party" on the MCP page) are run by someone else on the internet: never allow them to receive patient data.
   - Replies go only to the Mira window, never to WeChat, Feishu or other outside channels.
   - Private conversations go only into a separate "private memory" that normal conversations never read. Only you can move a line from it into the shared memory, in Settings → Private memory.
 - **The vault** (Settings → Vault): only Mira's vault tool can read its files, and every read is recorded in the send log. File tools and commands cannot see them. A conversation that reads the vault becomes private automatically.

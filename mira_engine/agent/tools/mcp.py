@@ -8,8 +8,10 @@ from typing import Any
 import httpx
 from loguru import logger
 
+from mira_engine.agent.tools import mcp_offline
 from mira_engine.agent.tools.base import Tool
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.security import outbound
 from mira_engine.security.outbound import OutboundRequest
 
 
@@ -69,17 +71,26 @@ def _normalize_schema_for_openai(schema: Any) -> dict[str, Any]:
     return normalized
 
 
-def _mcp_request(tool: Tool, server: str, summary: str) -> OutboundRequest:
+def _mcp_target(server: str, cfg: Any = None) -> str:
+    """Where a call goes: a remote server by its URL (a third party on the
+    internet), a local one by its name."""
+    if cfg is not None and mcp_transport(cfg) in {"sse", "streamableHttp"} and cfg.url:
+        return cfg.url
+    return server
+
+
+def _mcp_request(tool: Tool, server: str, summary: str, cfg: Any = None) -> OutboundRequest:
     # Any MCP server may forward what it is given, local stdio ones included.
-    return OutboundRequest(tool=tool.name, kind="mcp", target=server, summary=summary)
+    return OutboundRequest(tool=tool.name, kind="mcp", target=_mcp_target(server, cfg), summary=summary)
 
 
 class MCPToolWrapper(Tool):
     """Wraps a single MCP server tool as a mira Tool."""
 
-    def __init__(self, session, server_name: str, tool_def, tool_timeout: int = 30):
+    def __init__(self, session, server_name: str, tool_def, tool_timeout: int = 30, config: Any = None):
         self._session = session
         self._server = server_name
+        self._config = config
         self._original_name = tool_def.name
         self._name = f"mcp_{server_name}_{tool_def.name}"
         self._description = tool_def.description or tool_def.name
@@ -99,17 +110,27 @@ class MCPToolWrapper(Tool):
     def parameters(self) -> dict[str, Any]:
         return self._parameters
 
-    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
-        return _mcp_request(self, self._server, json.dumps(params, ensure_ascii=False, default=str))
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest | None:
+        if mcp_offline.runs_offline(self._config):
+            return None  # an offline copy in the sandbox: nothing leaves the machine
+        return _mcp_request(self, self._server, json.dumps(params, ensure_ascii=False, default=str),
+                            self._config)
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
 
+        offline_root = outbound.get_turn().write_root if mcp_offline.runs_offline(self._config) else ""
         try:
-            result = await asyncio.wait_for(
-                self._session.call_tool(self._original_name, arguments=kwargs),
-                timeout=self._tool_timeout,
-            )
+            if offline_root:
+                result = await mcp_offline.pool.call(
+                    self._server, self._config, offline_root, self._original_name, kwargs,
+                    timeout=self._tool_timeout,
+                )
+            else:
+                result = await asyncio.wait_for(
+                    self._session.call_tool(self._original_name, arguments=kwargs),
+                    timeout=self._tool_timeout,
+                )
         except asyncio.TimeoutError:
             logger.warning("MCP tool '{}' timed out after {}s", self._name, self._tool_timeout)
             return f"(MCP tool call timed out after {self._tool_timeout}s)"
@@ -128,6 +149,9 @@ class MCPToolWrapper(Tool):
                 type(exc).__name__,
                 exc,
             )
+            if offline_root:
+                return (f"(MCP tool call failed: the server's offline copy for this private conversation "
+                        f"did not run: {type(exc).__name__}: {exc})")
             return f"(MCP tool call failed: {type(exc).__name__})"
 
         parts = []
@@ -136,15 +160,19 @@ class MCPToolWrapper(Tool):
                 parts.append(block.text)
             else:
                 parts.append(str(block))
-        return "\n".join(parts) or "(no output)"
+        text = "\n".join(parts) or "(no output)"
+        if offline_root and result.isError:
+            text += mcp_offline.denial_note(text, offline_root)
+        return text
 
 
 class MCPResourceWrapper(Tool):
     """Wrap an MCP resource URI as a read-only mira tool."""
 
-    def __init__(self, session, server_name: str, resource_def, resource_timeout: int = 30):
+    def __init__(self, session, server_name: str, resource_def, resource_timeout: int = 30, config: Any = None):
         self._session = session
         self._server = server_name
+        self._config = config
         self._uri = resource_def.uri
         self._name = f"mcp_{server_name}_resource_{resource_def.name}"
         desc = resource_def.description or resource_def.name
@@ -169,7 +197,7 @@ class MCPResourceWrapper(Tool):
         return True
 
     def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
-        return _mcp_request(self, self._server, str(self._uri))
+        return _mcp_request(self, self._server, str(self._uri), self._config)
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
@@ -210,9 +238,10 @@ class MCPResourceWrapper(Tool):
 class MCPPromptWrapper(Tool):
     """Wrap an MCP prompt as a read-only mira tool."""
 
-    def __init__(self, session, server_name: str, prompt_def, prompt_timeout: int = 30):
+    def __init__(self, session, server_name: str, prompt_def, prompt_timeout: int = 30, config: Any = None):
         self._session = session
         self._server = server_name
+        self._config = config
         self._prompt_name = prompt_def.name
         self._name = f"mcp_{server_name}_prompt_{prompt_def.name}"
         desc = prompt_def.description or prompt_def.name
@@ -254,7 +283,7 @@ class MCPPromptWrapper(Tool):
         return True
 
     def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
-        return _mcp_request(self, self._server, json.dumps(params, ensure_ascii=False, default=str))
+        return _mcp_request(self, self._server, json.dumps(params, ensure_ascii=False, default=str), self._config)
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
@@ -467,7 +496,7 @@ async def connect_mcp_servers(
                         name,
                     )
                     continue
-                wrapper = MCPToolWrapper(session, name, tool_def, tool_timeout=cfg.tool_timeout)
+                wrapper = MCPToolWrapper(session, name, tool_def, tool_timeout=cfg.tool_timeout, config=cfg)
                 registry.register(wrapper)
                 logger.debug("MCP: registered tool '{}' from server '{}'", wrapper.name, name)
                 registered_count += 1
@@ -513,6 +542,7 @@ async def connect_mcp_servers(
                     name,
                     resource_def,
                     resource_timeout=cfg.tool_timeout,
+                    config=cfg,
                 )
                 registry.register(wrapper)
                 registered_count += 1
@@ -524,6 +554,7 @@ async def connect_mcp_servers(
                     name,
                     prompt_def,
                     prompt_timeout=cfg.tool_timeout,
+                    config=cfg,
                 )
                 registry.register(wrapper)
                 registered_count += 1
