@@ -223,6 +223,7 @@ class BaseAgentLoop:
             role_provider_factory=role_provider_factory,
             max_iterations=self.max_iterations,
         )
+        self.subagents.shared_tools = self.tools
         self._session_model_runtimes: dict[str, RoutedProviderManager] = {}
         self._hook = CompositeHook(list(hooks)) if hooks else None
 

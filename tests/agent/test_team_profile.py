@@ -74,6 +74,25 @@ def test_build_tools_critic_is_read_only(tmp_path: Path) -> None:
     assert {"write_file", "edit_file", "exec", "read_file"} <= student_tools
 
 
+def test_delegates_get_the_main_loops_mcp_tools_except_the_critic(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from mira_engine.agent.tools.mcp import MCPToolWrapper
+    from mira_engine.agent.tools.registry import ToolRegistry
+
+    shared = ToolRegistry()
+    tool_def = SimpleNamespace(name="load", description="load", inputSchema={"type": "object", "properties": {}})
+    shared.register(MCPToolWrapper(object(), "tissue", tool_def))
+    mgr = _manager(tmp_path)
+    mgr.shared_tools = shared
+
+    assert "mcp_tissue_load" in mgr._build_tools(tmp_path, "student").tool_names
+    assert "mcp_tissue_load" in mgr._build_tools(tmp_path).tool_names  # a plain spawn
+    assert "mcp_tissue_load" not in mgr._build_tools(tmp_path, "critic").tool_names
+    # Only MCP tools are shared, not the main loop's own (spawn, message, ...).
+    assert not set(mgr._build_tools(tmp_path, "student").tool_names) & {"spawn", "message"}
+
+
 def test_build_subagent_prompt_includes_role_block(tmp_path: Path) -> None:
     mgr = _manager(tmp_path)
     critic_prompt = mgr._build_subagent_prompt(tmp_path, "critic")

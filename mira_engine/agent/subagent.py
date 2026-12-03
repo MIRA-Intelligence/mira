@@ -196,6 +196,8 @@ class SubagentManager:
             f"delegation_policy_{id(self)}", default=None
         )
         self._skill_audit: ContextVar[Any] = ContextVar(f"skill_audit_{id(self)}", default=None)
+        # The main loop's registry: delegates get its MCP tools (connected there).
+        self.shared_tools: ToolRegistry | None = None
 
     @contextmanager
     def skill_audit_scope(self, callback):
@@ -305,6 +307,14 @@ class SubagentManager:
             tools.register(WebFetchTool(proxy=self.web_proxy))
         if _permitted(SKILL_TOOL_NAME):
             tools.register(SkillTool(workspace=run_workspace))
+        if self.shared_tools is not None:
+            # A paper's analysis lives in its MCP server: the student runs it
+            # there. The read-only critic's allowlist leaves them out, and so
+            # does anything the main turn hid.
+            for name in self.shared_tools.tool_names:
+                tool = self.shared_tools.get(name)
+                if name.startswith("mcp_") and tool is not None and _permitted(name):
+                    tools.register(tool)
         return tools
 
     async def spawn(
