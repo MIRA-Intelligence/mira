@@ -19,27 +19,16 @@ import httpx
 import json_repair
 
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
-from mira_engine.providers.usage import extract_usage
+from mira_engine.providers.nvidia_gateway import normalize_api_base, nvidia_reasoning_options
 from mira_engine.providers.registry import find_by_name, model_overrides_for
+from mira_engine.providers.usage import extract_usage
 
-_DEFAULT_API_BASE = "https://inference-api.nvidia.com/v1"
-_CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name"})
 _DEFAULT_TIMEOUT_S = 120.0
 _DEFAULT_STREAM_IDLE_TIMEOUT_S = 90
 _DEFAULT_CONNECT_TIMEOUT_S = 30.0
 _DEFAULT_RATE_LIMIT_RETRIES = 2
 _DEFAULT_RATE_LIMIT_BACKOFF_S = 15.0
-
-
-def _normalize_base_url(value: str | None) -> str:
-    clean = (value or _DEFAULT_API_BASE).strip().rstrip("/")
-    if clean.endswith(_CHAT_COMPLETIONS_SUFFIX):
-        clean = clean[: -len(_CHAT_COMPLETIONS_SUFFIX)].rstrip("/")
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.netloc == "inference-api.nvidia.com" and parsed.path in {"", "/"}:
-        clean = clean.rstrip("/") + "/v1"
-    return clean or _DEFAULT_API_BASE
 
 
 def _chat_completions_url(api_base: str) -> str:
@@ -183,7 +172,7 @@ class NvidiaProvider(LLMProvider):
     ):
         super().__init__(api_key, api_base)
         self.default_model = default_model
-        self.api_base = _normalize_base_url(api_base)
+        self.api_base = normalize_api_base(api_base)
         self.extra_headers = extra_headers or {}
         # Shared keep-alive client for the streaming path. The blocking
         # ``chat()`` path keeps urllib (one connection per call) as a fallback.
@@ -260,6 +249,8 @@ class NvidiaProvider(LLMProvider):
             "stream": False,
             "max_tokens": max(1, int(max_tokens)),
         }
+        if reasoning_effort in nvidia_reasoning_options(model_name, self.api_base):
+            payload["reasoning_effort"] = reasoning_effort
         if temperature is not None and self._supports_temperature(model_name, reasoning_effort):
             payload["temperature"] = temperature
         if tools:
