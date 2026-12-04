@@ -24,6 +24,7 @@ def isolate_runtime_home(tmp_path, monkeypatch):
     from mira_engine.security import outbound
 
     monkeypatch.setattr(outbound, "_upgraded", {})
+    monkeypatch.setattr(outbound, "_private_projects", set())
     monkeypatch.setattr(outbound, "_write_grants", {})
     yield
     # Gateway tests that stop before the event loop leave their lease to atexit.

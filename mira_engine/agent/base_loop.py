@@ -14,7 +14,6 @@ from a clean baseline.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import json
 import re
@@ -23,6 +22,7 @@ import uuid
 import weakref
 from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -64,7 +64,7 @@ from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
-from mira_engine.agent.tools.vault import VaultTool
+from mira_engine.agent.tools.vault import VaultTool, search_progress
 from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
@@ -672,8 +672,7 @@ class BaseAgentLoop:
 
     @staticmethod
     def _project_scope_key(project_ref: ProjectRef) -> str:
-        project_dir = project_ref.project_dir.expanduser().resolve(strict=False)
-        return hashlib.sha256(str(project_dir).encode("utf-8")).hexdigest()[:16]
+        return outbound.project_scope_key(project_ref.project_dir)
 
     @classmethod
     def _scoped_session_key(cls, project_ref: ProjectRef | None, session_key: str) -> str:
@@ -831,13 +830,6 @@ class BaseAgentLoop:
             or session.metadata.get("sensitivity") == outbound.SENSITIVE
             or (project_ref is not None and self._project_is_sensitive(project_ref))
         )
-        if sensitive:
-            # A private message in a project makes the whole project private:
-            # its other chats, workflow runs and scheduled jobs share its files.
-            outbound.mark_private(session_key=key, project_dir=project_dir if flagged else None)
-            if session.metadata.get("sensitivity") != outbound.SENSITIVE:
-                session.metadata["sensitivity"] = outbound.SENSITIVE
-                sessions_mgr.save(session)
         # Nobody can confirm in scheduled runs, heartbeats or a background
         # subagent's report-back turn.
         attended = not (
@@ -853,7 +845,15 @@ class BaseAgentLoop:
             sensitivity=outbound.SENSITIVE if sensitive else "normal",
             attended=attended,
             write_root=str(project_dir or chat_dir or self.workspace),
+            project_dir=str(project_dir) if project_dir else "",
         )
+        if sensitive:
+            scope = replace(scope, write_root=outbound.private_write_root(scope))
+            # Other chats and workflows share the project's files and history.
+            outbound.mark_private(session_key=key, project_dir=project_dir)
+            if session.metadata.get("sensitivity") != outbound.SENSITIVE:
+                session.metadata["sensitivity"] = outbound.SENSITIVE
+                sessions_mgr.save(session)
         outbound.set_turn(scope)
         return scope
 
@@ -1266,7 +1266,14 @@ class BaseAgentLoop:
                         manager = getattr(self, "subagents", None)
                         scope = manager.skill_audit_scope(audit_hook) if manager is not None else nullcontext()
                         with scope:
-                            result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            if tool_call.name == "vault":
+                                token = search_progress.set(on_progress)
+                                try:
+                                    result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                                finally:
+                                    search_progress.reset(token)
+                            else:
+                                result = await self.tools.execute(tool_call.name, tool_call.arguments)
                     except asyncio.CancelledError:
                         # /stop and shutdown cancel tools; they are not tool failures.
                         emit_event("tool.cancelled", tool=tool_call.name)

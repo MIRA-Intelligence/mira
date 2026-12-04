@@ -36,6 +36,7 @@ deprecated, but it still works and Chrome and other agents rely on it.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -49,7 +50,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from mira_engine.config.paths import get_media_dir
+from mira_engine.config.paths import get_media_dir, legacy_private_sandbox_dirs
+from mira_engine.utils.private_dirs import open_private_directory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -114,7 +116,8 @@ def private_dirs() -> tuple[Path, ...]:
     from mira_engine.config.paths import get_home_dir, get_mind_dir
     from mira_engine.security import vault
 
-    return (get_mind_dir().resolve(), (get_home_dir().expanduser() / "private").resolve(), *vault.roots())
+    home = get_home_dir().expanduser().resolve()
+    return (get_mind_dir().resolve(), home / "private", *legacy_private_sandbox_dirs(home), *vault.roots())
 
 
 def _exposes(path: Path, private: tuple[Path, ...]) -> bool:
@@ -174,6 +177,10 @@ class SandboxSpec:
             if (root := vault.contained_in(path)) is not None:
                 raise ValueError(f"{path} contains the vault {root}; remove it from the sandbox paths or move the vault")
         workspace_path = Path(workspace).expanduser().resolve()
+        home = _mira_home()
+        scratch = (home / "private" / "sandbox", *legacy_private_sandbox_dirs(home))
+        if any(vault.inside(workspace_path, directory) for directory in scratch):
+            raise ValueError(f"{workspace_path} holds private sandbox state and cannot be a command workspace")
         if vault.is_vault(workspace_path):
             raise ValueError(f"{workspace_path} is in the vault; commands cannot run there")
         return cls(
@@ -186,10 +193,16 @@ class SandboxSpec:
         )
 
 
-def _sandbox_home(mira_home: Path, private: bool = False) -> Path:
-    # Private sessions get their own: what they leave there must not run in a
-    # later sandbox that has network.
-    path = mira_home / "sandbox" / ("home-private" if private else "home")
+def _sandbox_dir(mira_home: Path, spec: SandboxSpec, name: str) -> Path:
+    if spec.private:
+        # Private tool caches and temporary files belong to the same workspace
+        # as the MCP process. The engine's private tree also hides these files
+        # from ordinary sessions' host-side tools.
+        key = hashlib.sha256(os.fsencode(spec.workspace.resolve())).hexdigest()
+        path = mira_home / "private" / "sandbox" / key / name
+        with open_private_directory(path):
+            return path
+    path = mira_home / "sandbox" / name
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
@@ -203,7 +216,7 @@ def _shared_read_only(spec: SandboxSpec, home: Path) -> list[Path]:
     """What every command may read besides its spec: ``~/.local/bin``, the
     engine's own install, the media dir and the extra dirs, minus private data."""
     shared = [home / ".local" / "bin", Path(sys.prefix), Path(sys.base_prefix)]
-    media = _resolve(get_media_dir())
+    media = None if spec.private else _resolve(get_media_dir())
     private = private_dirs()
     return [path for path in [*shared, *([media] if media else []), *spec.extra_read_only]
             if path.exists() and not _exposes(path, private)]
@@ -227,7 +240,8 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
         for device in sorted(glob.glob(pattern)):
             args += ["--dev-bind-try", device, device]
     args += ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
-    args += ["--bind", str(_sandbox_home(mira_home, spec.private)), str(home)]
+    if not spec.private:
+        args += ["--bind", str(_sandbox_dir(mira_home, spec, "home")), str(home)]
     for path in spec.read_only:
         args += ["--ro-bind-try", str(path), str(path)]
     for path in spec.read_write:
@@ -255,8 +269,16 @@ def bwrap_argv(spec: SandboxSpec, cwd: str | Path | None = None) -> list[str]:
         args += mask_mira_home(only_inside=True)
     for path in private_dirs():
         # A vault inside the workspace is hidden behind an empty folder.
-        if path != workspace and _inside(path, workspace) and not _inside(path, mira_home) and path.is_dir():
+        if (path != workspace and _inside(path, workspace) and path.is_dir()
+                and not (_inside(mira_home, workspace) and _inside(path, mira_home))):
             args += ["--tmpfs", str(path)]
+    if spec.private:
+        # Apply after all workspace/mount grants, including a workspace that
+        # contains the instance media tree or a custom media storage location.
+        args += ["--tmpfs", str(get_media_dir().resolve())]
+        private_home = str(_sandbox_dir(mira_home, spec, "home"))
+        args += ["--bind", private_home, private_home, "--setenv", "HOME", private_home,
+                 "--setenv", "TMPDIR", "/tmp", "--setenv", "TMP", "/tmp", "--setenv", "TEMP", "/tmp"]
     from mira_engine.security.outbound import private_records_in
 
     for record in private_records_in(workspace):
@@ -319,12 +341,6 @@ def reset_probe_cache() -> None:
 # ── seatbelt (macOS) ─────────────────────────────────────────────────
 
 
-def _sandbox_tmp(mira_home: Path, private: bool = False) -> Path:
-    path = mira_home / "sandbox" / ("tmp-private" if private else "tmp")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return path
-
-
 def _real(path: str | Path) -> str:
     # The kernel matches resolved paths (/tmp is /private/tmp on macOS).
     return os.path.realpath(os.path.expanduser(str(path)))
@@ -353,7 +369,7 @@ def seatbelt_profile(spec: SandboxSpec) -> str:
     home = Path(os.environ.get("HOME") or Path.home())
     mira_home = _mira_home()
     private = private_dirs()
-    sandbox_home, tmp = _sandbox_home(mira_home, spec.private), _sandbox_tmp(mira_home, spec.private)
+    sandbox_home, tmp = _sandbox_dir(mira_home, spec, "home"), _sandbox_dir(mira_home, spec, "tmp")
     shared = _shared_read_only(spec, home)
     uv = [path for path in _uv_dirs(home) if path.is_dir()]
     writable = [spec.workspace, *spec.read_write, sandbox_home, tmp, *([] if spec.private else uv)]
@@ -396,6 +412,10 @@ def seatbelt_profile(spec: SandboxSpec) -> str:
         rules += mask_mira_home()
     # Private data stays hidden unless the command runs inside it (a private chat's folder).
     rules += deny("file-read* file-write*", [p for p in private if not _inside(spec.workspace, p)])
+    if spec.private:
+        rules += deny("file-read* file-write*", [get_media_dir().resolve()])
+        # Reopen only this workspace's scratch after masking the private tree.
+        rules += allow("file-read* file-write*", [sandbox_home, tmp])
     rules += deny("file-read* file-write*", [home / name for name in _CREDENTIALS])
     from mira_engine.security.outbound import private_records_in
 
@@ -492,8 +512,10 @@ class SeatbeltBackend:
         cache, python = _uv_dirs(home)
         env.setdefault("UV_CACHE_DIR", str(cache))
         env.setdefault("UV_PYTHON_INSTALL_DIR", str(python))
-        env["HOME"] = str(_sandbox_home(mira_home, spec.private))
-        env["TMPDIR"] = str(_sandbox_tmp(mira_home, spec.private)) + "/"
+        env["HOME"] = str(_sandbox_dir(mira_home, spec, "home"))
+        env["TMPDIR"] = str(_sandbox_dir(mira_home, spec, "tmp")) + "/"
+        if spec.private:
+            env["TEMP"] = env["TMP"] = env["TMPDIR"]
         if spec.proxy is not None:
             env = proxy_env(env, spec.proxy.url())
         return seatbelt_argv(spec, cwd), env

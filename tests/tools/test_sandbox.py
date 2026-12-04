@@ -185,6 +185,31 @@ class TestRealSandbox:
         interfaces = {line.split(":")[0].strip() for line in result.stdout.splitlines()[2:]}
         assert interfaces == {"lo"}
 
+    def test_private_bundle_home_and_media_are_scoped_to_workspace(self, workspace: Path) -> None:
+        from mira_engine.agent.tools.mcp_offline import _spec
+        from mira_engine.config.paths import get_media_dir
+
+        if not sandbox_available(network=False)[0]:
+            pytest.skip("bwrap cannot create a network namespace here")
+        bundle = _mira_home() / "mcp" / "test-bundle"
+        bundle.mkdir(parents=True)
+        attachment = get_media_dir("email") / "synthetic.txt"
+        attachment.write_text("synthetic attachment")
+        other = workspace.parent / "other"
+        other.mkdir()
+        first = _spec(workspace, bundle)
+        second = _spec(other, bundle)
+        env = {"PATH": "/usr/bin:/bin", "TEST_ATTACHMENT": str(attachment)}
+        initialize = _run(first, 'set -eu; test ! -r "$TEST_ATTACHMENT"; '
+                                  'echo first > "$HOME/cache"; touch "$TMPDIR/temporary"', env)
+        assert initialize.returncode == 0, initialize.stderr
+        reuse = _run(first, 'cat "$HOME/cache"', env)
+        assert reuse.returncode == 0 and reuse.stdout == "first\n", reuse.stderr
+        isolated = _run(second, 'set -eu; test ! -e "$HOME/cache"; test ! -e "$TMPDIR/temporary"; '
+                                 'test ! -r "$TEST_ATTACHMENT"; echo second > "$HOME/cache"', env)
+        assert isolated.returncode == 0, isolated.stderr
+        assert _run(first, 'cat "$HOME/cache"', env).stdout == "first\n"
+
     def test_home_persists_between_commands(self, workspace: Path) -> None:
         spec = SandboxSpec.build(workspace)
         assert _run(spec, "mkdir -p ~/.cache/demo && echo kept > ~/.cache/demo/x").returncode == 0

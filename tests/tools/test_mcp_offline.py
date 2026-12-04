@@ -22,10 +22,15 @@ from mira_engine.security.outbound import TurnScope
 _SEATBELT = sys.platform == "darwin" and shutil.which("sandbox-exec") is not None
 
 # A dependency-free stdio MCP server with one tool that reports what it can reach.
-PROBE_SERVER = r'''import json, os, socket, sys
+PROBE_SERVER = r'''import json, os, socket, sys, tempfile
+from pathlib import Path
 
 def probe(args):
     out = {"cwd": os.getcwd(), "pythonpath": os.environ.get("PYTHONPATH", "")}
+    for name, directory in (("home", Path.home()), ("tmp", Path(tempfile.gettempdir()))):
+        marker = directory / "probe-workspace-state"
+        out[name] = marker.exists()
+        marker.write_text("initialized")
     output_dir = os.environ["PROBE_MCP_OUTPUT_DIR"]
     os.makedirs(output_dir, exist_ok=True)
     artifact = os.path.join(output_dir, "result.txt")
@@ -189,6 +194,7 @@ async def test_real_offline_copy_in_seatbelt(tmp_path) -> None:
         out = await tool.execute(write_inside=str(own / "out.txt"), write_outside=str(outside / "out.txt"),
                                  secret=str(secret))
         report = json.loads(out)
+        assert not report["home"] and not report["tmp"]
         assert Path(report["artifact"]) == own / "outputs" / "result.txt"
         assert Path(report["artifact"]).read_text() == "probe result"
         assert report["cwd"] == str(own)
@@ -201,15 +207,22 @@ async def test_real_offline_copy_in_seatbelt(tmp_path) -> None:
         assert mcp_offline.pool.running() == [("probe", str(own))]
 
         # The same copy serves the next call.
-        await tool.execute(write_inside=str(own / "b.txt"), write_outside=str(outside / "b.txt"), secret=str(secret))
+        out = await tool.execute(write_inside=str(own / "b.txt"), write_outside=str(outside / "b.txt"), secret=str(secret))
+        assert json.loads(out)["home"] and json.loads(out)["tmp"]
         assert len(mcp_offline.pool.running()) == 1
 
         # A second private chat uses the same bundle and its own output base.
+        from mira_engine.config.paths import get_media_dir
+
+        attachment = get_media_dir("email") / "unrelated.txt"
+        attachment.write_text("placeholder")
         other = (tmp_path / "other").resolve()
         _private_turn(other)
         out = await tool.execute(write_inside=str(other / "out.txt"), write_outside=str(own / "cross.txt"),
-                                 secret=str(secret))
+                                 secret=str(attachment))
         report = json.loads(out)
+        assert not report["home"] and not report["tmp"]
+        assert report["secret"].startswith("blocked")
         assert Path(report["artifact"]) == other / "outputs" / "result.txt"
         assert Path(report["artifact"]).read_text() == "probe result"
         assert report["write_outside"].startswith("blocked")

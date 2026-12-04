@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -156,6 +157,37 @@ async def test_reads_pdf_and_docx_and_caches_outside_the_vault(vault_dir: Path) 
 
 
 @pytest.mark.asyncio
+async def test_search_reports_progress_and_skips_other_file_types(vault_dir, monkeypatch):
+    from threading import Event
+    from mira_engine.agent.tools import vault as vault_tool
+
+    pdf = vault_dir / "sample.PDF"
+    pdf.touch()
+    release = Event()
+    extracted = []
+
+    def extract(path):
+        extracted.append(path)
+        assert release.wait(timeout=3)
+        return "Invoice ABC"
+
+    async def progress(text, *, tool_hint):
+        assert tool_hint and "Vault search" in text
+        release.set()
+
+    monkeypatch.setattr(vault, "extract_text", extract)
+    monkeypatch.setattr(vault_tool, "SEARCH_PROGRESS_INTERVAL", 0.01)
+    token = vault_tool.search_progress.set(progress)
+    try:
+        result = await VaultTool().execute(action="search", query="invoice", extension=".pdf", path=str(vault_dir))
+    finally:
+        vault_tool.search_progress.reset(token)
+        release.set()
+    assert "Invoice ABC" in result
+    assert extracted == [pdf]
+
+
+@pytest.mark.asyncio
 async def test_read_pages_long_files(vault_dir: Path) -> None:
     (vault_dir / "long.txt").write_text("\n".join(f"line {i}" for i in range(1, 1001)), encoding="utf-8")
     result = await VaultTool().execute(action="read", path=str(vault_dir / "long.txt"), offset=401, limit=10)
@@ -183,6 +215,68 @@ async def test_copy_only_into_a_private_chat(tmp_path: Path, vault_dir: Path) ->
     assert "Copied" in await tool.execute(action="copy", path=str(vault_dir / "zhang.txt"))
     assert (chat / "zhang.txt").read_text(encoding="utf-8").startswith("患者")
     assert (chat / "zhang (1).txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_vault_copies_preserve_each_document(tmp_path: Path, vault_dir: Path) -> None:
+    chat = tmp_path / "private-chat"
+    outbound.set_turn(TurnScope(**{**PRIVATE.__dict__, "write_root": str(chat)}))
+    sources = []
+    for i in range(8):
+        folder = vault_dir / f"visit-{i}"
+        folder.mkdir()
+        source = folder / "summary.txt"
+        source.write_text(f"summary {i}", encoding="utf-8")
+        sources.append(source)
+
+    results = await asyncio.gather(*(VaultTool().execute(action="copy", path=str(p)) for p in sources))
+
+    assert all(result.startswith("Copied ") for result in results)
+    assert sorted(p.read_bytes() for p in chat.iterdir()) == sorted(p.read_bytes() for p in sources)
+    if os.name != "nt":
+        assert all(p.stat().st_mode & 0o077 == 0 for p in chat.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_copy_preserves_reserved_name_and_cleans_partial_file(tmp_path, vault_dir, monkeypatch):
+    import shutil
+
+    chat = tmp_path / "private-chat"
+    chat.mkdir()
+    outbound.set_turn(TurnScope(**{**PRIVATE.__dict__, "write_root": str(chat)}))
+    reserved = chat / "zhang.txt"
+    reserved.symlink_to("reserved-name")
+    source = vault_dir / "zhang.txt"
+
+    def interrupted_copy(src, dst):
+        dst.write(b"partial")
+        raise OSError("copy interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "copyfileobj", interrupted_copy)
+        assert "copy interrupted" in await VaultTool().execute(action="copy", path=str(source))
+    assert list(chat.iterdir()) == [reserved]
+    assert _vault_records()[-1]["decision"] == "deny"
+    result = await VaultTool().execute(action="copy", path=str(source))
+    assert result.endswith("zhang (1).txt")
+    assert reserved.is_symlink() and not reserved.exists()
+    assert (chat / "zhang (1).txt").read_bytes() == source.read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["read", "copy"])
+async def test_vault_withholds_data_when_privacy_upgrade_fails(tmp_path, vault_dir, monkeypatch, action):
+    chat = tmp_path / "normal"
+    outbound.set_turn(TurnScope(session_key="ui:chat-a", channel="ui", chat_id="chat-a", write_root=str(chat)))
+
+    def cannot_upgrade(reason):
+        raise PermissionError("private workspace unavailable")
+
+    monkeypatch.setattr(outbound, "upgrade_turn", cannot_upgrade)
+    result = await VaultTool().execute(action=action, path=str(vault_dir / "zhang.txt"))
+    assert result == "Error: private workspace unavailable"
+    assert not chat.exists()
+    assert _vault_records()[-1]["decision"] == "deny"
 
 
 @pytest.mark.asyncio

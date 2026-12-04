@@ -120,7 +120,11 @@ class TestArgv:
         assert env["HOME"] == str(_mira_home() / "sandbox" / "home")
         assert env["TMPDIR"].startswith(str(_mira_home() / "sandbox" / "tmp"))
         _, private = SeatbeltBackend().argv(SandboxSpec(workspace=workspace, private=True), None, {})
-        assert private["HOME"].endswith("home-private")
+        other_workspace = workspace.parent / "other"
+        _, other = SeatbeltBackend().argv(SandboxSpec(workspace=other_workspace, private=True), None, {})
+        for key in ("HOME", "TMPDIR"):
+            assert Path(private[key]).is_dir()
+            assert private[key] != other[key] and private[key] != env[key]
 
     def test_registered(self) -> None:
         assert isinstance(get_backend("seatbelt"), SeatbeltBackend)

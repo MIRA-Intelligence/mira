@@ -18,7 +18,7 @@ from mira_engine.agent.tools.schema import (
     tool_parameters_schema,
 )
 from mira_engine.config.loader import get_config_path, get_home_dir
-from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir
+from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir, legacy_private_sandbox_dirs
 from mira_engine.security import outbound, vault
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
@@ -72,7 +72,10 @@ def _is_private_data(path: Path) -> bool:
     Vault files are read only through the audited ``vault`` tool; a private turn
     reads its own folder and the private mind.
     """
-    if _is_under(path, get_home_dir().expanduser().resolve() / "private"):
+    home = get_home_dir().expanduser().resolve()
+    if any(vault.inside(path, old) for old in legacy_private_sandbox_dirs(home)):
+        return True
+    if _is_under(path, home / "private"):
         return not outbound.private_readable(path)
     return vault.is_vault(path) or outbound.is_private_record(path)
 
@@ -598,7 +601,7 @@ class ListDirTool(_FsTool):
                     entries.append(str(rel))
             else:
                 for item in sorted(dir_path.iterdir()):
-                    if item.name in self._IGNORE_DIRS:
+                    if item.name in self._IGNORE_DIRS or _is_private_data(item.resolve()):
                         continue
                     entries.append(f"{'📁' if item.is_dir() else '📄'} {item.name}")
 

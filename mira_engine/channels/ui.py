@@ -2841,6 +2841,10 @@ class UiChannel(BaseChannel):
                     project_dir_path = self._resolve_project_dir(session_id)
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
+                    if data.get("include_privacy") is True and is_marked(
+                        session_key=f"ui:{session_id}", project_dir=project_dir_path
+                    ):
+                        await ws.send_json({"type": "session_private", "session_id": session_id, "content": ""})
                     # A window opened while a turn waits for an answer gets the question too.
                     for frame in outbound_broker.pending_frames(self.name, session_id):
                         await ws.send_json({"type": "outbound_confirm_request", "session_id": session_id,
