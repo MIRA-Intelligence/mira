@@ -70,6 +70,7 @@ def make_provider(
     provider = _make_provider(config, model, provider_override)
     resolved_model = primary_model_candidate(model, config.agents.defaults.primary_model)
     provider.log_name = config.get_provider_name(resolved_model, provider_override) or ""
+    provider.reasoning_api_base = config.get_api_base(resolved_model, provider_override)
     return provider
 
 

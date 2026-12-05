@@ -14,6 +14,7 @@ from typing import Any
 
 from loguru import logger
 
+from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.utils.helpers import image_placeholder_text
 
 
@@ -155,6 +156,13 @@ class LLMProvider(ABC):
     _SENTINEL = object()
     # The configured provider name, set by the factory; shown in the send log.
     log_name: str = ""
+    reasoning_api_base: str | None = None
+
+    def effective_reasoning_effort(self, model: str | None, preference: str | None) -> str | None:
+        if not preference or not self.log_name:
+            return preference
+        levels = reasoning_options(self.log_name, model or self.get_default_model(), self.reasoning_api_base)
+        return preference if preference in levels else None
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
         self.api_key = api_key
@@ -640,7 +648,7 @@ class LLMProvider(ABC):
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=self.effective_reasoning_effort(model, reasoning_effort),
             tool_choice=tool_choice,
         )
         return await self._run_with_retry(
@@ -700,7 +708,7 @@ class LLMProvider(ABC):
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=self.effective_reasoning_effort(model, reasoning_effort),
             tool_choice=tool_choice,
             on_content_delta=wrapped_delta,
         )

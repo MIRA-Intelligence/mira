@@ -14,12 +14,15 @@ from mira_engine.config.loader import get_config_path
 from mira_engine.config.schema import Config, is_custom_provider_id
 from mira_engine.providers.factory import resolve_provider_proxy
 from mira_engine.providers.registry import find_by_name
+from mira_engine.utils.locks import atomic_write_text
 
 DEFAULT_MODEL_CACHE_TTL_SECONDS = 24 * 60 * 60
 MODEL_CACHE_SCHEMA_VERSION = 1
 
 _DEFAULT_MODEL_API_BASES = {
     "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "github_copilot": "https://api.githubcopilot.com",
     "groq": "https://api.groq.com/openai/v1",
     "deepseek": "https://api.deepseek.com",
     "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -40,6 +43,8 @@ class ModelInfo:
     display_name: str | None = None
     context_window_tokens: int | None = None
     capabilities: list[str] = field(default_factory=list)
+    # None means the catalogue did not describe effort; [] explicitly has no manual levels.
+    reasoning_effort_options: list[str] | None = None
 
 
 @dataclass(slots=True)
@@ -97,7 +102,7 @@ def write_model_cache(cache: ModelCache, config_path: Path | None = None) -> Pat
     """Write a model cache and return its path."""
     path = model_cache_path(cache.provider, config_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_cache_to_payload(cache), indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_text(path, json.dumps(_cache_to_payload(cache), indent=2, ensure_ascii=False))
     return path
 
 
@@ -219,6 +224,7 @@ def _cache_from_payload(payload: dict[str, Any]) -> ModelCache:
                 display_name=item.get("display_name") or item.get("displayName") or None,
                 context_window_tokens=context if isinstance(context, int) else None,
                 capabilities=[str(v) for v in item.get("capabilities") or []],
+                reasoning_effort_options=_effort_options(item),
             )
         )
     return ModelCache(
@@ -293,11 +299,7 @@ async def _fetch_ollama_models(config: Config) -> ModelCache:
 async def _fetch_openai_compatible_models(config: Config, provider_name: str) -> ModelCache:
     provider_cfg = config.providers.entry(provider_name)
     spec = find_by_name(provider_name)
-    api_base = (
-        getattr(provider_cfg, "api_base", None)
-        or (spec.default_api_base if spec else None)
-        or _DEFAULT_MODEL_API_BASES.get(provider_name)
-    )
+    api_base = catalogue_base(provider_name, getattr(provider_cfg, "api_base", None))
     if not api_base:
         raise ModelFetchError(f"{provider_name} does not have an API base URL for model fetch.")
 
@@ -307,7 +309,10 @@ async def _fetch_openai_compatible_models(config: Config, provider_name: str) ->
 
     headers = {"Accept": "application/json"}
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        if provider_name == "anthropic":
+            headers.update({"x-api-key": api_key, "anthropic-version": "2023-06-01"})
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
     payload = await _get_json(
         f"{_normalize_openai_base(api_base)}/models",
         headers=headers,
@@ -390,7 +395,46 @@ def _model_from_payload_item(item: Any, provider_name: str) -> ModelInfo | None:
         config_model=config_model_for_provider(model_id, provider_name),
         context_window_tokens=context,
         capabilities=[str(v) for v in capabilities],
+        reasoning_effort_options=_effort_options(payload),
     )
+
+
+def _effort_options(item: dict[str, Any]) -> list[str] | None:
+    capabilities = item.get("capabilities")
+    if not isinstance(capabilities, dict):
+        capabilities = {}
+    # Some OpenAI-compatible catalogues expose an array of strings, Codex-style
+    # catalogues an array of {effort, description}, and Claude a support map.
+    for source in (item, capabilities, capabilities.get("supports")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("reasoning_effort_options", "supported_reasoning_efforts", "supported_reasoning_levels", "reasoning_effort"):
+            values = source.get(key)
+            if isinstance(values, list):
+                levels = (v.get("effort") if isinstance(v, dict) else v for v in values)
+                return list(dict.fromkeys(v for v in levels if isinstance(v, str)))
+    effort = capabilities.get("effort")
+    if isinstance(effort, dict):
+        if effort.get("supported") is False:
+            return []
+        level_flags = {k: v["supported"] for k, v in effort.items()
+                       if isinstance(v, dict) and isinstance(v.get("supported"), bool)}
+        if level_flags:
+            return [k for k, supported in level_flags.items() if supported]
+    return None
+
+
+def catalogue_base(provider: str, api_base: str | None) -> str:
+    spec = find_by_name(provider)
+    base = api_base or (spec.default_api_base if spec else "") or _DEFAULT_MODEL_API_BASES.get(provider, "")
+    if provider == "nvidia":
+        from mira_engine.providers.nvidia_gateway import normalize_api_base
+
+        return normalize_api_base(base)
+    base = _normalize_openai_base(base)
+    if provider == "anthropic" and base == "https://api.anthropic.com":
+        return base + "/v1"
+    return base
 
 
 def _extract_context_window(payload: dict[str, Any]) -> int | None:

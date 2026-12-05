@@ -74,6 +74,7 @@ async def test_nvidia_provider_posts_direct_chat_completion_payload(monkeypatch)
         "messages": [{"role": "user", "content": "hello"}],
         "stream": False,
         "max_tokens": 128,
+        "temperature": 0.2,
         "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
         "tool_choice": "auto",
     }
@@ -102,7 +103,9 @@ async def test_nvidia_chat_forwards_verified_effort(monkeypatch, effort) -> None
     ("https://inference-api.nvidia.com/v1/chat/completions", _SONNET, "high", "high"),
     (None, _SONNET, None, None),
     (None, _SONNET, "adaptive", None),
-    (None, "azure/anthropic/claude-sonnet-5-5", "xhigh", None),
+    (None, "azure/anthropic/claude-sonnet-5-5", "xhigh", "xhigh"),
+    (None, "us/azure/openai/gpt-5.5", "xhigh", "xhigh"),
+    (None, "azure/openai/gpt-4o", "xhigh", None),
     ("https://proxy.example/v1", _SONNET, "xhigh", None),
 ])
 async def test_nvidia_stream_uses_actual_route(base, model, effort, expected) -> None:
