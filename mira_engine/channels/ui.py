@@ -14,6 +14,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import shutil
@@ -1761,6 +1762,29 @@ class UiChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         metadata = msg.metadata or {}
+        if "_vault_matches" in metadata:
+            # Only the currently bound local window gets these names. Do not add
+            # them to session history, workflow activity, audit details or model input.
+            ws = self._clients.get(msg.chat_id)
+            project = Path(metadata["project_dir"]) if metadata.get("project_dir") else None
+            if ws is None or ws.closed or project != self._client_project_dirs.get(msg.chat_id):
+                return
+            peer = ws.get_extra_info("peername")
+            if not isinstance(peer, tuple) or not peer:
+                return
+            try:
+                if not ipaddress.ip_address(peer[0]).is_loopback:
+                    return
+            except ValueError:
+                return
+            matches = metadata["_vault_matches"]
+            lines = [f"{ref}  {json.dumps(path, ensure_ascii=False)}" for ref, path in matches.items()]
+            try:
+                await ws.send_json({"type": "progress", "session_id": msg.chat_id,
+                                    "content": f"Vault · {len(lines)} filename matches\n" + "\n".join(lines)})
+            except ConnectionError:
+                pass  # Private filenames are never queued for replay.
+            return
         if metadata.get("_turn_event"):
             await self._send_turn_event(msg)
             return

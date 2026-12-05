@@ -485,6 +485,13 @@ class BaseAgentLoop:
 
         logger.info("Agent runtime reconfigured: model={}, workspace={}", self.model, self.workspace)
 
+    async def _show_vault_matches(self, turn: outbound.TurnScope, matches: dict[str, str]) -> None:
+        await self.bus.publish_outbound(OutboundMessage(
+            channel="ui", chat_id=turn.chat_id, content="",
+            metadata={"_vault_matches": matches, "project_dir": turn.project_dir,
+                      "sensitivity": outbound.SENSITIVE},
+        ))
+
     def _register_default_tools(self) -> None:
         """Register the default set of tools."""
         allowed_dir = self.workspace if self.restrict_to_workspace else None
@@ -539,7 +546,7 @@ class BaseAgentLoop:
         if self._knowledge_scope is not None:
             self.tools.register(KnowledgeSearchTool(self._knowledge_scope))
             self.tools.register(KnowledgeReadTool(self._knowledge_scope))
-        self.tools.register(VaultTool())
+        self.tools.register(VaultTool(self._show_vault_matches))
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
         self.tools.register(WorkflowInteractionTool())

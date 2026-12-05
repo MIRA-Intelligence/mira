@@ -25,8 +25,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -290,20 +291,36 @@ def permission_hint(path: Path) -> str:
 # ── reading ──────────────────────────────────────────────────────────
 
 
-def walk(base: Path) -> Iterator[Path]:
-    """Readable files under ``base``, skipping tool and VCS folders and huge files."""
+def walk(base: Path, *, max_bytes: int | None = MAX_FILE_BYTES,
+         cancelled: Callable[[], bool] | None = None) -> Iterator[Path]:
+    """Visit visible regular files without following links. Name lookups have no size limit."""
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        if cancelled and cancelled():
+            return
+        children = []
+        for name in sorted(dirnames):
+            if name.startswith(".") or name in SKIP_DIRS:
+                continue
+            try:
+                info = (Path(dirpath) / name).lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                children.append(name)
+        dirnames[:] = children
         for name in sorted(filenames):
+            if cancelled and cancelled():
+                return
             if name.startswith("."):
                 continue
             path = Path(dirpath) / name
             try:
-                if path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
-                    continue
+                info = path.lstat()
             except OSError:
                 continue
-            yield path
+            if (stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                    and (max_bytes is None or info.st_size <= max_bytes)):
+                yield path
 
 
 def searchable(path: Path) -> bool:

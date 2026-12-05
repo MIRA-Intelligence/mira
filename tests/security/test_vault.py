@@ -380,3 +380,102 @@ async def test_settings_api(ui_channel, tmp_path: Path) -> None:  # noqa: F811
     assert bad.status == 400
     status = json.loads((await ui_channel._handle_get_vault(SimpleNamespace())).text)
     assert status["roots"][0]["default"] is True
+
+
+@pytest.mark.asyncio
+async def test_find_routes_only_names_to_local_ui_and_refs_to_model(vault_dir, ui_channel, monkeypatch):
+    from unittest.mock import MagicMock
+    from mira_engine.agent.base_loop import BaseAgentLoop
+    from mira_engine.bus.queue import MessageBus
+
+    public = vault_dir / "notes" / "Abstract_private-ID_03122.PDF"
+    public.write_bytes(b"synthetic patient details")
+    (vault_dir / "Abstract_unrelated.pdf").write_bytes(b"03122")
+    (vault_dir / ".git" / "Abstract_hidden_03122.pdf").touch()
+    (vault_dir / "Abstract_alias_03122.pdf").symlink_to(public)
+    monkeypatch.setattr(vault, "extract_text", lambda *_: pytest.fail("find opened document contents"))
+    outbound.set_turn(TurnScope(session_key="ui:lookup", channel="ui", chat_id="lookup"))
+    bus = MessageBus()
+    loop = SimpleNamespace(bus=bus)
+    tool = VaultTool(lambda turn, matches: BaseAgentLoop._show_vault_matches(loop, turn, matches))
+    result = await tool.execute(action="find", pattern="**/abstract*03122*.pdf")
+    assert outbound.get_turn().sensitive and "matches on this page: 1" in result
+    ref = result.split("Temporary references: ")[1]
+    assert ref.startswith("vault-ref:")
+    assert str(vault_dir) not in result and "private-ID" not in result and "patient" not in result
+    msg = await bus.consume_outbound()
+    assert not msg.content and msg.metadata["_vault_matches"] == {ref: str(public)}
+    ws = MagicMock(closed=False, send_json=AsyncMock())
+    ui_channel._clients["lookup"] = ws
+    ws.get_extra_info.return_value = ("192.0.2.1", 12345)
+    await ui_channel.send(msg)
+    ws.send_json.assert_not_awaited()
+    ws.get_extra_info.return_value = ("127.0.0.1", 12345)
+    ui_channel._client_project_dirs["lookup"] = vault_dir
+    await ui_channel.send(msg)
+    ws.send_json.assert_not_awaited()
+    ui_channel._client_project_dirs["lookup"] = None
+    await ui_channel.send(msg)
+    frame = ws.send_json.await_args.args[0]
+    assert frame["type"] == "progress" and frame["session_id"] == "lookup"
+    assert str(public) in frame["content"] and "patient details" not in frame["content"]
+
+
+@pytest.mark.asyncio
+async def test_find_pagination_large_files_and_scoped_references(vault_dir, monkeypatch):
+    import re
+    from dataclasses import replace
+    from mira_engine.agent.tools import vault as vault_tools
+
+    show = AsyncMock()
+    tool = VaultTool(show)
+    outbound.set_turn(PRIVATE)
+    for name in ("A.nii.gz", "B.nii.gz", "C.nii.gz"):
+        (vault_dir / name).write_text("research-only")
+    # Filename lookup works even when a file is too large to extract.
+    with (vault_dir / "B.nii.gz").open("ab") as handle:
+        handle.truncate(vault.MAX_FILE_BYTES + 1)
+    page = await tool.execute(action="find", pattern="*.NII.gz", limit=1, offset=2)
+    assert "offset=3" in page
+    ref = re.search(r"vault-ref:[0-9a-f]+", page).group()
+    assert show.await_args.args[1] == {ref: str(vault_dir / "B.nii.gz")}
+    page = await tool.execute(action="find", pattern="*.nii.gz", limit=1, offset=3)
+    assert "More matches" not in page
+    ref = next(iter(show.await_args.args[1]))
+    assert "research-only" in await tool.execute(action="read", path=ref)
+    outbound.set_turn(replace(PRIVATE, chat_id="other"))
+    assert "expired Vault reference" in await tool.execute(action="read", path=ref)
+    outbound.set_turn(PRIVATE)
+    with monkeypatch.context() as patch:
+        patch.setattr(vault, "policy_allows", lambda root: False)
+        result = await tool.execute(action="read", path=ref)
+        assert "Vault reference no longer accessible" in result and str(vault_dir) not in result
+    now = vault_tools.time.monotonic()
+    monkeypatch.setattr(vault_tools, "time", SimpleNamespace(monotonic=lambda: now + 601))
+    assert "expired Vault reference" in await tool.execute(action="copy", path=ref)
+
+
+@pytest.mark.asyncio
+async def test_find_scope_validation_does_not_disclose_roots_or_files(vault_dir, tmp_path):
+    show = AsyncMock()
+    tool = VaultTool(show)
+    outbound.set_turn(PRIVATE)
+    assert "matches on this page: 0" in await tool.execute(action="find", pattern="*.xyz")
+    for args in ({"pattern": "*.txt", "path": str(tmp_path)}, {"pattern": "../*.txt"},
+                 {"pattern": "*", "limit": 51}, {"pattern": "*", "offset": 0}):
+        result = await tool.execute(action="find", **args)
+        assert result.startswith("Error:") and str(vault_dir) not in result
+    show.assert_not_awaited()
+    assert _vault_records()[-1]["decision"] == "deny"
+
+
+@pytest.mark.asyncio
+async def test_find_skips_configured_root_that_moved(vault_dir, monkeypatch):
+    assert vault_dir in vault.roots()
+    resolve = vault.resolve
+    monkeypatch.setattr(vault, "resolve", lambda path: vault_dir.parent if path == vault_dir else resolve(path))
+    show = AsyncMock()
+    outbound.set_turn(PRIVATE)
+    result = await VaultTool(show).execute(action="find", pattern="zhang.txt")
+    assert "matches on this page: 0" in result
+    show.assert_not_awaited()
