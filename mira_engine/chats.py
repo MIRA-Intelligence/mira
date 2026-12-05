@@ -15,9 +15,11 @@ from before it became private stay where they were.
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from mira_engine.projects import validate_project_id
+from mira_engine.utils.private_dirs import open_private_directory
 
 CHATS_DIRNAME = "chats"
 _LEGACY_CHAT_PARENTS = (Path(".mira") / "projects", Path("projects"))
@@ -50,11 +52,22 @@ def private_chat_workdir(chat_id: str) -> Path:
     return get_home_dir().expanduser().resolve() / "private" / CHATS_DIRNAME / validate_project_id(chat_id)
 
 
-def ensure_private_chat_workdir(chat_id: str) -> Path:
-    path = private_chat_workdir(chat_id)
-    for directory in (path.parent.parent, path.parent, path):
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _ensure_private_workdir(path: Path) -> Path:
+    with open_private_directory(path):
+        pass
     return path
+
+
+def ensure_private_chat_workdir(chat_id: str) -> Path:
+    return _ensure_private_workdir(private_chat_workdir(chat_id))
+
+
+def ensure_private_channel_workdir(session_key: str) -> Path:
+    """Non-UI sessions get a separate namespace from user-selected Quick Chat IDs."""
+    from mira_engine.config.loader import get_home_dir
+
+    key = hashlib.sha256(session_key.encode("utf-8")).hexdigest()
+    return _ensure_private_workdir(get_home_dir().expanduser().resolve() / "private" / "channels" / key)
 
 
 def ensure_chat_workdir(workspace: Path, chat_id: str) -> Path:

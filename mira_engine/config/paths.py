@@ -69,6 +69,11 @@ def get_runtime_dir(home: Path | None = None) -> Path:
     return ensure_dir(home / "runtime")
 
 
+def legacy_private_sandbox_dirs(home: Path) -> tuple[Path, Path]:
+    """Keep pre-isolation scratch private in place, even on an upgraded installation."""
+    return home / "sandbox" / "home-private", home / "sandbox" / "tmp-private"
+
+
 def get_media_dir(channel: str | None = None) -> Path:
     """Return the media directory, optionally namespaced per channel."""
     base = get_runtime_subdir("media")

@@ -100,7 +100,7 @@ def denial_note(result: str, write_root: str) -> str:
             "Pass input files and output folders there.]")
 
 
-def _server_env(cfg: "MCPServerConfig") -> dict[str, str]:
+def _server_env(cfg: "MCPServerConfig", workspace: Path) -> dict[str, str]:
     from mcp.client.stdio import get_default_environment
 
     env = {**get_default_environment(), **cfg.env}
@@ -109,7 +109,19 @@ def _server_env(cfg: "MCPServerConfig") -> dict[str, str]:
         root = Path(cfg.cwd)
         env["PYTHONPATH"] = os.pathsep.join(
             str(root / part) if part and not os.path.isabs(part) else part for part in path.split(os.pathsep))
-    # The bundle folder is read-only.
+    # Paper2Agent tools use <REPO>_MCP_OUTPUT_DIR, then fall back to the
+    # read-only package. The entry point keeps its name even after a user
+    # renames the server during installation.
+    entry = Path(cfg.args[0]).stem if cfg.args else ""
+    repo = re.sub(r"[-_]mcp$", "", entry, flags=re.IGNORECASE)
+    if repo == entry or not repo:
+        repo = cfg.bundle
+    prefix = re.sub(r"[^A-Z0-9_]", "_", repo.upper())
+    output_keys = {key for key in cfg.env if key.endswith("_MCP_OUTPUT_DIR")}
+    output_keys.add(f"{prefix}_MCP_OUTPUT_DIR")
+    for key in output_keys:
+        env[key] = str(workspace / "outputs")
+
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -184,7 +196,7 @@ class OfflinePool:
                     if backend is None:
                         raise RuntimeError("no sandbox on this platform")
                     spec = _spec(Path(write_root), Path(cfg.cwd))
-                    prefix, env = backend.argv(spec, spec.workspace, _server_env(cfg))
+                    prefix, env = backend.argv(spec, spec.workspace, _server_env(cfg, spec.workspace))
                     params = StdioServerParameters(command=prefix[0], args=[*prefix[1:], cfg.command, *cfg.args],
                                                    env=env, cwd=spec.workspace)
                     read, write = await stack.enter_async_context(stdio_client(params))

@@ -24,6 +24,7 @@ is recorded in the send log (``send_log``), as is every decision made here.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from contextvars import ContextVar, Token
@@ -65,6 +66,7 @@ class TurnScope:
     attended: bool = True
     # The only folder a private turn may write to (its project, or the chat's folder).
     write_root: str = ""
+    project_dir: str = ""
 
     @property
     def sensitive(self) -> bool:
@@ -84,6 +86,7 @@ def set_turn(scope: TurnScope) -> Token:
 # new folder. Tool calls and subagents run in their own tasks, so the turn's
 # context variable cannot carry this; later turns start private (marks.json).
 _upgraded: dict[str, str] = {}
+_private_projects: set[str] = set()
 _upgrade_lock = threading.Lock()
 
 
@@ -92,10 +95,34 @@ def get_turn() -> TurnScope:
     if scope.sensitive or not scope.session_key:
         return scope
     with _upgrade_lock:
-        write_root = _upgraded.get(scope.session_key)
+        if scope.project_dir and _project_identity(scope.project_dir) in _private_projects:
+            write_root = scope.project_dir
+        else:
+            write_root = _upgraded.get(scope.session_key)
+    if write_root is None and scope.project_dir:
+        # A concurrent CLI or gateway process may mark the same project while
+        # this turn is running. Keep checking until that one-way change occurs.
+        if is_marked(project_dir=scope.project_dir):
+            write_root = scope.project_dir
+            with _upgrade_lock:
+                _private_projects.add(_project_identity(write_root))
     if write_root is None:
         return scope
     return replace(scope, sensitivity=SENSITIVE, write_root=write_root)
+
+
+def private_write_root(scope: TurnScope) -> str:
+    """Choose the private destination before a chat can access Vault content."""
+    if scope.project_dir:
+        return scope.project_dir
+    from mira_engine.chats import ensure_private_channel_workdir, ensure_private_chat_workdir
+
+    try:
+        if scope.channel == "ui":
+            return str(ensure_private_chat_workdir(scope.chat_id))
+        return str(ensure_private_channel_workdir(scope.session_key))
+    except (OSError, ValueError) as exc:
+        raise PermissionError("Cannot open the private session folder; Vault access is blocked.") from exc
 
 
 def upgrade_turn(reason: str) -> TurnScope:
@@ -107,15 +134,8 @@ def upgrade_turn(reason: str) -> TurnScope:
     scope = get_turn()
     if scope.sensitive or not scope.session_key:
         return scope
-    write_root = scope.write_root
-    if not scope.session_key.startswith("project:") and scope.channel == "ui" and scope.chat_id:
-        from mira_engine.chats import ensure_private_chat_workdir
-
-        try:
-            write_root = str(ensure_private_chat_workdir(scope.chat_id))
-        except (OSError, ValueError) as exc:
-            logger.warning("No private folder for chat {}: {}", scope.chat_id, exc)
-    mark_private(session_key=scope.session_key)
+    write_root = private_write_root(scope)
+    mark_private(session_key=scope.session_key, project_dir=scope.project_dir or None)
     with _upgrade_lock:
         _upgraded[scope.session_key] = write_root
     logger.info("Session {} is now private: {}", scope.session_key, reason)
@@ -250,8 +270,6 @@ def decide(req: OutboundRequest, turn: TurnScope, policy: OutboundPolicy) -> Dec
 
 # ── which sessions and projects are private ──────────────────────────
 
-_marks_lock = threading.Lock()
-
 
 def _private_dir() -> Path:
     from mira_engine.config.loader import get_home_dir
@@ -274,42 +292,81 @@ _MARK_KEYS = ("sessions", "projects", "vault_projects")
 
 
 def _read_marks() -> dict[str, list[str]]:
+    path = _marks_path()
     try:
-        data = json.loads(_marks_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if path.is_symlink() or path.parent.is_symlink():
+            raise PermissionError("Unexpected link in private session records")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {key: [] for key in _MARK_KEYS}
-    if not isinstance(data, dict):
-        return {key: [] for key in _MARK_KEYS}
-    return {key: [str(v) for v in data.get(key, []) if isinstance(v, str)] for key in _MARK_KEYS}
+    except (OSError, ValueError) as exc:
+        raise PermissionError("Cannot read private session records; access is blocked.") from exc
+    if not isinstance(data, dict) or not {"sessions", "projects"}.intersection(data):
+        raise PermissionError("Invalid private session records; access is blocked.")
+    # Early versions omitted vault_projects. Preserve all original entries and
+    # refuse malformed fields instead of discarding a privacy mark upon save.
+    for key in _MARK_KEYS:
+        values = data.setdefault(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+            raise PermissionError("Invalid private session records; access is blocked.")
+    return data
 
 
 def _project_key(project_dir: str | Path) -> str:
     return str(Path(project_dir).expanduser().resolve(strict=False))
 
 
+def _project_identity(resolved: str) -> str:
+    from mira_engine.security.vault import _key
+
+    return _key(Path(resolved))
+
+
+def project_scope_key(project_dir: str | Path) -> str:
+    return hashlib.sha256(_project_key(project_dir).encode("utf-8")).hexdigest()[:16]
+
+
+def _project_marked(project_dir: str | Path, marks: dict[str, list[str]]) -> bool:
+    identity = _project_identity(_project_key(project_dir))
+    if any(_project_identity(project) == identity for project in marks["projects"]):
+        return True
+    # Before Vault upgrades marked the entire project, only a scoped session
+    # key was saved. Recognize those records before opening any sibling chat.
+    prefix = f"project:{project_scope_key(project_dir)}:"
+    return any(key.startswith(prefix) for key in marks["sessions"])
+
+
 def is_marked(*, session_key: str | None = None, project_dir: str | Path | None = None) -> bool:
     marks = _read_marks()
     return bool((session_key and session_key in marks["sessions"])
-                or (project_dir and _project_key(project_dir) in marks["projects"]))
+                or (project_dir and _project_marked(project_dir, marks)))
 
 
 def mark_private(*, session_key: str | None = None, project_dir: str | Path | None = None) -> None:
     """Remember a session or project as private for good."""
-    from mira_engine.utils.locks import atomic_write_text
+    _add_marks(session_key=session_key, project_dir=project_dir)
 
-    with _marks_lock:
+
+def _add_marks(*, session_key: str | None = None, project_dir: str | Path | None = None,
+               vault_project: bool = False) -> None:
+    from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+    from mira_engine.utils.private_dirs import open_private_directory
+
+    path = _marks_path()
+    project = _project_key(project_dir) if project_dir else None
+    with open_private_directory(path.parent), interprocess_lock(path):
         marks = _read_marks()
         changed = False
-        if session_key and session_key not in marks["sessions"]:
-            marks["sessions"].append(session_key)
-            changed = True
-        if project_dir and (key := _project_key(project_dir)) not in marks["projects"]:
-            marks["projects"].append(key)
-            changed = True
+        for field, value in (("sessions", session_key), ("projects", project),
+                             ("vault_projects", project if vault_project else None)):
+            if value and value not in marks[field]:
+                marks[field].append(value)
+                changed = True
         if changed:
-            path = _marks_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(path, json.dumps(marks, ensure_ascii=False, indent=1))
+        if project:
+            with _upgrade_lock:
+                _private_projects.add(_project_identity(project))
 
 
 def own_private_chat_dir() -> Path | None:
@@ -317,14 +374,12 @@ def own_private_chat_dir() -> Path | None:
 
     It is the only place in the private compartment a turn's tools may write.
     """
-    from mira_engine.agent.tools.sandbox import _inside
-
     turn = get_turn()
     if not turn.sensitive or not turn.write_root:
         return None
     root = Path(turn.write_root).resolve(strict=False)
-    chats = (_private_dir() / "chats").resolve(strict=False)
-    return root if _inside(root, chats) and root != chats else None
+    private = _private_dir().resolve(strict=False)
+    return root if root.parent in (private / "chats", private / "channels") else None
 
 
 def private_readable(path: Path) -> bool:
@@ -341,7 +396,6 @@ def is_private_record(path: Path) -> bool:
     """A private conversation's log (``.mira/sessions/<key>.jsonl``) or a private
     project's history, wherever its workspace is. No agent reads these: they hold
     the whole conversation, and a normal session could pass it on."""
-    from mira_engine.security.vault import _key
     from mira_engine.utils.helpers import safe_filename
 
     if path.suffix != ".jsonl":
@@ -353,7 +407,7 @@ def is_private_record(path: Path) -> bool:
     else:
         return False
     marks = _read_marks()
-    if _key(owner.resolve(strict=False)) in {_key(Path(p)) for p in marks["projects"]}:
+    if _project_marked(owner, marks):
         return True
     return path.parent.name == "sessions" and path.stem in {
         safe_filename(key.replace(":", "_")) for key in marks["sessions"]
@@ -361,26 +415,18 @@ def is_private_record(path: Path) -> bool:
 
 
 def private_records_in(root: Path) -> list[Path]:
-    """The private conversation logs directly in ``root``'s ``.mira/sessions``."""
+    """Private conversation logs and the project history within this workspace."""
     sessions = root / ".mira" / "sessions"
-    try:
-        return [p for p in sorted(sessions.glob("*.jsonl")) if is_private_record(p)]
-    except OSError:
-        return []
+    candidates = sorted(sessions.glob("*.jsonl"))
+    history = root / "memory" / "history.jsonl"
+    if history.is_file():
+        candidates.append(history)
+    return [p for p in candidates if is_private_record(p)]
 
 
 def grant_vault_project(project_dir: str | Path) -> None:
     """The user agreed to work on this vault folder as a (private) project."""
-    from mira_engine.utils.locks import atomic_write_text
-
-    mark_private(project_dir=project_dir)
-    with _marks_lock:
-        marks = _read_marks()
-        if (key := _project_key(project_dir)) not in marks["vault_projects"]:
-            marks["vault_projects"].append(key)
-            path = _marks_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(path, json.dumps(marks, ensure_ascii=False, indent=1))
+    _add_marks(project_dir=project_dir, vault_project=True)
 
 
 def vault_projects() -> list[str]:
