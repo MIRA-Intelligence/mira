@@ -14,8 +14,8 @@ from litellm import acompletion
 from loguru import logger
 
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
-from mira_engine.providers.usage import extract_usage
 from mira_engine.providers.registry import find_by_model, find_gateway, model_overrides_for
+from mira_engine.providers.usage import extract_usage
 
 # Standard chat-completion message keys.
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"})
@@ -345,6 +345,7 @@ class LiteLLMProvider(LLMProvider):
             messages, tools, tool_choice, model, max_tokens, temperature, reasoning_effort,
         )
         try:
+            self._record_send(kwargs)
             response = await acompletion(**kwargs)
             return self._parse_response(response)
         except Exception as e:
@@ -381,6 +382,7 @@ class LiteLLMProvider(LLMProvider):
         idle_timeout = _stream_idle_timeout_seconds()
         chunks: list[Any] = []
         try:
+            self._record_send(kwargs)
             stream = await acompletion(**kwargs)
             stream_iter = stream.__aiter__()
             while True:

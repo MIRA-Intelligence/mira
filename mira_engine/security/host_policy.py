@@ -14,8 +14,9 @@ lets administrators restrict what agents may do on a shared host::
     plugin_install = false         # refuse skill plugin install/uninstall
 
     [sandbox]
-    mode = "bwrap"                 # run shell commands in the bwrap sandbox
-    network = "none"               # "full" (default) or "none"
+    mode = "bwrap"                 # run shell commands in the bwrap sandbox ("seatbelt" on macOS)
+    network = "none"               # "full" (default), "proxy" or "none"
+    allowed_hosts = ["cran.example.org"]  # extra hosts for network = "proxy"
     read_only_paths = ["/data/reference"]
     read_write_paths = ["/scratch"]
 
@@ -23,16 +24,21 @@ lets administrators restrict what agents may do on a shared host::
     mode = "strict"                # "strict": nothing; "confirm" (default): ask the user
     allowed_hosts = ["pubmed.ncbi.nlm.nih.gov"]  # web_fetch hosts allowed without asking
 
+    [vault]                        # where users may keep vault folders
+    allowed_roots = ["/home", "/data/clinical"]
+
     [[groups]]                     # overrides for members of a Unix group,
     name = "mira-trusted"          # applied in file order after the base
     tools.exec = true
     sandbox.network = "full"
 
 Each setting is either enforced or left to the user: ``restrict_to_workspace =
-true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"``, ``network =
-"none"`` and ``outbound.mode = "strict"`` are enforced; the opposite values (or no value) leave the choice to
+true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"/"seatbelt"``, ``network =
+"none"/"proxy"`` (``proxy`` only replaces ``full``) and ``outbound.mode = "strict"`` are enforced; the opposite values (or no value) leave the choice to
 the user's own config. A group entry can therefore relax the base policy for
-its members. Path lists are combined. An invalid policy file stops the engine
+its members. Path lists are combined. ``vault.allowed_roots`` limits the
+folders a user can add as a vault (the default ``<MIRA_HOME>/vault`` is always
+allowed); without it any folder can be one. An invalid policy file stops the engine
 from starting rather than being ignored.
 """
 
@@ -53,11 +59,12 @@ POLICY_PATH = Path("/etc/mira/policy.toml")
 LOCKED_ERROR_CODE = "locked_by_policy"
 
 _TOOLS_KEYS = {"restrict_to_workspace", "exec", "mcp", "plugin_install"}
-_SANDBOX_KEYS = {"mode", "network", "read_only_paths", "read_write_paths"}
-_SANDBOX_MODES = {"", "off", "bwrap"}
-_NETWORK_MODES = {"full", "none"}
+_SANDBOX_KEYS = {"mode", "network", "read_only_paths", "read_write_paths", "allowed_hosts"}
+_SANDBOX_MODES = {"", "off", "bwrap", "seatbelt"}
+_NETWORK_MODES = {"full", "none", "proxy"}
 _OUTBOUND_KEYS = {"mode", "allowed_hosts"}
 _OUTBOUND_MODES = {"confirm", "strict"}
+_VAULT_KEYS = {"allowed_roots"}
 
 # Config paths (by alias, as written in config.json) the policy can enforce.
 RESTRICT_PATH = ("tools", "restrictToWorkspace")
@@ -87,10 +94,13 @@ class HostPolicy:
     plugin_install_disabled: bool = False
     sandbox: str = ""
     network_disabled: bool = False
+    network_proxy: bool = False  # only allowlisted hosts, through the egress proxy
+    sandbox_allowed_hosts: tuple[str, ...] = ()
     read_only_paths: tuple[str, ...] = ()
     read_write_paths: tuple[str, ...] = ()
     outbound_strict: bool = False
     outbound_allowed_hosts: tuple[str, ...] = ()
+    vault_allowed_roots: tuple[str, ...] = ()
 
     @property
     def active(self) -> bool:
@@ -105,7 +115,7 @@ class HostPolicy:
             paths.append(EXEC_ENABLE_PATH)
         if self.sandbox:
             paths.append(SANDBOX_PATH)
-        if self.network_disabled:
+        if self.network_disabled or self.network_proxy:
             paths.append(SANDBOX_NETWORK_PATH)
         if self.mcp_disabled:
             paths.append(MCP_SERVERS_PATH)
@@ -119,6 +129,7 @@ class HostPolicy:
             "locked": self.locked_settings(),
             "plugin_install": not self.plugin_install_disabled,
             "outbound_strict": self.outbound_strict,
+            "vault_allowed_roots": list(self.vault_allowed_roots),
         }
 
 
@@ -163,8 +174,13 @@ def _apply_layer(state: dict[str, Any], layer: dict[str, Any], where: str, path:
         state["mode"] = "" if mode == "off" else mode
     if "network" in sandbox:
         network = sandbox["network"]
-        _require(network in _NETWORK_MODES, path, "sandbox.network must be \"full\" or \"none\"")
+        _require(network in _NETWORK_MODES, path, "sandbox.network must be \"full\", \"proxy\" or \"none\"")
         state["network"] = network
+    if "allowed_hosts" in sandbox:
+        hosts = sandbox["allowed_hosts"]
+        _require(isinstance(hosts, list) and all(isinstance(h, str) and h.strip() for h in hosts),
+                 path, "sandbox.allowed_hosts must be a list of host names")
+        state["sandbox_allowed_hosts"] = [*state["sandbox_allowed_hosts"], *(h.strip().lower() for h in hosts)]
     for key in ("read_only_paths", "read_write_paths"):
         if key in sandbox:
             state[key] = [*state[key], *_paths(sandbox[key], f"sandbox.{key}", path)]
@@ -177,6 +193,10 @@ def _apply_layer(state: dict[str, Any], layer: dict[str, Any], where: str, path:
         _require(isinstance(hosts, list) and all(isinstance(h, str) and h.strip() for h in hosts),
                  path, "outbound.allowed_hosts must be a list of host names")
         state["outbound_allowed_hosts"] = [*state["outbound_allowed_hosts"], *(h.strip().lower() for h in hosts)]
+    vault = _check_section(layer.get("vault", {}), _VAULT_KEYS, f"{where}vault", path)
+    if "allowed_roots" in vault:
+        state["vault_allowed_roots"] = [*state["vault_allowed_roots"],
+                                        *_paths(vault["allowed_roots"], "vault.allowed_roots", path)]
 
 
 def _user_groups() -> set[str]:
@@ -204,9 +224,10 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise HostPolicyError(f"{path}: {exc}") from None
-    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "groups"})
+    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "vault", "groups"})
     _require(not unknown, path, f"unknown section(s): {', '.join(unknown)}")
-    state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": []}
+    state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": [],
+                             "sandbox_allowed_hosts": [], "vault_allowed_roots": []}
     _apply_layer(state, data, "", path)
     entries = data.get("groups", [])
     _require(isinstance(entries, list), path, "[[groups]] must be an array of tables")
@@ -214,12 +235,13 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
     matched: list[str] = []
     for index, entry in enumerate(entries):
         _require(isinstance(entry, dict), path, f"groups[{index}] must be a table")
-        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound"})
+        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "vault"})
         _require(not unknown, path, f"unknown key(s) in groups[{index}]: {', '.join(unknown)}")
         name = entry.get("name")
         _require(isinstance(name, str) and bool(name), path, f"groups[{index}].name must be a group name")
         # Validate every entry, even ones that do not apply to this user.
-        layer_state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": []}
+        layer_state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": [],
+                                       "sandbox_allowed_hosts": [], "vault_allowed_roots": []}
         _apply_layer(layer_state, entry, f"groups.{name}.", path)
         if name in member_of:
             matched.append(name)
@@ -233,10 +255,13 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         plugin_install_disabled=state.get("plugin_install") is False,
         sandbox=state.get("mode", ""),
         network_disabled=state.get("network") == "none",
+        network_proxy=state.get("network") == "proxy",
+        sandbox_allowed_hosts=tuple(dict.fromkeys(state["sandbox_allowed_hosts"])),
         read_only_paths=tuple(dict.fromkeys(state["read_only_paths"])),
         read_write_paths=tuple(dict.fromkeys(state["read_write_paths"])),
         outbound_strict=state.get("outbound_mode") == "strict",
         outbound_allowed_hosts=tuple(dict.fromkeys(state["outbound_allowed_hosts"])),
+        vault_allowed_roots=tuple(dict.fromkeys(state["vault_allowed_roots"])),
     )
 
 
@@ -307,6 +332,9 @@ def enforce(config: "Config", policy: HostPolicy | None = None) -> HostPolicy:
         force(SANDBOX_PATH, tools.exec.sandbox, policy.sandbox, lambda v: setattr(tools.exec, "sandbox", v))
     if policy.network_disabled:
         force(SANDBOX_NETWORK_PATH, tools.exec.sandbox_network, "none",
+              lambda v: setattr(tools.exec, "sandbox_network", v))
+    elif policy.network_proxy and tools.exec.sandbox_network == "full":
+        force(SANDBOX_NETWORK_PATH, tools.exec.sandbox_network, "proxy",
               lambda v: setattr(tools.exec, "sandbox_network", v))
     if policy.mcp_disabled:
         force(MCP_SERVERS_PATH, tools.mcp_servers, {}, lambda v: setattr(tools, "mcp_servers", v))

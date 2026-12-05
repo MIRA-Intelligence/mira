@@ -444,6 +444,15 @@ class AgentsConfig(Base):
     defaults: AgentDefaults = Field(default_factory=AgentDefaults)
 
 
+class DataTermsConfig(Base):
+    """What the provider does with what it is sent (providers/data_terms.py)."""
+
+    training: Literal["no", "yes", "depends", "unknown", "local"] = "unknown"
+    retention_days: int | None = Field(default=None, ge=0)  # 0: zero retention
+    note: str = ""  # e.g. the agreement this rests on
+    source: str = ""  # link to the terms
+
+
 class ProviderConfig(Base):
     """LLM provider configuration."""
 
@@ -459,6 +468,8 @@ class ProviderConfig(Base):
     # User-chosen display name. Only custom (OpenAI-compatible) providers use it;
     # names are labels, not identifiers, so two providers may share one.
     name: str | None = None
+    # Overrides Mira's built-in data terms for this provider (e.g. a zero-retention agreement).
+    data_terms: DataTermsConfig | None = None
 
 
 # Ids of additional custom providers under ``providers.customProviders``. The
@@ -653,8 +664,16 @@ class ExecToolConfig(Base):
     enable: bool = True
     timeout: int = 60
     path_append: str = ""
-    sandbox: str = ""  # sandbox backend: "" (none) or "bwrap"
-    sandbox_network: Literal["full", "none"] = "full"  # "none": no network inside the sandbox
+    sandbox: str = ""  # sandbox backend: "" (none), "bwrap" (Linux) or "seatbelt" (macOS)
+    # "none": no network inside the sandbox; "proxy": only allowlisted hosts,
+    # through the engine's egress proxy (security/egress.py)
+    sandbox_network: Literal["full", "none", "proxy"] = "full"
+    # Hosts a "proxy" sandbox may reach besides the built-in research preset.
+    # Model provider hosts are refused even when listed.
+    sandbox_allowed_hosts: list[str] = Field(default_factory=list)
+    # When a sandbox the user turned on stops a command, ask in Mira whether to
+    # run it once outside the sandbox (never for one the host policy requires).
+    sandbox_ask_outside: bool = True
     # Extra host paths visible read-only inside the sandbox (e.g. a conda
     # install). Paths inside the Mira home (config, tokens) are never mounted.
     sandbox_read_only_paths: list[str] = Field(default_factory=list)
@@ -692,6 +711,17 @@ class OutboundConfig(Base):
     mode: Literal["confirm", "strict"] = "confirm"  # "strict": private sessions send nothing
     allowed_hosts: list[str] = Field(default_factory=list)  # web_fetch hosts allowed without asking
     confirm_timeout_seconds: int = Field(default=120, ge=10, le=3600)  # unanswered means deny
+    send_log_retention_days: int = Field(default=30, ge=1, le=3650)  # 发送记录 older than this is deleted
+
+
+class VaultConfig(Base):
+    """Folders of private files that only the ``vault`` tool reads (security/vault.py).
+
+    ``<MIRA_HOME>/vault`` is always a vault; ``paths`` adds more (e.g.
+    ``~/Documents/patients``). Only the user changes them, in Mira's settings.
+    """
+
+    paths: list[str] = Field(default_factory=list)
 
 
 class ToolsConfig(Base):
@@ -715,6 +745,7 @@ class Config(BaseSettings):
     api: ApiConfig = Field(default_factory=ApiConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    vault: VaultConfig = Field(default_factory=VaultConfig)
 
     # The user's own values of settings the host policy overrides
     # (security/host_policy.py), keyed by config.json path; save_config writes

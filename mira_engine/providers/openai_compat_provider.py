@@ -26,14 +26,14 @@ else:
     from openai import AsyncOpenAI
 
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
-from mira_engine.providers.usage import extract_usage
-from mira_engine.providers.registry import model_overrides_for
 from mira_engine.providers.openai_responses import (
     consume_sdk_stream,
     convert_messages,
     convert_tools,
     parse_response_output,
 )
+from mira_engine.providers.usage import extract_usage
+from mira_engine.providers.registry import model_overrides_for
 
 if TYPE_CHECKING:
     from mira_engine.providers.registry import ProviderSpec
@@ -868,6 +868,7 @@ class OpenAICompatProvider(LLMProvider):
                         messages, tools, model, max_tokens, temperature,
                         reasoning_effort, tool_choice,
                     )
+                    self._record_send(body)
                     return parse_response_output(await self._client.responses.create(**body))
                 except Exception as responses_error:
                     if not self._should_fallback_from_responses_error(responses_error):
@@ -877,6 +878,7 @@ class OpenAICompatProvider(LLMProvider):
                 messages, tools, model, max_tokens, temperature,
                 reasoning_effort, tool_choice,
             )
+            self._record_send(kwargs)
             return self._parse(await self._client.chat.completions.create(**kwargs))
         except Exception as e:
             return self._handle_error(e)
@@ -901,6 +903,7 @@ class OpenAICompatProvider(LLMProvider):
                         reasoning_effort, tool_choice,
                     )
                     body["stream"] = True
+                    self._record_send(body)
                     stream = await self._client.responses.create(**body)
 
                     async def _timed_stream():
@@ -935,6 +938,7 @@ class OpenAICompatProvider(LLMProvider):
             )
             kwargs["stream"] = True
             kwargs["stream_options"] = {"include_usage": True}
+            self._record_send(kwargs)
             stream = await self._client.chat.completions.create(**kwargs)
             chunks: list[Any] = []
             stream_iter = stream.__aiter__()

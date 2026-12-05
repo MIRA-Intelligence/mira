@@ -14,6 +14,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import shutil
@@ -38,7 +39,7 @@ from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir
+from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
 from mira_engine.channels.base import BaseChannel
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
@@ -95,7 +96,7 @@ from mira_engine.security.host_policy import (
     PolicyLockedError,
     load_host_policy,
 )
-from mira_engine.security.outbound import SENSITIVE, TurnScope, mark_private, normalize_sensitivity
+from mira_engine.security.outbound import SENSITIVE, TurnScope, is_marked, mark_private, normalize_sensitivity
 from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
@@ -137,6 +138,24 @@ def sandbox_status_payload() -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - status must not fail
         return {"mode": None, "available": False, "reason": str(exc)}
     return sandbox_status(exec_config.sandbox, network=exec_config.sandbox_network)
+
+
+def vault_protection_payload() -> dict[str, Any]:
+    """Whether private sessions' commands run in a sandbox without network here.
+
+    Where they cannot (Windows, or no working sandbox), every command in a
+    private session needs the user's confirmation, or is refused in strict mode.
+    """
+    from mira_engine.agent.tools.shell import private_sandbox_available
+
+    if sys.platform == "win32":
+        return {"complete": False, "reason": "Windows has no command sandbox"}
+    try:
+        mode = config_loader.load_config().tools.exec.sandbox
+    except Exception:  # noqa: BLE001 - status must not fail
+        mode = ""
+    ok, reason = private_sandbox_available(mode)
+    return {"complete": ok, "reason": reason or None}
 
 
 def _knowledge_config() -> KnowledgeConfig:
@@ -1111,6 +1130,11 @@ class UiChannel(BaseChannel):
         )
         self.restrict_to_workspace: bool = restrict_to_workspace
         self._on_runtime_config_updated = on_runtime_config_updated
+        if on_runtime_config_updated is not None:
+            from mira_engine.security import sandbox_settings
+
+            # /sandbox changes settings from a turn; they apply like the Settings page's.
+            sandbox_settings.set_applier(lambda config: on_runtime_config_updated(config, self.projects_root))
         # Resolved lazily when the app is built so constructing a channel never touches MIRA_HOME.
         self._configured_auth_token = auth_token
         self._auth_token: str | None = None
@@ -1285,9 +1309,21 @@ class UiChannel(BaseChannel):
         except (FileNotFoundError, ValueError):
             return None
 
-    def _ensure_chat_dir(self, chat_id: str) -> Path | None:
+    @staticmethod
+    def _chat_is_private(chat_id: str) -> bool:
+        return is_marked(session_key=f"ui:{chat_id}")
+
+    def _chat_folder(self, chat_id: str) -> Path:
+        """A chat's folder: in MIRA_HOME/private once the chat is private."""
+        if self._chat_is_private(chat_id):
+            return private_chat_workdir(chat_id)
+        return chat_workdir(self.projects_root, chat_id)
+
+    def _ensure_chat_dir(self, chat_id: str, *, private: bool = False) -> Path | None:
         """Create the Quick Chat working directory; ``None`` if the id or disk refuses."""
         try:
+            if private or self._chat_is_private(chat_id):
+                return ensure_private_chat_workdir(chat_id)
             return ensure_chat_workdir(self.projects_root, chat_id)
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)
@@ -1442,6 +1478,15 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/sessions/{session_id}/history", self._handle_history)
         self._app.router.add_get("/api/sessions/{session_id}/skills", self._handle_skill_history)
         self._app.router.add_get("/api/sessions/{session_id}/usage", self._handle_token_usage)
+        self._app.router.add_get("/api/sessions/{session_id}/send-log", self._handle_send_log)
+        self._app.router.add_get("/api/sessions/{session_id}/send-log/{record_id}", self._handle_send_log_record)
+        self._app.router.add_get("/api/send-log/export", self._handle_send_log_export)
+        self._app.router.add_get("/api/vault", self._handle_get_vault)
+        self._app.router.add_put("/api/vault", self._handle_put_vault)
+        self._app.router.add_get("/api/sandbox/allowlist", self._handle_get_sandbox_allowlist)
+        self._app.router.add_put("/api/sandbox/allowlist", self._handle_put_sandbox_allowlist)
+        self._app.router.add_get("/api/private-memory", self._handle_private_memory)
+        self._app.router.add_post("/api/private-memory/promote", self._handle_promote_private_memory)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
@@ -1717,6 +1762,29 @@ class UiChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         metadata = msg.metadata or {}
+        if "_vault_matches" in metadata:
+            # Only the currently bound local window gets these names. Do not add
+            # them to session history, workflow activity, audit details or model input.
+            ws = self._clients.get(msg.chat_id)
+            project = Path(metadata["project_dir"]) if metadata.get("project_dir") else None
+            if ws is None or ws.closed or project != self._client_project_dirs.get(msg.chat_id):
+                return
+            peer = ws.get_extra_info("peername")
+            if not isinstance(peer, tuple) or not peer:
+                return
+            try:
+                if not ipaddress.ip_address(peer[0]).is_loopback:
+                    return
+            except ValueError:
+                return
+            matches = metadata["_vault_matches"]
+            lines = [f"{ref}  {json.dumps(path, ensure_ascii=False)}" for ref, path in matches.items()]
+            try:
+                await ws.send_json({"type": "progress", "session_id": msg.chat_id,
+                                    "content": f"Vault · {len(lines)} filename matches\n" + "\n".join(lines)})
+            except ConnectionError:
+                pass  # Private filenames are never queued for replay.
+            return
         if metadata.get("_turn_event"):
             await self._send_turn_event(msg)
             return
@@ -2175,7 +2243,7 @@ class UiChannel(BaseChannel):
         elif origin in allowed:
             resp.headers["Access-Control-Allow-Origin"] = origin
 
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Mira-Request-Id"
         resp.headers["Access-Control-Expose-Headers"] = "X-Mira-Request-Id"
         return resp
@@ -2552,7 +2620,9 @@ class UiChannel(BaseChannel):
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
                     elif loop_mode == "normal":
-                        chat_dir = self._ensure_chat_dir(session_id)
+                        chat_dir = self._ensure_chat_dir(
+                            session_id, private=metadata.get("sensitivity") == SENSITIVE,
+                        )
                         if chat_dir is not None:
                             metadata["chat_dir"] = str(chat_dir)
                     if workflow_run is not None:
@@ -2795,6 +2865,10 @@ class UiChannel(BaseChannel):
                     project_dir_path = self._resolve_project_dir(session_id)
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
+                    if data.get("include_privacy") is True and is_marked(
+                        session_key=f"ui:{session_id}", project_dir=project_dir_path
+                    ):
+                        await ws.send_json({"type": "session_private", "session_id": session_id, "content": ""})
                     # A window opened while a turn waits for an answer gets the question too.
                     for frame in outbound_broker.pending_frames(self.name, session_id):
                         await ws.send_json({"type": "outbound_confirm_request", "session_id": session_id,
@@ -2866,6 +2940,7 @@ class UiChannel(BaseChannel):
             "projects_root": str(self.projects_root),
             "policy": host_policy_payload(),
             "sandbox": sandbox_status_payload(),
+            "vault_protection": vault_protection_payload(),
         })
 
     async def _handle_sessions(self, _request: web.Request) -> web.Response:
@@ -3108,6 +3183,176 @@ class UiChannel(BaseChannel):
         except Exception:
             return web.json_response({"error": "usage unavailable"}, status=503)
         return web.json_response(snapshot)
+
+    async def _handle_send_log(self, request: web.Request) -> web.Response:
+        """发送记录 of one conversation, newest first; payloads are fetched one by one."""
+        from mira_engine.security import send_log
+
+        session_id = request.match_info.get("session_id", "").strip()
+        if not session_id:
+            return web.json_response({"error": "session_id required"}, status=400)
+        try:
+            offset = int(request.query.get("offset", "0"))
+            limit = int(request.query.get("limit", "100"))
+            if offset < 0 or not 1 <= limit <= 500:
+                raise ValueError
+        except (ValueError, TypeError):
+            return web.json_response({"error": "invalid offset or limit"}, status=400)
+        page = await asyncio.to_thread(send_log.session_page, session_id, offset=offset, limit=limit)
+        return web.json_response({"session_id": session_id, **page})
+
+    async def _handle_send_log_record(self, request: web.Request) -> web.Response:
+        from mira_engine.security import send_log
+
+        session_id = request.match_info.get("session_id", "").strip()
+        record_id = request.match_info.get("record_id", "").strip()
+        record = await asyncio.to_thread(send_log.find, session_id, record_id) if session_id and record_id else None
+        if record is None:
+            return web.json_response({"error": "record not found"}, status=404)
+        return web.json_response(record)
+
+    async def _handle_send_log_export(self, request: web.Request) -> web.Response:
+        """All records for a day range, a conversation or a project, as JSONL or CSV."""
+        from datetime import date as _date
+
+        from mira_engine.security import send_log
+
+        query = request.query
+        fmt = query.get("format", "jsonl")
+        try:
+            since = _date.fromisoformat(query["from"]) if query.get("from") else None
+            until = _date.fromisoformat(query["to"]) if query.get("to") else None
+            if fmt not in {"jsonl", "csv"}:
+                raise ValueError
+        except ValueError:
+            return web.json_response({"error": "invalid format or date"}, status=400)
+
+        def build() -> str:
+            rows = send_log.records(since=since, until=until,
+                                    chat_id=query.get("session") or None,
+                                    project=query.get("project") or None)
+            return send_log.export_csv(rows) if fmt == "csv" else send_log.export_jsonl(rows)
+
+        text = await asyncio.to_thread(build)
+        stamp = "-".join(part for part in (query.get("from"), query.get("to")) if part) or "all"
+        return web.Response(
+            text=text,
+            content_type="text/csv" if fmt == "csv" else "application/x-ndjson",
+            charset="utf-8",
+            headers={"Content-Disposition": _attachment_disposition(f"mira-send-log-{stamp}.{fmt}")},
+        )
+
+    async def _handle_get_vault(self, request: web.Request) -> web.Response:
+        """The vault folders with what the settings page warns about."""
+        from mira_engine.security import vault
+
+        return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_put_vault(self, request: web.Request) -> web.Response:
+        """Replace ``vault.paths``; the only way they change (agents cannot write the config)."""
+        from mira_engine.config.schema import VaultConfig
+        from mira_engine.security import vault
+        from mira_engine.security.host_policy import HostPolicyError
+        from mira_engine.utils.locks import atomic_write_text
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        paths = body.get("paths") if isinstance(body, dict) else None
+        if not isinstance(paths, list):
+            return web.json_response({"error": "body must be {\"paths\": [folder, ...]}"}, status=400)
+        config_path = config_loader.get_config_path().expanduser().resolve()
+        try:
+            cleaned = vault.validate_paths(paths, config_loader.load_config(config_path))
+        except (ValueError, HostPolicyError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        except (OSError, ValueError) as exc:
+            return web.json_response({"error": f"cannot read {config_path}: {exc}"}, status=500)
+        if not isinstance(data, dict):
+            data = {}
+        data["vault"] = {**(data.get("vault") if isinstance(data.get("vault"), dict) else {}), "paths": cleaned}
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(config_path, json.dumps(data, indent=2, ensure_ascii=False))
+        except OSError as exc:
+            return web.json_response({"error": f"cannot save {config_path}: {exc}"}, status=500)
+        vault.configure(VaultConfig(paths=cleaned))
+        self._audit(source="ui", action="api_vault_updated", details={"paths": cleaned})
+        return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_get_sandbox_allowlist(self, request: web.Request) -> web.Response:
+        """The command sandbox: on/off, its network and the hosts it may reach through the egress proxy."""
+        from mira_engine.security import sandbox_settings
+
+        return web.json_response(await asyncio.to_thread(sandbox_settings.status))
+
+    async def _handle_put_sandbox_allowlist(self, request: web.Request) -> web.Response:
+        """Change ``{enabled, network, hosts, askOutside}``; saved to config.json and applied at once."""
+        from mira_engine.security import sandbox_settings
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        keys = {"enabled", "network", "hosts", "askOutside"}
+        if not isinstance(body, dict) or not (keys & set(body)):
+            return web.json_response(
+                {"error": "body must have enabled, network, hosts and/or askOutside"}, status=400)
+        if "hosts" in body and not isinstance(body["hosts"], list):
+            return web.json_response({"error": "hosts must be a list"}, status=400)
+        for key in ("enabled", "askOutside"):
+            if key in body and not isinstance(body[key], bool):
+                return web.json_response({"error": f"{key} must be true or false"}, status=400)
+        try:
+            config = await sandbox_settings.update(
+                enabled=body.get("enabled"), network=body.get("network"),
+                hosts=body.get("hosts"), ask_outside=body.get("askOutside"))
+        except sandbox_settings.SettingsError as exc:
+            payload: dict[str, Any] = {"error": str(exc)}
+            if exc.code:
+                payload["code"] = exc.code
+            return web.json_response(payload, status=exc.status)
+        self._audit(source="ui", action="api_sandbox_settings_updated",
+                    details={key: body[key] for key in keys if key in body})
+        return web.json_response(await asyncio.to_thread(sandbox_settings.status, config))
+
+    async def _handle_private_memory(self, request: web.Request) -> web.Response:
+        """The private MEMORY.md (what the private Dream learned), for the user to review."""
+        from mira_engine.security.outbound import private_mind_dir
+
+        path = private_mind_dir() / "MEMORY.md"
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            content = ""
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        facts = [line.strip() for line in content.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        return web.json_response({"content": content, "facts": facts})
+
+    async def _handle_promote_private_memory(self, request: web.Request) -> web.Response:
+        """Move one private fact into the shared memory. Only the user does this."""
+        from mira_engine.agent.memory import promote_private_fact
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            return web.json_response({"error": "body must be {\"text\": line}"}, status=400)
+        try:
+            await asyncio.to_thread(promote_private_fact, text)
+        except LookupError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        self._audit(source="ui", action="api_private_memory_promoted", details={"characters": len(text)})
+        return await self._handle_private_memory(request)
 
     async def _handle_skill_history(self, request: web.Request) -> web.Response:
         """Page backwards through persisted load facts, never infer success from old audits."""
@@ -3476,37 +3721,19 @@ class UiChannel(BaseChannel):
             body["timestamp"] = timestamp_sec
             body["sign"] = _feishu_sign(timestamp_sec, relay.feishu_secret)
 
+        # Feedback carries what the user wrote: never send it without verifying the server.
         try:
             await self._post_feishu_webhook_once(relay, body)
-        except ClientError as exc:
-            if "CERTIFICATE_VERIFY_FAILED" not in str(exc) and "certificate verify failed" not in str(exc):
-                raise RuntimeError(f"feishu webhook request failed: {exc}") from exc
-            logger.warning("SSL certificate verification failed for Feishu feedback webhook; retrying with ssl=False")
-            try:
-                await self._post_feishu_webhook_once(relay, body, ssl=False)
-            except (ClientError, asyncio.TimeoutError) as retry_exc:
-                raise RuntimeError(f"feishu webhook request failed: {retry_exc}") from retry_exc
-        except asyncio.TimeoutError as exc:
+        except (ClientError, asyncio.TimeoutError) as exc:
             raise RuntimeError(f"feishu webhook request failed: {exc}") from exc
 
-    async def _post_feishu_webhook_once(
-        self,
-        relay: _FeedbackRelayConfig,
-        body: dict[str, Any],
-        *,
-        ssl: bool | None = None,
-    ) -> None:
+    async def _post_feishu_webhook_once(self, relay: _FeedbackRelayConfig, body: dict[str, Any]) -> None:
         timeout = ClientTimeout(total=_FEEDBACK_TIMEOUT_SECONDS)
-        request_kwargs: dict[str, Any] = {
-            "json": body,
-            "headers": {"Content-Type": "application/json"},
-        }
-        if ssl is not None:
-            request_kwargs["ssl"] = ssl
         async with ClientSession(timeout=timeout, trust_env=True) as session:
             async with session.post(
                 relay.feishu_webhook_url,
-                **request_kwargs,
+                json=body,
+                headers={"Content-Type": "application/json"},
             ) as resp:
                 text = await resp.text()
                 if not 200 <= resp.status < 300:
@@ -3965,7 +4192,7 @@ class UiChannel(BaseChannel):
         if request.query.get("delete_files") == "1":
             # Files go first: if that fails the chat stays listed and the user can retry.
             try:
-                folder = chat_workdir(self.projects_root, chat_id)
+                folder = self._chat_folder(chat_id)
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             if self.project_registry.project_id_for_dir(folder) is not None:
@@ -4023,6 +4250,28 @@ class UiChannel(BaseChannel):
             if project_parent_dir is not None and not isinstance(project_parent_dir, str):
                 return web.json_response({"error": "project_parent_dir must be a string"}, status=400)
 
+        # A project folder in the vault becomes read-write and private, so the
+        # user has to agree first; the rest of the vault stays closed.
+        from mira_engine.security import vault
+
+        target = None
+        if project_dir:
+            target = vault.resolve(project_dir)
+        elif project_parent_dir:
+            target = vault.resolve(Path(project_parent_dir) / project_id)
+        vault_root = vault.root_of(target) if target is not None else None
+        if vault_root is not None:
+            if target == vault_root:
+                return web.json_response({"error": f"{vault_root} is a whole vault folder; choose a folder inside it"},
+                                         status=400)
+            if body.get("vault_consent") is not True:
+                return web.json_response({
+                    "error": f"{target} is in the vault {vault_root}",
+                    "code": "vault_consent_required",
+                    "vault": str(vault_root),
+                    "project_dir": str(target),
+                }, status=409)
+
         try:
             ref = self.project_registry.create_project(
                 project_id=project_id,
@@ -4042,8 +4291,17 @@ class UiChannel(BaseChannel):
         except (OSError, ValueError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+        if vault_root is not None:
+            from mira_engine.security.outbound import grant_vault_project
+
+            grant_vault_project(ref.project_dir)
+            self._audit(source="ui", action="api_vault_project_granted", project_dir=ref.project_dir,
+                        details={"vault": str(vault_root)})
         meta = self._ensure_project_meta(ref.project_dir)
         changed = False
+        if vault_root is not None:
+            meta["sensitivity"] = SENSITIVE
+            changed = True
         run_mode = body.get("run_mode")
         if isinstance(run_mode, str):
             meta["run_mode"] = _normalize_run_mode(run_mode)
@@ -4663,7 +4921,7 @@ class UiChannel(BaseChannel):
         """Where a Quick Chat keeps its files; the folder may not exist before the first turn."""
         chat_id = request.match_info.get("chat_id", "")
         try:
-            path = chat_workdir(self.projects_root, chat_id)
+            path = self._chat_folder(chat_id)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({

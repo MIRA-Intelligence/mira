@@ -1443,9 +1443,12 @@ def gateway(
     cron_store_path = _workspace_cron_store(config)
     cron = CronService(cron_store_path)
 
-    from mira_engine.security import outbound
+    from mira_engine.security import egress, outbound, vault
 
     outbound.configure(config.tools.outbound)
+    egress.configure(config)
+    vault.configure(config.vault)
+    vault.ensure_default_root()
     # Create agent with cron service
     agent = AgentLoop(
         bus=bus,
@@ -1484,7 +1487,7 @@ def gateway(
         from mira_engine.agent.tools.message import MessageTool
 
         if job.id == DREAM_JOB_ID:
-            await agent.dream.run()
+            await agent.run_dreams()
             return None
         reminder_note = (
             "[Scheduled Task] Timer finished.\n\n"
@@ -1615,6 +1618,8 @@ def gateway(
         next_workspace = projects_root.expanduser()
 
         outbound.configure(next_config.tools.outbound)
+        egress.configure(next_config)
+        vault.configure(next_config.vault)
         await agent.reconfigure_runtime(
             provider=next_provider,
             model=next_config.agents.defaults.primary_model,

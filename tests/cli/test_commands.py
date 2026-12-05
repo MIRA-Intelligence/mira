@@ -1229,6 +1229,9 @@ def test_gateway_cron_evaluator_receives_scheduled_reminder_context(
         def configure_dream(self, dream_config) -> None:
             seen["dream_config"] = dream_config
 
+        async def run_dreams(self) -> bool:
+            return await self.dream.run()
+
         async def process_direct(self, *_args, **_kwargs):
             return OutboundMessage(
                 channel="telegram",
