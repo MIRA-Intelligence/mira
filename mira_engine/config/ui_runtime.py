@@ -662,6 +662,7 @@ def apply_ui_runtime_update(
     payload: dict[str, Any],
     *,
     current_projects_root: Path,
+    config_path: Path | None = None,
 ) -> tuple[Path, bool]:
     changed = False
     projects_root = current_projects_root.expanduser().resolve()
@@ -723,7 +724,8 @@ def apply_ui_runtime_update(
                 next_effort = None
             else:
                 model = config.agents.defaults.primary_model
-                allowed = reasoning_capability(config.get_provider_name(model), model, config.get_api_base(model)).levels
+                allowed = reasoning_capability(config.get_provider_name(model), model,
+                                               config.get_api_base(model), config_path).levels
                 if not isinstance(reasoning_effort, str) or reasoning_effort not in (*EFFORT_LEVELS, *allowed):
                     raise ValueError(f"Unknown runtime.reasoning_effort: {reasoning_effort!r}")
                 next_effort = reasoning_effort

@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic.alias_generators import to_camel
 
 from mira_engine.security.host_policy import PolicyLockedError
@@ -84,6 +85,17 @@ class TeamLockedError(PolicyLockedError):
     code = LOCKED_ERROR_CODE
 
 
+class TeamReasoningRoute(BaseModel):
+    """Public capabilities of an upstream reached through the team proxy."""
+
+    native: bool = False
+    levels: dict[str, list[str]] = Field(default_factory=dict)
+    expires_at: float = 0
+
+
+_REASONING_ROUTES = TypeAdapter(dict[str, TeamReasoningRoute])
+
+
 @dataclass(frozen=True)
 class TeamLayer:
     revision: str = ""
@@ -91,6 +103,8 @@ class TeamLayer:
     model_params: list[dict[str, Any]] | None = None
     defaults: dict[str, Any] = field(default_factory=dict)
     subscription_quota: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Read per request. Refreshing a catalogue must not restart a user's active agent.
+    reasoning: dict[str, TeamReasoningRoute] = field(default_factory=dict, compare=False)
 
     @property
     def empty(self) -> bool:
@@ -123,7 +137,7 @@ def parse_layer(data: Any) -> TeamLayer:
         return TeamLayer()
     if not isinstance(data, dict):
         raise TeamLayerError("layer must be an object or null")
-    unknown = sorted(set(data) - {"revision", "providers", "model_params", "defaults", "subscription_quota"})
+    unknown = sorted(set(data) - {"revision", "providers", "model_params", "defaults", "subscription_quota", "reasoning"})
     if unknown:
         logger.warning("Team layer: ignoring unknown key(s) {} (a newer Mira Server)", ", ".join(unknown))
     revision = data.get("revision", "")
@@ -179,7 +193,12 @@ def parse_layer(data: Any) -> TeamLayer:
     unknown = sorted(set(defaults) - set(DEFAULT_FIELDS))
     if unknown:
         raise TeamLayerError(f"unknown default(s): {', '.join(unknown)}")
+    try:
+        reasoning = _REASONING_ROUTES.validate_python(data.get("reasoning", {}))
+    except ValidationError:
+        raise TeamLayerError("invalid reasoning capabilities for team providers") from None
     return TeamLayer(revision=revision, providers=providers, model_params=model_params, defaults=dict(defaults),
+                     reasoning={name: route for name, route in reasoning.items() if name in providers},
                      subscription_quota=_parse_subscription_quota(data.get("subscription_quota")))
 
 
@@ -211,7 +230,7 @@ def _parse_subscription_quota(data: Any) -> dict[str, dict[str, int]]:
 
 
 def set_team_layer(layer: TeamLayer) -> bool:
-    """Replace the current layer; returns whether it changed."""
+    """Replace the layer; return whether the running agent needs reconfiguration."""
     global _current
     with _lock:
         changed = layer != _current

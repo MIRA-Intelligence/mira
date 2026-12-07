@@ -58,6 +58,13 @@ class ModelCache:
     account_id: str | None = None
     ttl_seconds: int = DEFAULT_MODEL_CACHE_TTL_SECONDS
     schema_version: int = MODEL_CACHE_SCHEMA_VERSION
+    # Copilot's token exchange can select a different endpoint than the configured one.
+    configured_base: str | None = None
+
+    @property
+    def expires_at(self) -> float:
+        fetched = _parse_datetime(self.fetched_at)
+        return fetched.timestamp() + self.ttl_seconds if fetched else 0
 
 
 def model_cache_dir(config_path: Path | None = None) -> Path:
@@ -129,6 +136,17 @@ def is_cache_stale(cache: ModelCache, now: datetime | None = None) -> bool:
         return True
     current = now or datetime.now(UTC)
     return (current - fetched_at).total_seconds() > cache.ttl_seconds
+
+
+def cache_matches_route(cache: ModelCache | None, provider: str, api_base: str | None) -> bool:
+    if cache is None or cache.provider != provider or not cache.api_base or is_cache_stale(cache):
+        return False
+    if provider == "github_copilot" and cache.account_id:
+        from mira_engine.providers.github_copilot_provider import get_github_copilot_login_status
+
+        if getattr(get_github_copilot_login_status(), "account_id", None) != cache.account_id:
+            return False
+    return catalogue_base(provider, cache.configured_base or cache.api_base) == catalogue_base(provider, api_base)
 
 
 def current_provider_name(config: Config) -> str | None:
@@ -230,6 +248,7 @@ def _cache_from_payload(payload: dict[str, Any]) -> ModelCache:
     return ModelCache(
         provider=str(payload.get("provider") or ""),
         api_base=payload.get("api_base") or payload.get("apiBase") or None,
+        configured_base=payload.get("configured_base") or None,
         account_id=payload.get("account_id") or payload.get("accountId") or None,
         fetched_at=str(payload.get("fetched_at") or payload.get("fetchedAt") or ""),
         ttl_seconds=int(payload.get("ttl_seconds") or payload.get("ttlSeconds") or DEFAULT_MODEL_CACHE_TTL_SECONDS),
@@ -244,9 +263,10 @@ async def _fetch_github_copilot_models(config: Config) -> ModelCache:
         get_github_copilot_login_status,
     )
 
+    configured_base = config.get_api_base("github_copilot/gpt-4.1")
     provider = GitHubCopilotProvider(
         default_model=config.agents.defaults.model or "github_copilot/gpt-4.1",
-        api_base=config.get_api_base("github_copilot/gpt-4.1"),
+        api_base=configured_base,
         proxy=resolve_provider_proxy(config),
     )
     token = await provider._get_copilot_access_token()
@@ -265,6 +285,7 @@ async def _fetch_github_copilot_models(config: Config) -> ModelCache:
         provider="github_copilot",
         models=models,
         api_base=provider.api_base,
+        configured_base=catalogue_base("github_copilot", configured_base),
         account_id=getattr(get_github_copilot_login_status(), "account_id", None),
     )
 
@@ -325,7 +346,8 @@ async def _fetch_openai_compatible_models(config: Config, provider_name: str) ->
 async def _get_json(url: str, headers: dict[str, str], proxy: str | None = None) -> dict[str, Any]:
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(30.0, connect=20.0),
-        "follow_redirects": True,
+        # HTTPX strips Authorization on cross-origin redirects, but keeps custom API-key headers.
+        "follow_redirects": "x-api-key" not in headers,
         "trust_env": True,
     }
     if proxy:
@@ -486,11 +508,13 @@ def _new_cache(
     models: list[ModelInfo],
     api_base: str | None = None,
     account_id: str | None = None,
+    configured_base: str | None = None,
 ) -> ModelCache:
     return ModelCache(
         provider=provider,
         api_base=api_base,
         account_id=account_id,
+        configured_base=configured_base,
         fetched_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         models=_dedupe_models(models),
     )

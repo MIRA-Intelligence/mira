@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -49,32 +50,63 @@ class ReasoningCapability(NamedTuple):
     source: str
 
 
+def uses_native_reasoning(provider: str, api_base: str | None) -> bool:
+    from mira_engine.providers.model_fetch import catalogue_base
+
+    base = catalogue_base(provider, api_base)
+    return base == normalize_api_base(None) if provider == "nvidia" else base in _ENDPOINTS.get(provider, ())
+
+
+def _ordered_levels(advertised: list[str]) -> tuple[str, ...]:
+    known = (v for v in EFFORT_LEVELS if v in advertised)
+    additional = (v for v in advertised if v and v not in EFFORT_LEVELS)
+    return (*known, *additional)
+
+
+def _model_ids(provider: str, model: str) -> tuple[str, ...]:
+    bare = model.removeprefix(provider.replace("_", "-") + "/") if provider in _MODELS else model
+    return (model, bare) if bare != model else (model,)
+
+
 def _catalogue_levels(provider: str, model: str, base: str, config_path: Path | None) -> tuple[str, ...] | None:
-    from mira_engine.providers.model_fetch import catalogue_base, is_cache_stale, read_model_cache
+    from mira_engine.providers.model_fetch import cache_matches_route, read_model_cache
 
     cache = read_model_cache(provider, config_path)
-    if (cache and cache.provider == provider and cache.api_base and not is_cache_stale(cache)
-            and catalogue_base(provider, cache.api_base) == base):
+    if not cache_matches_route(cache, provider, base):
+        return None
+    # Native providers accept both the bare ID and its provider-qualified spelling.
+    # Relay-owned identifiers (including NVIDIA's slash-delimited IDs) stay opaque.
+    for candidate in _model_ids(provider, model):
         for item in cache.models:
-            if model in (item.config_model, item.id) and item.reasoning_effort_options is not None:
-                advertised = item.reasoning_effort_options
-                known = (v for v in EFFORT_LEVELS if v in advertised)
-                additional = (v for v in advertised if v and v not in EFFORT_LEVELS)
-                return tuple((*known, *additional))
+            if candidate in (item.config_model, item.id) and item.reasoning_effort_options is not None:
+                return _ordered_levels(item.reasoning_effort_options)
     return None
 
 
 def reasoning_capability(provider: str | None, model: str, api_base: str | None = None,
                          config_path: Path | None = None) -> ReasoningCapability:
+    from mira_engine.config.team_layer import get_team_layer
     from mira_engine.providers.model_fetch import catalogue_base
 
     unknown = ReasoningCapability((), "unknown")
     if not provider:
         return unknown
     base = catalogue_base(provider, api_base)
+    layer = get_team_layer()
+    team = layer.reasoning.get(provider)
+    if team is not None and catalogue_base(provider, layer.providers[provider]["api_base"]) == base:
+        if team.expires_at > time.time():
+            for candidate in _model_ids(provider, model):
+                if candidate in team.levels:
+                    return ReasoningCapability(_ordered_levels(team.levels[candidate]), "provider")
+    else:
+        team = None
     advertised = _catalogue_levels(provider, model, base, config_path)
     if advertised is not None:
         return ReasoningCapability(advertised, "provider")
+
+    if team is not None and team.native:
+        base = catalogue_base(provider, None)
 
     if provider == "nvidia" and base == normalize_api_base(None):
         # NVIDIA wire IDs encode the host and publisher, e.g. aws/anthropic/bedrock-...

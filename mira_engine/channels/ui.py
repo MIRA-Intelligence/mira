@@ -76,9 +76,9 @@ from mira_engine.providers import subscription_quota
 from mira_engine.providers.model_fetch import (
     ModelCache,
     ModelFetchError,
+    cache_matches_route,
     fetch_models_to_cache,
     fetch_provider_models,
-    is_cache_stale,
     read_model_cache,
 )
 from mira_engine.providers.registry import find_by_name
@@ -3672,7 +3672,8 @@ class UiChannel(BaseChannel):
 
         if not refresh:
             cache = read_model_cache(provider_name, config_path)
-            if cache is not None and not is_cache_stale(cache):
+            provider_cfg = runtime_config.providers.entry(provider_name)
+            if cache_matches_route(cache, provider_name, provider_cfg.api_base if provider_cfg else None):
                 payload = self._provider_models_response(cache)
                 payload["cached"] = True
                 return web.json_response(payload)
