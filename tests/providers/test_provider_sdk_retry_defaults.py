@@ -25,7 +25,7 @@ def test_openai_compat_requests_identity_encoding_by_default() -> None:
 
 def test_anthropic_disables_sdk_retries_by_default() -> None:
     fake_client = Mock()
-    fake_anthropic = SimpleNamespace(AsyncAnthropic=fake_client)
+    fake_anthropic = SimpleNamespace(AsyncAnthropic=fake_client, DefaultAsyncHttpxClient=Mock())
     with patch.dict("sys.modules", {"anthropic": fake_anthropic}):
         AnthropicProvider(api_key="sk-test", default_model="claude-sonnet-4-5")
 

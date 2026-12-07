@@ -19,7 +19,8 @@ import httpx
 import json_repair
 
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
-from mira_engine.providers.nvidia_gateway import normalize_api_base, nvidia_reasoning_options
+from mira_engine.providers.nvidia_gateway import normalize_api_base
+from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.providers.registry import find_by_name, model_overrides_for
 from mira_engine.providers.usage import extract_usage
 
@@ -249,9 +250,9 @@ class NvidiaProvider(LLMProvider):
             "stream": False,
             "max_tokens": max(1, int(max_tokens)),
         }
-        if reasoning_effort in nvidia_reasoning_options(model_name, self.api_base):
+        if reasoning_effort and reasoning_effort in reasoning_options("nvidia", model_name, self.api_base):
             payload["reasoning_effort"] = reasoning_effort
-        if temperature is not None and self._supports_temperature(model_name, reasoning_effort):
+        if temperature is not None and self._supports_temperature(model_name, payload.get("reasoning_effort")):
             payload["temperature"] = temperature
         if tools:
             payload["tools"] = tools

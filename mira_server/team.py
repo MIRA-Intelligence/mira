@@ -169,7 +169,8 @@ class TeamConfig:
         body = self._strip_user_settings(body, self.payload())
         config = self.engine_config()
         try:
-            _, changed = apply_ui_runtime_update(config, body, current_projects_root=self.projects_root)
+            _, changed = apply_ui_runtime_update(config, body, current_projects_root=self.projects_root,
+                                                 config_path=self.path)
         except ValueError as exc:
             raise TeamConfigError(str(exc)) from None
         self._check_providers(config, body)
@@ -230,13 +231,28 @@ class TeamConfig:
 
     def layer_for(self, engine_token: str, proxy_base: str) -> dict[str, Any]:
         """The layer for one engine (``mira_engine.config.team_layer.parse_layer`` format)."""
+        from mira_engine.providers.model_fetch import cache_matches_route, read_model_cache
+        from mira_engine.providers.reasoning import uses_native_reasoning
+
         providers = {}
+        reasoning = {}
         for name, record in self.team_providers().items():
             providers[name] = {"api_key": engine_token, "api_base": f"{proxy_base}/{name}",
                                "models": record["models"], "enabled": record["enabled"]}
             if "name" in record:
                 providers[name]["name"] = record["name"]
+            # Send capabilities only. A private upstream URL can itself contain credentials.
+            route = team_layer.TeamReasoningRoute(native=uses_native_reasoning(name, record["api_base"]))
+            cache = read_model_cache(name, self.path)
+            if cache is not None and cache_matches_route(cache, name, record["api_base"]):
+                route.levels = {model_id: item.reasoning_effort_options for item in cache.models
+                                if item.reasoning_effort_options is not None for model_id in (item.id, item.config_model)}
+                route.expires_at = cache.expires_at
+            if route.native or route.levels:
+                reasoning[name] = route.model_dump(exclude_defaults=True)
         layer: dict[str, Any] = {"revision": self.revision(), "providers": providers}
+        if reasoning:
+            layer["reasoning"] = reasoning
         raw_providers = self._raw.get("providers")
         if isinstance(raw_providers, dict):
             rules = _get(raw_providers, "model_params")

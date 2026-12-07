@@ -92,7 +92,7 @@ class RoutedProviderManager:
                     model=model,
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    reasoning_effort=reasoning_effort,
+                    reasoning_effort=provider.effective_reasoning_effort(model, reasoning_effort),
                 )
             except Exception as exc:
                 last_error = exc
