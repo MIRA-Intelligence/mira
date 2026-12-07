@@ -519,25 +519,23 @@ class AnthropicProvider(LLMProvider):
             messages, tools, model, max_tokens, temperature,
             reasoning_effort, tool_choice,
         )
-        idle_timeout_s = int(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", "90"))
+        try:
+            idle_timeout_s = float(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", "90"))
+        except ValueError:
+            idle_timeout_s = 90.0
         try:
             self._record_send(kwargs)
             async with self._client.messages.stream(**kwargs) as stream:
-                if on_content_delta:
-                    stream_iter = stream.text_stream.__aiter__()
-                    while True:
-                        try:
-                            text = await asyncio.wait_for(
-                                stream_iter.__anext__(),
-                                timeout=idle_timeout_s,
-                            )
-                        except StopAsyncIteration:
-                            break
-                        await on_content_delta(text)
-                response = await asyncio.wait_for(
-                    stream.get_final_message(),
-                    timeout=idle_timeout_s,
-                )
+                # Thinking and tool events are progress even when no text is visible.
+                events = stream.__aiter__()
+                while True:
+                    try:
+                        event = await asyncio.wait_for(anext(events), timeout=idle_timeout_s)
+                    except StopAsyncIteration:
+                        break
+                    if event.type == "text" and on_content_delta:
+                        await on_content_delta(event.text)
+                response = await stream.get_final_message()
             return self._parse_response(response)
         except asyncio.TimeoutError:
             return LLMResponse(

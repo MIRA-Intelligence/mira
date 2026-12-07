@@ -82,6 +82,7 @@ def test_none_does_not_enable_thinking() -> None:
 async def test_factory_selected_effort_reaches_anthropic_messages(
     monkeypatch, base, model, effort, stream
 ):
+    import asyncio
     import json
 
     import httpx
@@ -110,6 +111,16 @@ async def test_factory_selected_effort_reaches_anthropic_messages(
     monkeypatch.setattr(registry, "_USER_MODEL_PARAM_RULES", [(model, {"max_tokens": 750})])
     provider = make_provider(cfg)
     calls = []
+    progress = []
+    original_wait = asyncio.wait_for
+
+    async def observe_idle_timer(awaitable, timeout):
+        event = await original_wait(awaitable, timeout)
+        progress.append(getattr(event, "type", None))
+        return event
+
+    if stream:
+        monkeypatch.setattr(asyncio, "wait_for", observe_idle_timer)
 
     async def capture(_client, request, **kwargs):
         assert _client.follow_redirects is False
@@ -179,6 +190,7 @@ async def test_factory_selected_effort_reaches_anthropic_messages(
     assert result.content == "ok"
     if stream:
         assert chunks == ["ok"]
+        assert {"message_start", "content_block_start", "message_stop"} <= set(progress)
     (req,) = calls
     assert str(req.url) == base.removesuffix("/v1") + "/v1/messages"
     assert req.headers["x-api-key"] == "test-key" and req.headers["x-test-header"] == "test"
