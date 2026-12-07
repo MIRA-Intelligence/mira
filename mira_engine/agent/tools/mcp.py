@@ -1,6 +1,9 @@
 """MCP client: connects to MCP servers and wraps their tools as native mira tools."""
 
 import asyncio
+import hashlib
+import json
+import re
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable
@@ -16,6 +19,43 @@ from mira_engine.bus.events import OutboundMessage
 
 _MCP_CHANNEL: ContextVar[str] = ContextVar("mcp_tool_channel", default="")
 _MCP_CHAT_ID: ContextVar[str] = ContextVar("mcp_tool_chat_id", default="")
+
+#: OpenAI-compatible providers reject function names outside this alphabet.
+_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_TOOL_NAME_MAX = 64
+
+
+def sanitize_tool_name(name: str, *, max_length: int = _TOOL_NAME_MAX) -> str:
+    """Make a wrapped MCP name safe for every provider's function-name rule.
+
+    MCP allows resource and prompt names such as ``architecture.md``; the tool
+    wrappers add them verbatim to ``mcp_<server>_resource_<name>``. Providers
+    such as OpenAI only accept ``^[a-zA-Z0-9_-]+$`` and cap the length, so the
+    dot would fail the whole request before the model ever sees a tool.
+    """
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(name))
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not cleaned:
+        cleaned = "tool"
+    if len(cleaned) > max_length:
+        digest = hashlib.sha1(str(name).encode("utf-8")).hexdigest()[:6]
+        head = cleaned[: max_length - len(digest) - 1].rstrip("_")
+        cleaned = f"{head}_{digest}"
+    return cleaned
+
+
+def unique_tool_name(
+    name: str, used: set[str], *, max_length: int = _TOOL_NAME_MAX
+) -> str:
+    """Return ``name`` or a suffixed variant that does not collide with ``used``."""
+    candidate = name
+    counter = 2
+    while candidate in used:
+        suffix = f"_{counter}"
+        candidate = f"{name[: max_length - len(suffix)].rstrip('_')}{suffix}"
+        counter += 1
+    used.add(candidate)
+    return candidate
 
 
 def set_mcp_turn_context(channel: str, chat_id: str) -> None:
@@ -35,13 +75,114 @@ def _annotation_value(annotations: Any, key: str) -> Any:
 def resolve_permission(server_name: str, tool_def: Any, cfg: Any) -> str:
     """Resolve one tool's policy from config, with destructive tools opt-in."""
     overrides = getattr(cfg, "permission_overrides", {}) or {}
-    for key in (tool_def.name, f"mcp_{server_name}_{tool_def.name}"):
+    legacy_wrapped = f"mcp_{server_name}_{tool_def.name}"
+    for key in dict.fromkeys(
+        (tool_def.name, legacy_wrapped, sanitize_tool_name(legacy_wrapped))
+    ):
         if key in overrides:
             return str(overrides[key])
     annotations = getattr(tool_def, "annotations", None)
     if _annotation_value(annotations, "destructiveHint") is True:
         return "confirm"
     return str(getattr(cfg, "permission", "auto") or "auto")
+
+
+def _format_confirmation_value(value: Any, *, limit: int = 240) -> str:
+    """Render one argument for a confirmation card without dumping raw JSON."""
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (int, float)):
+        text = str(value)
+    elif isinstance(value, (list, tuple)):
+        if all(isinstance(item, (str, int, float, bool)) for item in value):
+            text = ", ".join(_format_confirmation_value(item, limit=60) for item in value)
+        else:
+            text = json.dumps(value, ensure_ascii=False)
+    elif isinstance(value, dict):
+        text = ", ".join(
+            f"{key}={_format_confirmation_value(item, limit=60)}" for key, item in value.items()
+        )
+    else:
+        text = str(value)
+    text = text.strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def manifest_document(server_name: str) -> dict[str, Any]:
+    """Best-effort ``mira.ui.json`` lookup; a missing manifest is not an error."""
+    try:
+        from mira_engine.mcp import servers as mcp_servers
+
+        result = mcp_servers.ui_manifest(server_name)
+    except Exception as exc:  # noqa: BLE001 - hints are optional
+        logger.debug("MCP '{}': manifest unavailable: {}", server_name, exc)
+        return {}
+    manifest = result.get("manifest") if isinstance(result, dict) else None
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def manifest_tool_meta(manifest: dict[str, Any], tool_name: str) -> dict[str, Any]:
+    meta = ((manifest.get("tools") or {}).get(tool_name) or {})
+    return meta if isinstance(meta, dict) else {}
+
+
+def manifest_primary_fields(manifest: dict[str, Any], tool_name: str) -> list[str]:
+    primary: list[str] = []
+    for role in (manifest.get("roles") or {}).values():
+        if isinstance(role, dict) and role.get("tool") == tool_name:
+            primary.extend(str(name) for name in role.get("primary_fields") or [])
+    return primary
+
+
+def build_confirmation_fields(
+    arguments: dict[str, Any],
+    *,
+    primary: list[str] | None = None,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Flatten arguments into labelled rows, primary fields first."""
+    primary_names = set(primary or [])
+    fields = [
+        {
+            "name": str(key),
+            "label": str(key),
+            "value": _format_confirmation_value(value),
+            "primary": str(key) in primary_names,
+        }
+        for key, value in arguments.items()
+    ]
+    if not fields:
+        return fields
+    fields.sort(key=lambda field: not field["primary"])
+    if len(fields) > limit:
+        fields = fields[:limit] + [
+            {"name": "", "label": "…", "value": f"+{len(fields) - limit} more"}
+        ]
+    return fields
+
+
+def build_confirmation_labels(
+    manifest: dict[str, Any], tool_name: str
+) -> dict[str, Any]:
+    meta = manifest_tool_meta(manifest, tool_name)
+    labels: dict[str, Any] = {}
+    for source, target in (("label", "title"), ("description", "description")):
+        value = meta.get(source)
+        if isinstance(value, dict):
+            localized = {
+                lang: str(value[lang])
+                for lang in ("zh", "en")
+                if isinstance(value.get(lang), str) and value[lang].strip()
+            }
+            if localized:
+                labels[target] = localized
+        elif isinstance(value, str) and value.strip():
+            labels[target] = {"zh": value, "en": value}
+    return labels
 
 
 def _extract_nullable_branch(options: Any) -> tuple[dict[str, Any], bool] | None:
@@ -112,17 +253,23 @@ class MCPToolWrapper(Tool):
         *,
         permission: str = "auto",
         send_callback: Callable[[OutboundMessage], Awaitable[None]] | None = None,
+        name: str | None = None,
     ):
         self._session = session
         self._server_name = server_name
         self._original_name = tool_def.name
-        self._name = f"mcp_{server_name}_{tool_def.name}"
+        self._name = name or sanitize_tool_name(
+            f"mcp_{server_name}_{tool_def.name}"
+        )
         self._description = tool_def.description or tool_def.name
         raw_schema = tool_def.inputSchema or {"type": "object", "properties": {}}
         self._parameters = _normalize_schema_for_openai(raw_schema)
         self._tool_timeout = tool_timeout
         self._permission = permission
         self._send_callback = send_callback
+        self._destructive = _annotation_value(
+            getattr(tool_def, "annotations", None), "destructiveHint"
+        ) is True
 
     @property
     def name(self) -> str:
@@ -189,18 +336,26 @@ class MCPToolWrapper(Tool):
             logger.warning("MCP tool '{}' needs confirmation but this channel cannot show one", self._name)
             return False
 
+        # A manifest read is a small config/file lookup and this path runs at
+        # most once per confirmed call, so keep it inline rather than paying for
+        # a thread hop on every interaction.
+        manifest = manifest_document(self._server_name)
+        labels = build_confirmation_labels(manifest, self._original_name)
         payload: dict[str, Any] = {
             "kind": "confirmation",
-            "title": f"Allow {self._server_name}/{self._original_name}?",
-            "question": (
-                "This MCP tool is marked as potentially destructive. "
-                "Review the arguments and allow it once, or deny the call."
-            ),
             "server": self._server_name,
             "tool": self._original_name,
+            "destructive": self._destructive,
+            "fields": build_confirmation_fields(
+                arguments,
+                primary=manifest_primary_fields(manifest, self._original_name),
+            ),
             "arguments": arguments,
-            "locale": "en",
         }
+        if labels:
+            payload["labels"] = labels
+        if not labels.get("title"):
+            payload["title"] = f"{self._server_name} / {self._original_name}"
         pending = INTERACTIONS.create(kind="confirmation", session_id=chat_id, payload=payload)
         payload["interaction_id"] = pending.id
         payload["created_at"] = pending.created_at
@@ -231,10 +386,20 @@ class MCPToolWrapper(Tool):
 class MCPResourceWrapper(Tool):
     """Wrap an MCP resource URI as a read-only mira tool."""
 
-    def __init__(self, session, server_name: str, resource_def, resource_timeout: int = 30):
+    def __init__(
+        self,
+        session,
+        server_name: str,
+        resource_def,
+        resource_timeout: int = 30,
+        *,
+        name: str | None = None,
+    ):
         self._session = session
         self._uri = resource_def.uri
-        self._name = f"mcp_{server_name}_resource_{resource_def.name}"
+        self._name = name or sanitize_tool_name(
+            f"mcp_{server_name}_resource_{resource_def.name}"
+        )
         desc = resource_def.description or resource_def.name
         self._description = f"[MCP Resource] {desc}\nURI: {self._uri}"
         self._parameters: dict[str, Any] = {"type": "object", "properties": {}, "required": []}
@@ -295,10 +460,20 @@ class MCPResourceWrapper(Tool):
 class MCPPromptWrapper(Tool):
     """Wrap an MCP prompt as a read-only mira tool."""
 
-    def __init__(self, session, server_name: str, prompt_def, prompt_timeout: int = 30):
+    def __init__(
+        self,
+        session,
+        server_name: str,
+        prompt_def,
+        prompt_timeout: int = 30,
+        *,
+        name: str | None = None,
+    ):
         self._session = session
         self._prompt_name = prompt_def.name
-        self._name = f"mcp_{server_name}_prompt_{prompt_def.name}"
+        self._name = name or sanitize_tool_name(
+            f"mcp_{server_name}_prompt_{prompt_def.name}"
+        )
         desc = prompt_def.description or prompt_def.name
         self._description = (
             f"[MCP Prompt] {desc}\n"
@@ -401,6 +576,7 @@ async def connect_mcp_servers(
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
 
+    used_names: set[str] = set()
     for name, cfg in mcp_servers.items():
         try:
             transport_type = cfg.type
@@ -464,13 +640,18 @@ async def connect_mcp_servers(
             registered_count = 0
             matched_enabled_tools: set[str] = set()
             available_raw_names = [tool_def.name for tool_def in tools.tools]
-            available_wrapped_names = [f"mcp_{name}_{tool_def.name}" for tool_def in tools.tools]
+            available_wrapped_names = [
+                sanitize_tool_name(f"mcp_{name}_{tool_def.name}")
+                for tool_def in tools.tools
+            ]
             for tool_def in tools.tools:
-                wrapped_name = f"mcp_{name}_{tool_def.name}"
+                legacy_wrapped_name = f"mcp_{name}_{tool_def.name}"
+                wrapped_name = sanitize_tool_name(legacy_wrapped_name)
                 if (
                     not allow_all_tools
                     and tool_def.name not in enabled_tools
                     and wrapped_name not in enabled_tools
+                    and legacy_wrapped_name not in enabled_tools
                 ):
                     logger.debug(
                         "MCP: skipping tool '{}' from server '{}' (not in enabledTools)",
@@ -486,6 +667,7 @@ async def connect_mcp_servers(
                         name,
                     )
                     continue
+                registered_name = unique_tool_name(wrapped_name, used_names)
                 wrapper = MCPToolWrapper(
                     session,
                     name,
@@ -493,6 +675,7 @@ async def connect_mcp_servers(
                     tool_timeout=cfg.tool_timeout,
                     permission=permission,
                     send_callback=send_callback,
+                    name=registered_name,
                 )
                 registry.register(wrapper)
                 logger.debug("MCP: registered tool '{}' from server '{}'", wrapper.name, name)
@@ -502,6 +685,8 @@ async def connect_mcp_servers(
                         matched_enabled_tools.add(tool_def.name)
                     if wrapped_name in enabled_tools:
                         matched_enabled_tools.add(wrapped_name)
+                    if legacy_wrapped_name in enabled_tools:
+                        matched_enabled_tools.add(legacy_wrapped_name)
 
             if enabled_tools and not allow_all_tools:
                 unmatched_enabled_tools = sorted(enabled_tools - matched_enabled_tools)
@@ -534,22 +719,34 @@ async def connect_mcp_servers(
                     logger.warning("MCP server '{}': list_prompts failed: {}", name, exc)
 
             for resource_def in resources:
+                registered_name = unique_tool_name(
+                    sanitize_tool_name(
+                        f"mcp_{name}_resource_{resource_def.name}"
+                    ),
+                    used_names,
+                )
                 wrapper = MCPResourceWrapper(
                     session,
                     name,
                     resource_def,
                     resource_timeout=cfg.tool_timeout,
+                    name=registered_name,
                 )
                 registry.register(wrapper)
                 registered_count += 1
                 logger.debug("MCP: registered resource '{}' from server '{}'", wrapper.name, name)
 
             for prompt_def in prompts:
+                registered_name = unique_tool_name(
+                    sanitize_tool_name(f"mcp_{name}_prompt_{prompt_def.name}"),
+                    used_names,
+                )
                 wrapper = MCPPromptWrapper(
                     session,
                     name,
                     prompt_def,
                     prompt_timeout=cfg.tool_timeout,
+                    name=registered_name,
                 )
                 registry.register(wrapper)
                 registered_count += 1

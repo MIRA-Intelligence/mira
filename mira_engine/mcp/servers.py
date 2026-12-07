@@ -24,13 +24,13 @@ from loguru import logger
 BUNDLED_SERVERS: tuple[dict[str, str], ...] = (
     {
         "name": "segmentation",
-        "title": "Segmentation",
+        "title": "TotalSegmentator",
         "description": (
-            "TotalSegmentator for this machine: install or remove the tool environment, browse "
-            "tasks and classes, segment a single image, and prepare a clinical folder into units "
-            "so a whole cohort can run with progress, cancel and resume."
+            "TotalSegmentator MCP for medical image segmentation: install or remove the tool "
+            "environment, browse tasks and classes, and let the agent segment one image or a "
+            "whole cohort from chat."
         ),
-        "install": "mira-engine mcp install segmentation",
+        "install": "mira mcp install segmentation",
     },
 )
 
@@ -114,11 +114,33 @@ _STATUS_PROVIDERS: dict[str, Callable[..., dict[str, Any]]] = {
 }
 
 
-def list_servers(*, refresh: bool = False) -> list[dict[str, Any]]:
+def _manifest_page_metadata(name: str) -> dict[str, Any]:
+    """Localized title/description from an optional ``mira.ui.json``."""
+    try:
+        manifest = ui_manifest(name).get("manifest") or {}
+    except Exception:
+        return {}
+    if not isinstance(manifest, dict):
+        return {}
+    metadata: dict[str, Any] = {}
+    for key in ("title", "description"):
+        value = manifest.get(key)
+        if isinstance(value, dict):
+            localized = {
+                lang: str(value[lang]) for lang in ("zh", "en") if value.get(lang)
+            }
+            if localized:
+                metadata[f"{key}_i18n"] = localized
+    return metadata
+
+
+def list_servers(*, refresh: bool = False, status: bool = True) -> list[dict[str, Any]]:
     """Every known server with its registration and readiness.
 
     ``refresh`` forces the environment scan (the 600 s cache otherwise), which is
-    what the config page wants right after an install finishes.
+    what the config page wants right after an install finishes. ``status=False``
+    skips those capability probes entirely: the config page uses it for a fast
+    first paint and fills the chips in with a second request.
     """
     from mira_engine.config.loader import load_config
 
@@ -129,17 +151,28 @@ def list_servers(*, refresh: bool = False) -> list[dict[str, Any]]:
         name = spec["name"]
         bundled_names.add(name)
         entry = _config_entry(name)
+        metadata = _manifest_page_metadata(name)
         provider = _STATUS_PROVIDERS.get(name)
-        status = provider(refresh) if provider else {}
-        available = bool(status.get("available"))
+        status_data = provider(refresh) if provider and status else {}
+        available = bool(status_data.get("available"))
         servers.append(
             {
                 **spec,
+                "title": (metadata.get("title_i18n") or {}).get("en") or spec["title"],
+                "description": (
+                    (metadata.get("description_i18n") or {}).get("en")
+                    or spec["description"]
+                ),
+                **metadata,
                 "bundled": True,
                 "registered": entry is not None,
                 "entry": entry,
+                "available": available,
                 "ready": entry is not None and available,
-                **status,
+                # The probe was deliberately skipped: render the card now and
+                # let the follow-up request replace this with real status.
+                "status_pending": bool(provider) and not status,
+                **status_data,
             }
         )
 
@@ -149,14 +182,25 @@ def list_servers(*, refresh: bool = False) -> list[dict[str, Any]]:
         if name in bundled_names:
             continue
         entry = configured[name]
+        entry_data = (
+            entry.model_dump(by_alias=True)
+            if hasattr(entry, "model_dump")
+            else dict(entry)
+        )
+        metadata = _manifest_page_metadata(name)
         servers.append(
             {
                 "name": name,
-                "title": name,
-                "description": "User-configured MCP server",
+                "title": (metadata.get("title_i18n") or {}).get("en") or name,
+                "description": (
+                    (metadata.get("description_i18n") or {}).get("en")
+                    or entry_data.get("description")
+                    or "User-configured MCP server"
+                ),
+                **metadata,
                 "bundled": False,
                 "registered": True,
-                "entry": entry.model_dump(by_alias=True) if hasattr(entry, "model_dump") else dict(entry),
+                "entry": entry_data,
                 "ready": True,
                 "available": True,
             }
@@ -183,6 +227,10 @@ def _entry_for(
     force: bool,
     env_overrides: dict[str, str] | None = None,
     tool_timeout: int | None = None,
+    permission: str | None = None,
+    permission_overrides: dict[str, str] | None = None,
+    enabled_tools: list[str] | None = None,
+    manifest: Any = None,
 ) -> dict[str, Any]:
     from mira_mcps.segmentation import environment
 
@@ -210,12 +258,28 @@ def _entry_for(
             env[key] = value
     if env_overrides:
         env = {**env, **{key: value for key, value in env_overrides.items() if value}}
+    # Re-registering (an install, a backend switch) must not silently wipe the
+    # policies the user set on the config page.
+    existing = _config_entry(name) or {}
     entry = MCPServerConfig(
         type="stdio",
+        description=str(existing.get("description") or ""),
         command=command,
         args=args,
         env=env,
         tool_timeout=int(tool_timeout) if tool_timeout else timeout,
+        permission=permission or existing.get("permission") or "auto",
+        permission_overrides=(
+            permission_overrides
+            if permission_overrides is not None
+            else dict(existing.get("permissionOverrides") or {})
+        ),
+        enabled_tools=(
+            enabled_tools
+            if enabled_tools is not None
+            else list(existing.get("enabledTools") or ["*"])
+        ),
+        manifest=manifest if manifest is not None else existing.get("manifest"),
     )
     return {"entry": entry.model_dump(), "server": entry}
 
@@ -226,6 +290,10 @@ def register(
     force: bool = False,
     env_overrides: dict[str, str] | None = None,
     tool_timeout: int | None = None,
+    permission: str | None = None,
+    permission_overrides: dict[str, str] | None = None,
+    enabled_tools: list[str] | None = None,
+    manifest: Any = None,
 ) -> dict[str, Any]:
     """Write a known server's entry into the engine config (idempotent).
 
@@ -240,7 +308,16 @@ def register(
 
     config = load_config()
     servers = dict(getattr(config.tools, "mcp_servers", {}) or {})
-    if name in servers and not force and not env_overrides and not tool_timeout:
+    if (
+        name in servers
+        and not force
+        and not env_overrides
+        and not tool_timeout
+        and permission is None
+        and permission_overrides is None
+        and enabled_tools is None
+        and manifest is None
+    ):
         return {
             "name": name,
             "changed": False,
@@ -248,7 +325,16 @@ def register(
             "config_path": str(config_path()),
         }
 
-    payload = _entry_for(name, force=force, env_overrides=env_overrides, tool_timeout=tool_timeout)
+    payload = _entry_for(
+        name,
+        force=force,
+        env_overrides=env_overrides,
+        tool_timeout=tool_timeout,
+        permission=permission,
+        permission_overrides=permission_overrides,
+        enabled_tools=enabled_tools,
+        manifest=manifest,
+    )
     servers[name] = payload["server"]
     config.tools.mcp_servers = servers
     save_config(config)
@@ -349,7 +435,7 @@ def _validated_entry(payload: dict[str, Any]) -> Any:
     from mira_engine.config.schema import MCPServerConfig
 
     allowed = {
-        "type", "command", "args", "env", "url", "headers", "tool_timeout", "enabled_tools",
+        "type", "description", "command", "args", "env", "url", "headers", "tool_timeout", "enabled_tools",
         "permission", "permission_overrides", "manifest",
         "toolTimeout", "enabledTools", "permissionOverrides",
     }
@@ -400,7 +486,18 @@ def update_server(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     if _bundled_spec(name) is not None:
         env = payload.get("env") if isinstance(payload.get("env"), dict) else None
         timeout = payload.get("tool_timeout", payload.get("toolTimeout"))
-        return register(name, force=True, env_overrides=env, tool_timeout=int(timeout) if timeout else None)
+        overrides = payload.get("permission_overrides", payload.get("permissionOverrides"))
+        enabled = payload.get("enabled_tools", payload.get("enabledTools"))
+        return register(
+            name,
+            force=True,
+            env_overrides=env,
+            tool_timeout=int(timeout) if timeout else None,
+            permission=payload.get("permission"),
+            permission_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            enabled_tools=list(enabled) if isinstance(enabled, list) else None,
+            manifest=payload.get("manifest"),
+        )
 
     config = load_config()
     servers = dict(getattr(config.tools, "mcp_servers", {}) or {})

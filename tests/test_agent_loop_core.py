@@ -68,6 +68,31 @@ class _SlowEchoTool(_EchoTool):
         return f"value={value}"
 
 
+class _CountingAskUserTool(Tool):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "ask_user"
+
+    @property
+    def description(self) -> str:
+        return "ask one question"
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {"questions": {"type": "array"}},
+            "required": ["questions"],
+        }
+
+    async def execute(self, questions: list[dict[str, Any]], **kwargs: Any) -> str:
+        self.calls += 1
+        return f"answered {questions[0]['question']}"
+
+
 class _RuntimeStub:
     def __init__(self, responses: list[LLMResponse], stream_deltas: list[str] | None = None):
         self._responses = list(responses)
@@ -387,6 +412,46 @@ async def test_run_agent_loop_tool_call_and_finish(tmp_path: Path) -> None:
     assert any(item[0] == "working" for item in progress)
     assert any(item[1] for item in progress)
     assert any(m.get("role") == "tool" for m in messages)
+
+
+async def test_run_agent_loop_blocks_a_second_interactive_tool_in_one_batch(
+    tmp_path: Path,
+) -> None:
+    loop = _make_loop(tmp_path)
+    ask_user = _CountingAskUserTool()
+    loop.tools.register(ask_user)
+    runtime = _RuntimeStub(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="call-1",
+                        name="ask_user",
+                        arguments={"questions": [{"question": "First?"}]},
+                    ),
+                    ToolCallRequest(
+                        id="call-2",
+                        name="ask_user",
+                        arguments={"questions": [{"question": "Second?"}]},
+                    ),
+                ],
+            ),
+            LLMResponse(content="final answer"),
+        ]
+    )
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "hi"}],
+        model_runtime=runtime,
+    )
+
+    assert final == "final answer"
+    assert tools_used == ["ask_user", "ask_user"]
+    assert ask_user.calls == 1
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert tool_messages[0]["content"] == "answered First?"
+    assert "Only one interactive tool call is allowed per assistant turn" in tool_messages[1]["content"]
 
 
 async def test_run_agent_loop_streams_when_routed_runtime_is_active(tmp_path: Path) -> None:
@@ -727,6 +792,8 @@ def test_real_loop_initialization_registers_default_tools(tmp_path: Path) -> Non
         "message",
         "spawn",
     }.issubset(names)
+    assert {"ask_user", "present_mcp_form"}.issubset(names)
+    assert "open_segmentation_wizard" not in names
 
 
 async def test_connect_and_close_mcp_paths(monkeypatch, tmp_path: Path) -> None:

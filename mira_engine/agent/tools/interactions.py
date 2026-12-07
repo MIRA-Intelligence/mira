@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.agent.tools.base import Tool
@@ -26,8 +27,11 @@ def _json(value: Any) -> str:
 def _normalize_questions(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list) or not raw:
         raise ValueError("questions must be a non-empty array")
-    if len(raw) > 5:
-        raise ValueError("ask at most 5 questions at once")
+    if len(raw) > 1:
+        raise ValueError(
+            "ask one meaningful question per call; after the answer, call ask_user "
+            "again only if a follow-up is still needed"
+        )
 
     questions: list[dict[str, Any]] = []
     used_ids: set[str] = set()
@@ -101,8 +105,35 @@ def _normalize_answer_payload(response: Any) -> dict[str, Any]:
     return {"answers": {"value": response}}
 
 
+def _normalize_attachments(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    attachments: list[dict[str, str]] = []
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("type") or "image").strip().lower() != "image":
+            continue
+        url = str(item.get("url") or item.get("uri") or "").strip()
+        if not url:
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme:
+            if parsed.scheme not in {"http", "https", "blob"}:
+                continue
+        elif not url.startswith("/"):
+            continue
+        normalized: dict[str, str] = {"type": "image", "url": url[:4000]}
+        for key in ("alt", "caption"):
+            value = str(item.get(key) or "").strip()
+            if value:
+                normalized[key] = value[:500]
+        attachments.append(normalized)
+    return attachments
+
+
 class AskUserTool(Tool):
-    """Ask 1-3 free-form or multiple-choice questions in the current chat."""
+    """Ask one free-form or multiple-choice question in the current chat."""
 
     def __init__(self, send_callback: SendCallback | None = None) -> None:
         self._send_callback = send_callback
@@ -120,11 +151,22 @@ class AskUserTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Ask the user a small set of questions and wait for their answer in the UI. "
-            "Use it only when the answer materially changes what you do next: one to three "
-            "short questions, natural-language wording, and options that are understandable "
-            "without seeing the underlying API. Do not use it for facts you can find yourself. "
-            "The user may always type a custom answer, so keep an escape hatch."
+            "Ask exactly one question and wait for the user's answer in the UI. "
+            "Use it only when the answer materially changes what you do next. Ask one "
+            "short question at a time with natural-language wording and options that are "
+            "understandable without seeing the underlying API. After the answer, ask a "
+            "follow-up only if the next choice still depends on it; never batch unrelated "
+            "questions. Do not use it for facts you can find yourself. The user may always "
+            "type a custom answer, so keep an escape hatch. Use this for open-ended "
+            "questions too (kind='text'); never end a turn with a prose question when you "
+            "need the answer to continue. Before finishing, if any part of your answer "
+            "depends on a preference or assumption you cannot verify, ask one question "
+            "with this tool instead of stating the assumption and stopping. If the user "
+            "asks for directions/options and says they will choose or add their own goal, "
+            "put the options in context_markdown and call this tool once with "
+            "allow_custom=true instead of listing them in prose. Keep context_markdown "
+            "specific to this question and do not repeat inventories already shown "
+            "earlier in the conversation; never put raw HTML or long JSON blobs in it."
         )
 
     @property
@@ -135,8 +177,11 @@ class AskUserTool(Tool):
                 "questions": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 5,
-                    "description": "Questions to show as an inline bullet/choice card.",
+                    "maxItems": 1,
+                    "description": (
+                        "Exactly one question. Ask a follow-up in a new call only after the "
+                        "answer shows it is still needed."
+                    ),
                     "items": {
                         "type": "object",
                         "properties": {
@@ -178,6 +223,28 @@ class AskUserTool(Tool):
                     "type": "string",
                     "description": "One sentence explaining why you are asking.",
                 },
+                "context_markdown": {
+                    "type": "string",
+                    "description": (
+                        "Optional Markdown shown above the questions: discovered files, subject lists, "
+                        "plan summaries or small GFM tables. HTML is not rendered."
+                    ),
+                },
+                "attachments": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["image"]},
+                            "url": {"type": "string"},
+                            "alt": {"type": "string"},
+                            "caption": {"type": "string"},
+                        },
+                        "required": ["url"],
+                    },
+                    "description": "Optional image previews, using an HTTP(S), blob or engine-relative URL.",
+                },
                 "locale": {
                     "type": "string",
                     "enum": ["zh", "en"],
@@ -197,6 +264,8 @@ class AskUserTool(Tool):
         self,
         questions: list[dict[str, Any]],
         context: str | None = None,
+        context_markdown: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
         locale: str | None = None,
         timeout_seconds: int | None = None,
         **kwargs: Any,
@@ -218,6 +287,11 @@ class AskUserTool(Tool):
         }
         if context:
             payload["context"] = str(context).strip()[:1000]
+        if context_markdown:
+            payload["context_markdown"] = str(context_markdown).strip()[:12000]
+        normalized_attachments = _normalize_attachments(attachments)
+        if normalized_attachments:
+            payload["attachments"] = normalized_attachments
 
         pending = INTERACTIONS.create(kind="question", session_id=self._chat_id, payload=payload)
         payload["interaction_id"] = pending.id
@@ -288,6 +362,28 @@ class PresentMcpFormTool(Tool):
                 },
                 "title": {"type": "string", "description": "Short human title for the form."},
                 "description": {"type": "string", "description": "Why this form matters."},
+                "context_markdown": {
+                    "type": "string",
+                    "description": (
+                        "Optional Markdown context shown above the form, such as a data inventory, "
+                        "recommended options or a compact plan. HTML is not rendered."
+                    ),
+                },
+                "attachments": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["image"]},
+                            "url": {"type": "string"},
+                            "alt": {"type": "string"},
+                            "caption": {"type": "string"},
+                        },
+                        "required": ["url"],
+                    },
+                    "description": "Optional image previews shown above the form.",
+                },
                 "locale": {"type": "string", "enum": ["zh", "en"]},
                 "timeout_seconds": {
                     "type": "integer",
@@ -306,6 +402,8 @@ class PresentMcpFormTool(Tool):
         schema_subset: list[str] | None = None,
         title: str | None = None,
         description: str | None = None,
+        context_markdown: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
         locale: str | None = None,
         timeout_seconds: int | None = None,
         **kwargs: Any,
@@ -353,6 +451,11 @@ class PresentMcpFormTool(Tool):
             payload["title"] = str(title).strip()[:200]
         if description:
             payload["description"] = str(description).strip()[:1000]
+        if context_markdown:
+            payload["context_markdown"] = str(context_markdown).strip()[:12000]
+        normalized_attachments = _normalize_attachments(attachments)
+        if normalized_attachments:
+            payload["attachments"] = normalized_attachments
 
         pending = INTERACTIONS.create(kind="mcp_form", session_id=self._chat_id, payload=payload)
         payload["interaction_id"] = pending.id

@@ -88,6 +88,66 @@ async def test_ask_user_normalizes_strings_and_custom_answers() -> None:
     assert result["answers"]["q1"] == "custom note"
 
 
+async def test_ask_user_rejects_batched_questions() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    tool = AskUserTool(send_callback=send)
+    tool.set_context("ui", "session-1")
+
+    result = await tool.execute(
+        questions=[{"question": "Which task?"}, {"question": "Which regions?"}]
+    )
+
+    assert result == (
+        "Error: ask one meaningful question per call; after the answer, call ask_user "
+        "again only if a follow-up is still needed"
+    )
+    assert sent == []
+
+
+async def test_ask_user_carries_markdown_context_and_image_previews() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    tool = AskUserTool(send_callback=send)
+    tool.set_context("ui", "session-1")
+    task = asyncio.create_task(
+        tool.execute(
+            questions=[{"question": "Which task?", "kind": "single", "options": ["MR", "CT"]}],
+            context_markdown="## Found 2 subjects\n\n| Subject | Scan |\n| --- | --- |",
+            attachments=[
+                {
+                    "type": "image",
+                    "url": "http://127.0.0.1:18790/preview.png",
+                    "alt": "Preview",
+                    "caption": "Inphase",
+                },
+                {"type": "image", "url": "file:///tmp/local.png", "alt": "Local"},
+            ],
+        )
+    )
+
+    frame = await _wait_for_frame(sent)
+    assert frame["context_markdown"].startswith("## Found 2 subjects")
+    assert frame["attachments"] == [
+        {
+            "type": "image",
+            "url": "http://127.0.0.1:18790/preview.png",
+            "alt": "Preview",
+            "caption": "Inphase",
+        }
+    ]
+    INTERACTIONS.resolve(frame["interaction_id"], {"answers": {"q1": "MR"}})
+
+    result = json.loads(await task)
+    assert result["answers"]["q1"] == "MR"
+
+
 async def test_non_ui_channels_do_not_hang() -> None:
     tool = AskUserTool(send_callback=AsyncMock())
     tool.set_context("telegram", "chat-1")
@@ -137,6 +197,8 @@ async def test_present_mcp_form_filters_schema_and_returns_arguments(
             tool="prepare",
             prefill={"input": "/data"},
             schema_subset=["input", "mode"],
+            context_markdown="**Found:** one study",
+            attachments=[{"type": "image", "url": "/api/preview.png", "alt": "Preview"}],
         )
     )
 
@@ -144,6 +206,8 @@ async def test_present_mcp_form_filters_schema_and_returns_arguments(
     assert frame["kind"] == "mcp_form"
     assert list(frame["schema"]["properties"]) == ["input", "mode"]
     assert frame["schema"]["required"] == ["input", "mode"]
+    assert frame["context_markdown"] == "**Found:** one study"
+    assert frame["attachments"][0]["url"] == "/api/preview.png"
     INTERACTIONS.resolve(
         frame["interaction_id"], {"arguments": {"input": "/data", "mode": "copy"}}
     )

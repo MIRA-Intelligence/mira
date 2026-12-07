@@ -101,7 +101,7 @@ README.md                      # 安装、uvx、mcpServers 配置片段
 - `pyproject.toml` 增加 `mira-mcps>=0.1.0,<0.2.0`，并用 `[tool.uv.sources]` 指向兄弟目录（发布 PyPI 后删除该覆盖）。
 - 删除 `mira_engine/mcp/segmentation/`；`mira_engine/mcp/servers.py` 只保留注册、状态、安装计划，并改为从 `mira_mcps.segmentation` 导入。
 - `server_command("segmentation")` → `python -m mira_mcps.segmentation`；frozen 分支保留引擎 CLI 转发。
-- 兼容旧配置：`mira-engine mcp segmentation` 仍然可用，内部转发到新包。
+- 兼容旧配置：`mira mcp segmentation` 仍然可用，内部转发到新包。
 - 注册时 `TOTALSEG_HOME_DIR` 指向**实际使用中的安装**（MIRA 管理时是 `~/.mira/tools/segmentation/home`），`run_env()` 也做了同样的兜底。
 - 把 shell 的代理变量（`HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`）带进 MCP 配置条目：stdio 子进程只拿到我们显式传入的 env，缺代理会导致模型权重下载失败（已实测）。
 - 权重缓存检测使用 `scan().weights.dir`（安装实际使用的 home），MIRA 托管安装会检查 `~/.mira/tools/segmentation/home/nnunet/results`；此前固定看 `~/.totalsegmentator`，导致同一任务每次 plan 都误报首次下载。
@@ -109,7 +109,7 @@ README.md                      # 安装、uvx、mcpServers 配置片段
 ### 3.3 Skill + MCP Prompt + recommend_task
 
 - 新 skill：`mira_engine/skills/builtin_skills/segmentation/SKILL.md`
-  - 环境检查 → 数据整理（`prepare_inputs` dry-run）→ 模态/部位（`recommend_task`）→ `plan_batch` → `open_segmentation_wizard`（桌面 UI 预填参数，向导内确认并提交）→ 轮询 → 结果；非 UI 渠道才直接 `submit_batch`；
+  - 环境检查 → 数据整理（`prepare_inputs` dry-run）→ 模态/部位（`recommend_task`）→ UI 内用 `ask_user` 逐个确认路径/任务/区域/输出/预览（一次一题，能推断的就不问）→ `plan_batch` → 对话内确认 → `submit_batch` → 轮询 → 结果；高级参数用 `present_mcp_form(schema_subset=...)`，MCP 页的完整向导只作为手动高级入口；
   - 明确禁止手写 TotalSegmentator 命令、禁止用 pip/conda 安装。
 - 服务器新增 MCP prompt `segmentation_workflow`，正文来自 `workflow.md`，支持 `input_path` / `body_part` 参数；MIRA 的 MCP 客户端会把它包装成 `mcp_segmentation_prompt_segmentation_workflow` 工具。
 - 新增工具 `recommend_task(input_path, body_part=None)`：预测 CT/MR、选择 `total` / `total_mr`、按部位匹配 `roi_subset` 候选类。
@@ -187,10 +187,16 @@ UI：
 ### 3.9 通用交互与 manifest（本次收尾）
 
 - `mira_engine/agent/interactions.py` 提供进程内 broker；`ask_user`、MCP 表单和确认卡都阻塞等待同一个 `POST /api/interactions/{id}/answer`。
+- `ask_user` 每次只接受 1 个问题：模型必须先问当前最有价值的一题，拿到回答后再决定是否追问；长数据清单只在第一张卡展示，后续用一行摘要，避免上下文膨胀。
+- 需要用户回答才能继续时，模型必须调用 `ask_user`（开放式问题用 `kind="text"`），不能用「长分析 + 结尾一句问题」的散文形式代替；同一轮 assistant 消息里出现多个交互工具调用时，后续调用会被 `base_loop` 拦截并返回错误。
+- 是否提问完全由模型根据提示词和工具契约决定：`base_loop` 不做关键词或正则匹配，也不会根据用户措辞强制追加提醒。结构性约束只保留「一次一题」和「同一批工具调用最多一个交互工具」。
 - `McpUiManifest` 让服务器自带 UI 元数据，但前端不写任何 server-specific 分支；服务器没有 manifest 时自动退化为 schema 表单。
+- 危险工具确认卡不再由引擎写死英文：引擎只发送结构化数据（`server`、`tool`、`destructive`、扁平的 `fields` 和可选的 manifest `labels`），标题、说明和按钮文案由 UI 按用户语言渲染；原始 `arguments` 只放在默认折叠的「原始参数」里，不直接铺在卡片上。
+- MCP 设置页的工具区从服务器实时拉取 `tools`（含 `annotations`），支持逐个勾选是否注册，并为每个工具单独选择 `auto / confirm / blocked`；未单独设置时跟随服务器策略，`destructiveHint: true` 显示为默认「需确认」。工具级策略写入 `permissionOverrides`，内置 segmentation 重新注册时也会保留。
+- 环境扫描（`environment.scan`）只在需要时重扫：页面打开走 10 分钟缓存（约 0.2 s）；安装刚结束（`finished_at` 180 s 内）才强制 `refresh=1`。扫描内部把磁盘占用统计与解释器/`import torch` 探测并行执行，并在解释器和 TotalSegmentator 版本未变时复用硬件探测结果，`refresh=1` 从约 8 s 降到约 1.5 s。
 - 分割向导的 `options/tasks/discover/plan/submit` 已经走 `POST /api/mcp/servers/segmentation/tools/{tool}/call`，分别对应 `workflow_options`、`task_classes`、`discover_inputs`、`plan_batch`、`submit_batch`。
 - 仍然保留的 `/api/segmentation/setup*` 是宿主机安装器，不是 MCP 工具调用；它负责创建/删除工具环境，和任何具体 server 的业务参数无关。
-- MCP 页精简为「名称 / transport / 注册与就绪 / 工具入口 / ⋯」；能力扫描、安装计划、环境变量和卸载收进「详情」。
+- MCP 页统一为「标题 / transport / 注册与就绪 / 详情 / ⋯」；任意服务器的「详情」展示通用概览、工具定义和连接信息，结构完全一致。TotalSegmentator 的后端内容（安装、卸载、进度、硬件、权重、license）放在「编辑」里的「托管后端」区块：它由引擎安装和启动，安装/卸载立即生效，不受「保存」影响。
 
 ---
 
@@ -283,7 +289,7 @@ output: ~/.mira/workspace/PRJ-0001/outputs/segmentation/seg-20261104-2043-totals
 ### P1：UI 端到端验收
 
 12. MCP 页：新增一个 stdio 服务器 → 测试连接 → 编辑 → 删除；内置 segmentation 安装/卸载/复制 JSON；
-13. 对话：用自然语言触发 segmentation skill（而不是直接点名工具），确认它先 dry-run `prepare_inputs`、再问部位、再 `plan_batch`，然后调用 `open_segmentation_wizard` 弹出预填向导，且不再自动 `submit_batch`；
+13. 对话：用自然语言触发 segmentation skill（而不是直接点名工具），确认它先 dry-run `prepare_inputs`、展示找到的路径和受试者，再用 `ask_user` 逐个询问任务/区域/输出/预览（一次一题，不把多个问题塞进同一张卡），`plan_batch` 后在对话内确认，最后才 `submit_batch`；确认参数卡位于消息流内部，不再遮挡历史消息；
 14. 确认浏览器远程访问（`172.29.12.233:5173`）在 CORS/鉴权/版本三处修复后稳定工作；如果仍有问题，抓 Network 里第一条失败请求的 URL 和状态码。
 
 ### P2：工程化收尾
@@ -315,7 +321,7 @@ output: ~/.mira/workspace/PRJ-0001/outputs/segmentation/seg-20261104-2043-totals
 |---|---|
 | `mira_engine/mcp/servers.py` | 内置服务器注册、通用 CRUD、连接测试 |
 | `mira_engine/channels/ui.py` | MCP HTTP 端点、setup/fs、鉴权与 CORS |
-| `mira_engine/cli/commands.py` | `mira-engine mcp ...` 转发到 mira-mcps |
+| `mira_engine/cli/commands.py` | `mira mcp ...` 转发到 mira-mcps |
 | `mira_engine/skills/builtin_skills/segmentation/SKILL.md` | AI 工作流 skill |
 | `mira_engine/templates/TOOLS.md` | 工具使用约束 |
 | `tests/mcp/` | HTTP 层、通用 MCP 页、skill 发现测试 |

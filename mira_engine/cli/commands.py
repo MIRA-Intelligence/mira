@@ -3216,7 +3216,7 @@ def mcp_setup(
             console.print(f"[yellow]{result['reason']}[/yellow]")
             return
         console.print(f"[green]✓[/green] Installer started (pid {result['state'].get('pid')}).")
-        console.print("Follow it with: [bold]mira-engine mcp setup --status[/bold]")
+        console.print("Follow it with: [bold]mira mcp setup --status[/bold]")
         return
 
     result = setup.create_managed_env(reuse_existing=reuse_existing)
@@ -3226,7 +3226,7 @@ def mcp_setup(
         raise typer.Exit(1)
     console.print(f"[green]✓[/green] Installed TotalSegmentator {result.get('version') or ''}")
     console.print(
-        "Register it with [bold]mira-engine mcp install segmentation[/bold] so the agent can use it."
+        "Register it with [bold]mira mcp install segmentation[/bold] so the agent can use it."
     )
 
 
@@ -3239,7 +3239,7 @@ def mcp_install(
     """Register the Segmentation MCP server in config.json so the agent can use it.
 
     Installing the TotalSegmentator tool environment is part of the same server:
-    `mira-engine mcp setup segmentation`.
+    `mira mcp setup segmentation`.
     """
     from mira_engine.mcp import servers
 

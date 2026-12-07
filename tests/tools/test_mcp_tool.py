@@ -13,7 +13,9 @@ from mira_engine.agent.tools.mcp import (
     MCPToolWrapper,
     connect_mcp_servers,
     resolve_permission,
+    sanitize_tool_name,
     set_mcp_turn_context,
+    unique_tool_name,
 )
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.interactions import INTERACTIONS
@@ -487,6 +489,32 @@ def test_resource_wrapper_properties() -> None:
     assert wrapper.read_only is True
 
 
+def test_resource_wrapper_sanitizes_provider_unsafe_names() -> None:
+    wrapper = MCPResourceWrapper(
+        None, "everything", _make_resource_def(name="architecture.md")
+    )
+    assert wrapper.name == "mcp_everything_resource_architecture_md"
+
+
+def test_prompt_wrapper_sanitizes_provider_unsafe_names() -> None:
+    wrapper = MCPPromptWrapper(None, "srv", _make_prompt_def(name="my.prompt"))
+    assert wrapper.name == "mcp_srv_prompt_my_prompt"
+
+
+def test_sanitize_tool_name_matches_provider_pattern_and_length() -> None:
+    name = sanitize_tool_name("mcp.server/resource:" + "x" * 100)
+    assert len(name) <= 64
+    assert name[0].isalnum() or name[0] in "_-"
+    assert all(char.isalnum() or char in "_-" for char in name)
+
+
+def test_unique_tool_name_suffixes_collisions() -> None:
+    used: set[str] = set()
+    assert unique_tool_name("mcp_a_b", used) == "mcp_a_b"
+    assert unique_tool_name("mcp_a_b", used) == "mcp_a_b_2"
+    assert unique_tool_name("mcp_a_b", used) == "mcp_a_b_3"
+
+
 @pytest.mark.asyncio
 async def test_resource_wrapper_execute_returns_text() -> None:
     async def read_resource(uri: str) -> object:
@@ -712,3 +740,33 @@ async def test_connect_registers_resources_and_prompts(
     assert "mcp_test_tool_a" in registry.tool_names
     assert "mcp_test_resource_res_b" in registry.tool_names
     assert "mcp_test_prompt_prompt_c" in registry.tool_names
+
+
+@pytest.mark.asyncio
+async def test_connect_sanitizes_unsafe_resource_prompt_and_tool_names(
+    fake_mcp_runtime: dict[str, object | None],
+) -> None:
+    fake_mcp_runtime["session"] = _make_fake_session_with_capabilities(
+        tool_names=["foo.bar"],
+        resource_names=["architecture.md", "startup.md", "architecture_md"],
+        prompt_names=["my.prompt"],
+    )
+    registry = ToolRegistry()
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    try:
+        await connect_mcp_servers(
+            {"test": MCPServerConfig(command="fake")},
+            registry,
+            stack,
+        )
+    finally:
+        await stack.aclose()
+
+    assert "mcp_test_foo_bar" in registry.tool_names
+    assert "mcp_test_resource_architecture_md" in registry.tool_names
+    assert "mcp_test_resource_startup_md" in registry.tool_names
+    assert "mcp_test_resource_architecture_md_2" in registry.tool_names
+    assert "mcp_test_prompt_my_prompt" in registry.tool_names
+    for name in registry.tool_names:
+        assert all(char.isalnum() or char in "_-" for char in name)

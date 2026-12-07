@@ -53,7 +53,6 @@ from mira_engine.agent.tools.filesystem import (
 )
 from mira_engine.agent.tools.message import MessageTool
 from mira_engine.agent.tools.plan import SetPlanTool
-from mira_engine.agent.tools.segmentation import OpenSegmentationWizardTool
 from mira_engine.agent.tools.interactions import AskUserTool, PresentMcpFormTool
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.search import GlobTool, GrepTool
@@ -81,6 +80,10 @@ if TYPE_CHECKING:
     from mira_engine.cron.service import CronService
 
 UNIFIED_SESSION_KEY = "unified:default"
+
+# Tools that block on a user response. A single assistant batch may invoke at
+# most one of them: the next question must be decided after seeing the answer.
+_INTERACTIVE_TOOL_NAMES = frozenset({"ask_user", "present_mcp_form"})
 
 # Whether the last _run_agent_loop in this task ended on text the model streamed.
 # Synthesized endings (iteration limit, stop guards, errors) are never streamed,
@@ -510,7 +513,6 @@ class BaseAgentLoop:
             self.tools.register(KnowledgeReadTool(self._knowledge_scope))
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
-        self.tools.register(OpenSegmentationWizardTool(send_callback=self.bus.publish_outbound))
         self.tools.register(AskUserTool(send_callback=self.bus.publish_outbound))
         self.tools.register(PresentMcpFormTool(send_callback=self.bus.publish_outbound))
         self.tools.register(WorkflowInteractionTool())
@@ -713,7 +715,6 @@ class BaseAgentLoop:
             "message",
             "spawn",
             "cron",
-            "open_segmentation_wizard",
             "ask_user",
             "present_mcp_form",
         ):
@@ -726,42 +727,6 @@ class BaseAgentLoop:
         if session_key and (exec_tool := self.tools.get("exec")):
             if hasattr(exec_tool, "set_session_context"):
                 exec_tool.set_session_context(session_key, message_id)
-
-    _SEGMENTATION_WIZARD_TOOLS = frozenset({
-        "mcp_segmentation_plan_batch",
-        "mcp_segmentation_submit_batch",
-    })
-
-    async def _route_segmentation_call(
-        self,
-        arguments: dict[str, Any] | None,
-        *,
-        wizard_opened: bool,
-    ) -> str | None:
-        """Send segmentation plans to the UI wizard on the UI channel.
-
-        The wizard is the confirmation surface: the agent drafts the options, the
-        user reviews and edits them, then starts the run from the panel. Returns
-        the tool result when the call was handled here, or ``None`` to execute the
-        MCP tool as usual (other channels, or the wizard is not installed).
-        """
-        wizard = self.tools.get("open_segmentation_wizard")
-        if wizard is None or getattr(wizard, "channel", "") != "ui":
-            return None
-        if wizard_opened:
-            return (
-                "The segmentation wizard is already open in the UI with this plan. "
-                "STOP this turn and let the user review, edit and start the run there."
-            )
-        args = arguments or {}
-        payload = {
-            "input": args.get("input") or args.get("path") or "",
-            "project_dir": args.get("project_dir"),
-            "experiment": args.get("experiment"),
-            "options": args.get("options"),
-            "max_parallel": args.get("max_parallel"),
-        }
-        return await wizard.execute(**{k: v for k, v in payload.items() if v is not None})
 
     @staticmethod
     def _strip_think(text: str | None) -> str | None:
@@ -947,7 +912,6 @@ class BaseAgentLoop:
         active_route = None
         loop_tokens_used = 0
         hook = getattr(self, "_hook", None)
-        segmentation_wizard_opened = False
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
 
@@ -1130,9 +1094,34 @@ class BaseAgentLoop:
                 if hook:
                     await hook.before_execute_tools(hook_ctx)
 
+                interactive_used: str | None = None
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
                     logger.info("Tool call: {} (arguments omitted)", tool_call.name)
+                    if tool_call.name in _INTERACTIVE_TOOL_NAMES and interactive_used is not None:
+                        result = (
+                            f"Error: '{tool_call.name}' was not executed because "
+                            f"'{interactive_used}' already ran in this batch. Only one "
+                            "interactive tool call is allowed per assistant turn. Wait for "
+                            "the user's answer, then ask the next question in a new turn."
+                        )
+                        logger.warning(
+                            "Blocked second interactive tool call in one batch: {}",
+                            tool_call.name,
+                        )
+                        emit_event(
+                            "tool.blocked",
+                            tool=tool_call.name,
+                            reason="interactive_batch",
+                        )
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                        hook_ctx.tool_results.append(result)
+                        hook_ctx.tool_events.append(
+                            {"name": tool_call.name, "status": "blocked", "detail": result}
+                        )
+                        continue
                     tool_started = time.monotonic()
                     emit_event("tool.started", tool=tool_call.name)
                     if audit_hook:
@@ -1149,17 +1138,9 @@ class BaseAgentLoop:
                         manager = getattr(self, "subagents", None)
                         scope = manager.skill_audit_scope(audit_hook) if manager is not None else nullcontext()
                         with scope:
-                            if tool_call.name in self._SEGMENTATION_WIZARD_TOOLS:
-                                result = await self._route_segmentation_call(
-                                    tool_call.arguments,
-                                    wizard_opened=segmentation_wizard_opened,
-                                )
-                                if result is not None:
-                                    segmentation_wizard_opened = True
-                            else:
-                                result = None
-                            if result is None:
-                                result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            if tool_call.name in _INTERACTIVE_TOOL_NAMES:
+                                interactive_used = tool_call.name
                     except asyncio.CancelledError:
                         # /stop and shutdown cancel tools; they are not tool failures.
                         emit_event("tool.cancelled", tool=tool_call.name)

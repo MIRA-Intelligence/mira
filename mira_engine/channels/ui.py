@@ -4569,14 +4569,25 @@ class UiChannel(BaseChannel):
 
         ``?refresh=1`` rescans the environment, so "backend ready" flips as soon as
         an install finishes instead of waiting out the 600 s cache.
+
+        ``?status=0`` skips capability probes: the config page fetches this first
+        so every card paints immediately, then asks again for the real status.
         """
         from mira_engine.mcp import servers as mcp_servers
 
         refresh = (request.query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
+        status = (request.query.get("status") or "").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
         # Opening the page is also when a config written by an older build gets
         # its now-redundant entries folded away.
         await asyncio.to_thread(mcp_servers.migrate_legacy_servers)
-        servers = await asyncio.to_thread(mcp_servers.list_servers, refresh=refresh)
+        servers = await asyncio.to_thread(
+            mcp_servers.list_servers, refresh=refresh, status=status
+        )
         return web.json_response({"servers": servers})
 
     async def _handle_mcp_server_register(self, request: web.Request) -> web.Response:

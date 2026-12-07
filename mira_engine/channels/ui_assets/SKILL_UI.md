@@ -237,6 +237,13 @@ Always write the **full** JSON (not a patch).
   ask about values you can infer from the project or the user's message.
 - For several structured MCP parameters, call `present_mcp_form` so the UI can
   render the real schema; use `prefill` for known values.
+- Prefer one compact `ask_user` card for the few decisions that change the
+  outcome, and reserve `present_mcp_form(schema_subset=...)` for advanced
+  fields. Summarize discovered inputs before asking, so the user can verify the
+  path and subject list in the same conversation.
+- Use `context_markdown` for short Markdown tables/lists and `attachments` for
+  image previews. Previews must use HTTP(S), blob or engine-relative URLs; never
+  send raw HTML, base64 or local filesystem paths.
 - A server may provide `mira.ui.json` labels, primary fields and recommendations.
   They are presentation hints only — always call the tool with real parameters.
 - `permission: "auto"` runs immediately, `"confirm"` asks first, and `"blocked"`

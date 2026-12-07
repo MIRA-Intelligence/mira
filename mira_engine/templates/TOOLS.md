@@ -72,11 +72,38 @@ bg(action="wait", job_id="bg-1a2b3c4d", timeout=600)   # keep waiting
 
 - Any configured server is callable through `mcp_<server>_<tool>`. Start with a
   read-only tool or `list_tools`; never assume a server has a particular tool.
-- Use `ask_user` for choices the user must make. Prefer 2–5 concrete options plus
-  a free-text answer; ask only when the result cannot be inferred and the choice
-  materially changes the next action. Keep the question in the user's language.
+- Use `ask_user` whenever you need an answer from the user to continue,
+  including open-ended questions ("what is your goal?") via `kind: "text"` or
+  plausible options plus `allow_custom`. Ask exactly one question per call, with
+  2–5 concrete options when they exist; ask only when the result cannot be
+  inferred and the choice materially changes the next action. After the answer,
+  ask a follow-up only if it is still needed. Keep the question in the user's
+  language.
+- Never end a turn with a prose question that you need answered to continue.
+  If the user says they are undecided or asks you to help choose, ask the single
+  most important question before presenting a full plan. Put supporting
+  analysis in `context_markdown` instead of writing a long message and then
+  asking "what do you want?" in plain text. Only purely rhetorical questions may
+  stay in prose.
+- Before finishing a UI turn, check for unresolved decisions: a user
+  preference, an ambiguous interpretation, or an assumption that changes what
+  you will do next. If one exists, call `ask_user` with one question and
+  concrete options instead of stating the assumption and stopping.
+- When the user asks for directions/options and says they will choose or add
+  their own goal, put the options in `context_markdown` and call `ask_user` once
+  with `allow_custom: true`. Do not list the options in prose and stop.
+- Keep interaction context small. Show a compact data inventory once, then use a
+  one-line summary in later questions instead of repeating it. Do not ask for
+  facts you already discovered or can safely default.
+- Never emit more than one `ask_user` / `present_mcp_form` call in the same
+  assistant turn. Wait for the answer; the extra call is rejected so the next
+  question can be chosen from that answer.
 - Use `present_mcp_form` for multi-field MCP arguments. It reads the live tool
   schema, supports `prefill` and `schema_subset`, and returns the user's values.
+- Both tools accept optional `context_markdown` and `attachments`. Put short data
+  inventories or plan summaries in Markdown (GFM tables are supported), and use
+  image attachments only for previews served by an HTTP(S), blob or engine
+  relative URL. Never pass raw HTML, base64 blobs or local filesystem paths.
 - Permission policy: `auto` runs immediately, `confirm` shows a confirmation card,
   and `blocked` tools are hidden from the agent. Servers can set `permission` and
   per-tool `permissionOverrides`; `destructiveHint: true` defaults to `confirm`.
@@ -104,15 +131,31 @@ bg(action="wait", job_id="bg-1a2b3c4d", timeout=600)   # keep waiting
 - Pick the task from the image, not from habit: `recommend_task(input, body_part)`
   predicts CT/MR, chooses `total` / `total_mr`, and returns matching
   `roi_subset` classes; `list_tasks` / `task_classes` show the full catalogue.
-- `plan_batch` → **in the desktop UI call `open_segmentation_wizard` with the
-  same input/options instead of `submit_batch`**, and set `locale` to the
-  language the user wrote in (`zh`/`en`) so the inline card explains each task
-  and region in that language → the user confirms the path, task, regions,
-  output format and preview image there, previews the plan and starts the run.
-  Do not submit the same batch yourself after opening it; STOP the turn.
-  Only on non-UI channels (CLI, Telegram) or when the user explicitly says to
-  skip the wizard: show the plan in chat, wait for confirmation, then
-  `submit_batch` → poll `run_status` → `run_results`.
+- In the desktop UI, keep the choices inside the conversation:
+  1. Call `discover_inputs` / `workflow_options` and summarize what was found
+     (resolved path, subject count, skipped items, modality, recommended task).
+  2. Ask the user one decision at a time with `ask_user`: the data path first
+     only if it is ambiguous, then task, regions, and finally output/preview.
+     Each call contains exactly one question; after each answer decide whether
+     the next question is still needed, and skip anything already inferred from
+     the request, `discover_inputs`, or a saved default. Use natural wording in
+     the user's language, put real English values in each option's `value`
+     (for example `total_mr`, `roi_subset`, `ml`, `preview`), and show the data
+     inventory once rather than in every card. Do not write the full
+     recommendation and then ask an open-ended question in prose; put the
+     analysis in `context_markdown` and ask the decision in the card.
+  3. Use `present_mcp_form` with `schema_subset` and `prefill` only for advanced
+     parameters the user asks to edit. Do not dump the whole MCP schema into the
+     chat.
+  4. Call `plan_batch` with the chosen options, then show a concise plan summary
+     in chat (subjects, task, classes, output path, estimate, cached weights)
+     and ask the user to confirm, modify or cancel. Only after confirmation call
+     `submit_batch` → poll `run_status` → `run_results`.
+  The full segmentation wizard is an optional manual entry from the MCP page;
+  do not make it the default flow and do not call `open_segmentation_wizard`.
+- Saved advanced preferences can be reused, but task and regions must be
+  confirmed for each new batch because they depend on the scan and on what the
+  user wants to measure.
   `segment_image` is the one-subject version of the same queue.
 - A task's weights download on its **first** run and look like a stall;
   `environment_status` says which tasks are cached. Results live in
