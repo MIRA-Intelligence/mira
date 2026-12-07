@@ -19,6 +19,7 @@ from mira_engine.agent.tools.mcp import (
 from mira_engine.config import loader
 from mira_engine.config.schema import MCPServerConfig
 from mira_engine.security import host_policy
+from mira_engine.mcp_hub.catalog import startup_timeout
 
 
 def _connection(name: str) -> MCPServerConfig:
@@ -148,9 +149,10 @@ async def _listed(session):
 
 
 async def list_tools(
-    name: str, *, timeout: float = 60.0, include_disabled: bool = False
+    name: str, *, timeout: float | None = None, include_disabled: bool = False
 ) -> dict[str, Any]:
     cfg = _connection(name)
+    timeout = startup_timeout(cfg, 60.0) if timeout is None else timeout
     started = time.monotonic()
     try:
         async with asyncio.timeout(timeout), AsyncExitStack() as stack:

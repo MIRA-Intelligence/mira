@@ -425,13 +425,26 @@ class PresentMcpFormTool(Tool):
         definition = wrapper.definition
         schema = definition.inputSchema or {"type": "object", "properties": {}}
         properties = schema.get("properties") if isinstance(schema, dict) else None
+        visible_prefill = prefill if isinstance(prefill, dict) else {}
+        hidden_prefill: dict[str, Any] = {}
+        visible_fields: dict[str, Any] | None = None
         if isinstance(schema_subset, list) and schema_subset and isinstance(properties, dict):
-            wanted = [str(name) for name in schema_subset if str(name) in properties]
+            visible_fields = {
+                name: properties[name] for name in schema_subset
+                if isinstance(name, str) and name in properties
+            }
+            hidden_prefill = {
+                name: value for name, value in visible_prefill.items()
+                if name in properties and name not in visible_fields
+            }
+            visible_prefill = {
+                name: value for name, value in visible_prefill.items() if name in visible_fields
+            }
             schema = {
                 **schema,
-                "properties": {name: properties[name] for name in wanted},
+                "properties": visible_fields,
                 "required": [
-                    name for name in schema.get("required", []) if name in wanted
+                    name for name in schema.get("required", []) if name in visible_fields
                 ],
             }
 
@@ -441,7 +454,7 @@ class PresentMcpFormTool(Tool):
             "server": server,
             "tool": tool,
             "schema": schema,
-            "prefill": prefill if isinstance(prefill, dict) else {},
+            "prefill": visible_prefill,
             "annotations": definition.annotations.model_dump(exclude_none=True) if definition.annotations else {},
             "locale": locale if locale in ("zh", "en") else "zh",
         }
@@ -483,6 +496,10 @@ class PresentMcpFormTool(Tool):
         arguments = answer.get("arguments") if isinstance(answer, dict) else None
         if not isinstance(arguments, dict):
             return "Error: the form returned no arguments. Ask the user again if needed."
+        if visible_fields is not None:
+            arguments = hidden_prefill | {
+                name: value for name, value in arguments.items() if name in visible_fields
+            }
         return _json(
             {
                 "status": "submitted",

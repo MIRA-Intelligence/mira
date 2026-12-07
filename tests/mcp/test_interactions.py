@@ -159,26 +159,42 @@ async def test_non_ui_channels_do_not_hang() -> None:
     assert result.startswith("Error: interactive questions are only available")
 
 
-async def test_present_mcp_form_filters_schema_and_returns_arguments(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("answer", [
+    pytest.param({"arguments": {"mode": "copy"}}, id="visible-fields-only"),
+    pytest.param(
+        {"arguments": {"input": "/other", "mode": "copy", "unknown": "extra"}},
+        id="hidden-fields-cannot-be-overridden",
+    ),
+    pytest.param({"cancelled": True, "arguments": {"mode": "copy"}}, id="cancelled"),
+])
+async def test_present_mcp_form_filters_schema_and_returns_arguments(answer: dict) -> None:
     sent = []
 
     async def send(message) -> None:
         sent.append(message)
 
     registry = ToolRegistry()
-    registry.register(MCPToolWrapper(None, "echo", McpTool(name="prepare", annotations=ToolAnnotations(readOnlyHint=True),
-        inputSchema={"type": "object", "properties": {"input": {"type": "string"}, "mode": {"enum": ["link", "copy"]},
-            "verbose": {"type": "boolean"}}, "required": ["input", "mode"]})))
+    registry.register(MCPToolWrapper(None, "echo", McpTool(
+        name="prepare",
+        annotations=ToolAnnotations(readOnlyHint=True),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "input": {"type": "string"},
+                "mode": {"enum": ["link", "copy"]},
+                "verbose": {"type": "boolean"},
+            },
+            "required": ["input", "mode"],
+        },
+    )))
     tool = PresentMcpFormTool(registry, send_callback=send)
     tool.set_context("ui", "session-1")
     task = asyncio.create_task(
         tool.execute(
             server="echo",
             tool="prepare",
-            prefill={"input": "/data"},
-            schema_subset=["input", "mode"],
+            prefill={"input": "/data", "mode": "link", "verbose": True, "stale": False},
+            schema_subset=["mode", "verbose"],
             context_markdown="**Found:** one study",
             attachments=[{"type": "image", "url": "/api/preview.png", "alt": "Preview"}],
         )
@@ -186,15 +202,18 @@ async def test_present_mcp_form_filters_schema_and_returns_arguments(
 
     frame = await _wait_for_frame(sent)
     assert frame["kind"] == "mcp_form"
-    assert list(frame["schema"]["properties"]) == ["input", "mode"]
-    assert frame["schema"]["required"] == ["input", "mode"]
+    assert list(frame["schema"]["properties"]) == ["mode", "verbose"]
+    assert frame["schema"]["required"] == ["mode"]
+    assert frame["prefill"] == {"mode": "link", "verbose": True}
     assert frame["context_markdown"] == "**Found:** one study"
     assert frame["attachments"][0]["url"] == "/api/preview.png"
-    INTERACTIONS.resolve(
-        frame["interaction_id"], {"arguments": {"input": "/data", "mode": "copy"}}
-    )
+    assert INTERACTIONS.resolve(frame["interaction_id"], answer)
 
-    result = json.loads(await task)
+    response = await task
+    if answer.get("cancelled"):
+        assert response == "The user cancelled the form. Do not call the MCP tool."
+        return
+    result = json.loads(response)
     assert result["mcp_tool"] == "mcp_echo_prepare"
     assert result["arguments"] == {"input": "/data", "mode": "copy"}
 

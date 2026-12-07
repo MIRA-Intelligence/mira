@@ -46,11 +46,13 @@ async def test_installed_stdio_server_uses_cwd_and_policy(hub, tmp_path, monkeyp
     assert (await hub.post(url + "/tools/echo/call", json={"confirmed": True})).status == 403
     assert (await hub.patch(url, json={"enabled": False})).status == 200
     assert (await hub.get(url + "/tools")).status == 403
+    assert (await hub.post(url + "/test")).status == 403
     assert (await hub.post(url + "/tools/add/call", json=args)).status == 403
     monkeypatch.setattr(
         host_policy, "load_host_policy", lambda: type("Policy", (), {"mcp_disabled": True})()
     )
     assert (await hub.get(url + "/manifest")).status == 403
+    assert (await hub.post("/api/mcp/servers/other/test")).status == 403
 
 
 @pytest.mark.parametrize(

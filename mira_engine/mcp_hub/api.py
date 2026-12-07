@@ -32,7 +32,7 @@ from mira_engine.security import host_policy
 from mira_engine.mcp_hub import tools as generic
 
 from . import bundle
-from .catalog import build_server_config, catalog_entry, catalog_payload
+from .catalog import build_server_config, catalog_entry, catalog_payload, startup_timeout
 
 AuditFn = Callable[[str, dict[str, Any]], None]
 ConfigUpdatedFn = Callable[[Config], Awaitable[None]]
@@ -310,12 +310,16 @@ class McpHttpApi:
 
     async def test(self, request: web.Request) -> web.Response:
         """Start the server on its own, list what it offers, then stop it again."""
+        if (locked := self._policy_error()) is not None:
+            return locked
         name = request.match_info["name"]
         config = config_loader.load_config(config_loader.get_config_path().expanduser().resolve())
         cfg = config.tools.mcp_servers.get(name)
         if cfg is None:
             return _error(f"no MCP server named '{name}'", 404)
-        result = await probe_server(cfg, timeout=TEST_TIMEOUT_S)
+        if not cfg.enabled:
+            return _error(f"MCP server '{name}' is disabled", 403)
+        result = await probe_server(cfg, timeout=startup_timeout(cfg, TEST_TIMEOUT_S))
         self._audit("api_mcp_server_tested", {"name": name, "ok": result["ok"]})
         return web.json_response(result)
 
