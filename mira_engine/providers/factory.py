@@ -190,4 +190,5 @@ def _make_provider(
         default_model=resolved_model,
         extra_headers=provider_config.extra_headers if provider_config else None,
         provider_name=provider_name,
+        proxy=resolve_provider_proxy(config),
     )

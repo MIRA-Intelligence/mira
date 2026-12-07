@@ -355,7 +355,7 @@ class OpenAICompatProvider(LLMProvider):
         # Only sent when reasoning_effort is explicitly configured so that
         # the provider default is preserved otherwise.
         if spec and reasoning_effort is not None:
-            thinking_enabled = reasoning_effort.lower() != "minimal"
+            thinking_enabled = reasoning_effort.lower() not in {"none", "minimal"}
             extra: dict[str, Any] | None = None
             if spec.name == "dashscope":
                 extra = {"enable_thinking": thinking_enabled}
@@ -486,9 +486,10 @@ class OpenAICompatProvider(LLMProvider):
         if temperature is not None and self._supports_temperature(model_name, reasoning_effort):
             body["temperature"] = temperature
 
-        if reasoning_effort and reasoning_effort.lower() != "none":
+        if reasoning_effort:
             body["reasoning"] = {"effort": reasoning_effort}
-            body["include"] = ["reasoning.encrypted_content"]
+            if reasoning_effort != "none":
+                body["include"] = ["reasoning.encrypted_content"]
 
         if tools:
             body["tools"] = convert_tools(tools)

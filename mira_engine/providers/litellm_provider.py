@@ -6,6 +6,7 @@ import os
 import secrets
 import string
 from collections.abc import Awaitable, Callable
+from functools import cached_property
 from typing import Any
 
 import json_repair
@@ -13,6 +14,7 @@ import litellm
 from litellm import acompletion
 from loguru import logger
 
+from mira_engine.providers.anthropic_provider import AnthropicProvider
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.registry import find_by_model, find_gateway, model_overrides_for
 from mira_engine.providers.usage import extract_usage
@@ -51,10 +53,13 @@ class LiteLLMProvider(LLMProvider):
         default_model: str = "anthropic/claude-opus-4-5",
         extra_headers: dict[str, str] | None = None,
         provider_name: str | None = None,
+        proxy: str | None = None,
     ):
         super().__init__(api_key, api_base)
         self.default_model = default_model
         self.extra_headers = extra_headers or {}
+        self._provider_name = provider_name
+        self._proxy = proxy
 
         # Detect gateway / local deployment.
         # provider_name (from config key) is the primary signal;
@@ -72,6 +77,15 @@ class LiteLLMProvider(LLMProvider):
         litellm.suppress_debug_info = True
         # Drop unsupported parameters for providers (e.g., gpt-5 rejects some params)
         litellm.drop_params = True
+
+    @cached_property
+    def _anthropic(self) -> AnthropicProvider:
+        # LiteLLM drops or remaps effort using its bundled model table. For an
+        # explicit Anthropic effort, send the Messages API parameter verbatim.
+        return AnthropicProvider(
+            api_key=self.api_key, api_base=self.api_base, default_model=self.default_model,
+            extra_headers=self.extra_headers, proxy=self._proxy,
+        )
 
     def _setup_env(self, api_key: str, api_base: str | None, model: str) -> None:
         """Set environment variables based on detected provider."""
@@ -341,6 +355,8 @@ class LiteLLMProvider(LLMProvider):
         Returns:
             LLMResponse with content and/or tool calls.
         """
+        if self._provider_name == "anthropic" and reasoning_effort:
+            return await self._anthropic.chat(messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice)
         kwargs = self._build_request_kwargs(
             messages, tools, tool_choice, model, max_tokens, temperature, reasoning_effort,
         )
@@ -373,6 +389,10 @@ class LiteLLMProvider(LLMProvider):
         reasoning fields behave the same on both paths. If the stream cannot be
         opened, the blocking ``chat()`` request is used instead.
         """
+        if self._provider_name == "anthropic" and reasoning_effort:
+            return await self._anthropic.chat_stream(
+                messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice, on_content_delta,
+            )
         kwargs = self._build_request_kwargs(
             messages, tools, tool_choice, model, max_tokens, temperature, reasoning_effort,
         )

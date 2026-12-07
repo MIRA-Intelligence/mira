@@ -13,6 +13,8 @@ from typing import Any
 import json_repair
 
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+from mira_engine.providers.reasoning import reasoning_options
+from mira_engine.providers.registry import model_overrides_for
 
 _ALNUM = string.ascii_letters + string.digits
 
@@ -34,18 +36,21 @@ class AnthropicProvider(LLMProvider):
         api_base: str | None = None,
         default_model: str = "claude-sonnet-4-20250514",
         extra_headers: dict[str, str] | None = None,
+        proxy: str | None = None,
     ):
         super().__init__(api_key, api_base)
         self.default_model = default_model
         self.extra_headers = extra_headers or {}
 
-        from anthropic import AsyncAnthropic
+        from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
         client_kw: dict[str, Any] = {}
         if api_key:
             client_kw["api_key"] = api_key
         if api_base:
-            client_kw["base_url"] = api_base
+            client_kw["base_url"] = api_base.rstrip("/").removesuffix("/v1/messages").removesuffix("/v1")
+        # A cross-origin redirect must never forward the x-api-key header.
+        client_kw["http_client"] = DefaultAsyncHttpxClient(follow_redirects=False, proxy=proxy)
         if extra_headers:
             client_kw["default_headers"] = extra_headers
         # Keep retries centralized in LLMProvider._run_with_retry to avoid retry amplification.
@@ -122,7 +127,7 @@ class AnthropicProvider(LLMProvider):
         self, messages: list[dict[str, Any]],
     ) -> tuple[str | list[dict[str, Any]], list[dict[str, Any]]]:
         """Return ``(system, anthropic_messages)``."""
-        system: str | list[dict[str, Any]] = ""
+        system: list[dict[str, Any]] = []
         raw: list[dict[str, Any]] = []
 
         for msg in messages:
@@ -130,7 +135,10 @@ class AnthropicProvider(LLMProvider):
             content = msg.get("content")
 
             if role == "system":
-                system = content if isinstance(content, (str, list)) else str(content or "")
+                if isinstance(content, list):
+                    system.extend(content)
+                elif content:
+                    system.append({"type": "text", "text": str(content)})
                 continue
 
             if role == "tool":
@@ -179,12 +187,8 @@ class AnthropicProvider(LLMProvider):
         content = msg.get("content")
 
         for tb in msg.get("thinking_blocks") or []:
-            if isinstance(tb, dict) and tb.get("type") == "thinking":
-                blocks.append({
-                    "type": "thinking",
-                    "thinking": tb.get("thinking", ""),
-                    "signature": tb.get("signature", ""),
-                })
+            if isinstance(tb, dict) and tb.get("type") in {"thinking", "redacted_thinking"}:
+                blocks.append(tb.copy())
 
         if isinstance(content, str) and content:
             blocks.append({"type": "text", "text": content})
@@ -292,14 +296,14 @@ class AnthropicProvider(LLMProvider):
         tool_choice: str | dict[str, Any] | None,
         thinking_enabled: bool = False,
     ) -> dict[str, Any] | None:
+        if tool_choice == "none":
+            return {"type": "none"}
         if thinking_enabled:
             return {"type": "auto"}
         if tool_choice is None or tool_choice == "auto":
             return {"type": "auto"}
         if tool_choice == "required":
             return {"type": "any"}
-        if tool_choice == "none":
-            return None
         if isinstance(tool_choice, dict):
             name = tool_choice.get("function", {}).get("name")
             if name:
@@ -380,13 +384,19 @@ class AnthropicProvider(LLMProvider):
         if system:
             kwargs["system"] = system
 
-        if reasoning_effort == "adaptive":
+        if reasoning_effort and reasoning_effort in reasoning_options("anthropic", model or self.default_model, self.api_base):
+            kwargs["output_config"] = {"effort": reasoning_effort}
+            # On 4.6-4.8, thinking is opt-in; version 5 uses it by default.
+            if model_name.startswith(("claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8")):
+                kwargs["thinking"] = {"type": "adaptive"}
+        elif reasoning_effort == "adaptive":
             # Adaptive thinking: model decides when and how much to think
             # Supported on claude-sonnet-4-6 and claude-opus-4-6.
             # Also auto-enables interleaved thinking between tool calls.
             kwargs["thinking"] = {"type": "adaptive"}
             kwargs["temperature"] = 1.0
         elif thinking_enabled:
+            # Legacy direct users on models without an effort setting use a thinking budget.
             budget_map = {"low": 1024, "medium": 4096, "high": max(8192, max_tokens)}
             budget = budget_map.get(reasoning_effort.lower(), 4096)
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
@@ -394,6 +404,9 @@ class AnthropicProvider(LLMProvider):
             kwargs["temperature"] = 1.0
         elif temperature is not None:
             kwargs["temperature"] = temperature
+
+        self._apply_param_overrides(kwargs, model_overrides_for(f"anthropic/{model_name}"))
+        kwargs.pop("reasoning_effort", None)  # This API uses output_config.effort.
 
         if anthropic_tools:
             kwargs["tools"] = anthropic_tools
@@ -432,6 +445,9 @@ class AnthropicProvider(LLMProvider):
                     "signature": getattr(block, "signature", ""),
                 })
 
+            elif block.type == "redacted_thinking":
+                thinking_blocks.append({"type": "redacted_thinking", "data": block.data})
+
         stop_map = {"tool_use": "tool_calls", "end_turn": "stop", "max_tokens": "length"}
         finish_reason = stop_map.get(response.stop_reason or "", response.stop_reason or "stop")
 
@@ -459,6 +475,7 @@ class AnthropicProvider(LLMProvider):
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             usage=usage,
+            reasoning_content="".join(b.get("thinking", "") for b in thinking_blocks) or None,
             thinking_blocks=thinking_blocks or None,
         )
 
