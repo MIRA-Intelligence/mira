@@ -44,6 +44,7 @@ from mira_engine.cli.remote import remote_app
 from mira_engine.cli.workflow import workflow_app
 from mira_engine.config.paths import get_workspace_path
 from mira_engine.config.schema import Config
+from mira_engine.mesh.cli import mesh_app
 from mira_engine.providers.factory import make_provider, make_role_provider
 from mira_engine.providers.oauth_state import ensure_oauth_state_dirs_for_runtime
 from mira_engine.utils.helpers import sync_workspace_templates
@@ -55,6 +56,7 @@ app = typer.Typer(
 )
 app.add_typer(workflow_app, name="workflow")
 app.add_typer(remote_app, name="remote")
+app.add_typer(mesh_app, name="mesh")
 
 console = Console()
 EXIT_COMMANDS = {"exit", "quit", "/exit", "/quit", ":q"}
@@ -1443,12 +1445,14 @@ def gateway(
     cron_store_path = _workspace_cron_store(config)
     cron = CronService(cron_store_path)
 
+    from mira_engine.mesh.runtime import MeshRuntime
     from mira_engine.security import egress, outbound, vault
 
     outbound.configure(config.tools.outbound)
     egress.configure(config)
     vault.configure(config.vault)
     vault.ensure_default_root()
+    mesh_runtime = MeshRuntime(config)
     # Create agent with cron service
     agent = AgentLoop(
         bus=bus,
@@ -1474,6 +1478,7 @@ def gateway(
         model_candidates=config.agents.defaults.default_model_candidates,
         role_provider_factory=lambda role: _make_gateway_role_provider(config, role),
         auto_max_rounds=config.agents.defaults.auto_max_rounds,
+        mesh_runtime=mesh_runtime,
     )
 
     # Dream folds the history into long-term memory on a fixed schedule.
@@ -1657,6 +1662,9 @@ def gateway(
         if ui_channel is not None and hasattr(ui_channel, "restrict_to_workspace"):
             ui_channel.restrict_to_workspace = next_config.tools.restrict_to_workspace
 
+        if next_config.mesh != config.mesh or next_workspace != config.workspace_path:
+            await mesh_runtime.reconfigure(next_config)
+
         config = next_config
         provider = next_provider
         provider_factory = next_provider_factory
@@ -1669,6 +1677,7 @@ def gateway(
         config,
         bus,
         on_ui_runtime_config_updated=on_ui_runtime_config_updated,
+        mesh_runtime=mesh_runtime,
     )
 
     if channels.enabled_channels:
@@ -1695,6 +1704,7 @@ def gateway(
         main: asyncio.Future | None = None
         stop_wait = asyncio.create_task(stop_requested.wait())
         try:
+            await mesh_runtime.start()
             await cron.start()
             await heartbeat.start()
             main = asyncio.gather(agent.run(), channels.start_all())
@@ -1712,6 +1722,7 @@ def gateway(
             deadline = loop.time() + max(1.0, shutdown.timeout_s - 2.0)
             # Stop accepting connections and close WebSockets first, so no new work arrives.
             await run_bounded("channels", channels.stop_all(), deadline)
+            await run_bounded("mesh", mesh_runtime.stop(), deadline)
             heartbeat.stop()
             cron.stop()
             agent.stop()

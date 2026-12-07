@@ -65,6 +65,7 @@ _NETWORK_MODES = {"full", "none", "proxy"}
 _OUTBOUND_KEYS = {"mode", "allowed_hosts"}
 _OUTBOUND_MODES = {"confirm", "strict"}
 _VAULT_KEYS = {"allowed_roots"}
+_MESH_KEYS = {"enabled", "allow_inbound_tools", "allow_vault_access"}
 
 # Config paths (by alias, as written in config.json) the policy can enforce.
 RESTRICT_PATH = ("tools", "restrictToWorkspace")
@@ -72,6 +73,10 @@ EXEC_ENABLE_PATH = ("tools", "exec", "enable")
 SANDBOX_PATH = ("tools", "exec", "sandbox")
 SANDBOX_NETWORK_PATH = ("tools", "exec", "sandboxNetwork")
 MCP_SERVERS_PATH = ("tools", "mcpServers")
+MESH_ENABLED_PATH = ("mesh", "enabled")
+MESH_HUB_ENABLED_PATH = ("mesh", "hub", "enabled")
+MESH_INBOUND_PATH = ("mesh", "allowInboundTools")
+MESH_VAULT_PATH = ("mesh", "allowVaultAccess")
 
 
 class HostPolicyError(Exception):
@@ -101,6 +106,9 @@ class HostPolicy:
     outbound_strict: bool = False
     outbound_allowed_hosts: tuple[str, ...] = ()
     vault_allowed_roots: tuple[str, ...] = ()
+    mesh_disabled: bool = False
+    mesh_inbound_disabled: bool = False
+    mesh_vault_disabled: bool = False
 
     @property
     def active(self) -> bool:
@@ -119,6 +127,13 @@ class HostPolicy:
             paths.append(SANDBOX_NETWORK_PATH)
         if self.mcp_disabled:
             paths.append(MCP_SERVERS_PATH)
+        if self.mesh_disabled:
+            paths.append(MESH_ENABLED_PATH)
+            paths.append(MESH_HUB_ENABLED_PATH)
+        if self.mesh_inbound_disabled:
+            paths.append(MESH_INBOUND_PATH)
+        if self.mesh_vault_disabled:
+            paths.append(MESH_VAULT_PATH)
         return [".".join(path) for path in paths]
 
     def summary(self) -> dict[str, Any]:
@@ -130,6 +145,9 @@ class HostPolicy:
             "plugin_install": not self.plugin_install_disabled,
             "outbound_strict": self.outbound_strict,
             "vault_allowed_roots": list(self.vault_allowed_roots),
+            "mesh_disabled": self.mesh_disabled,
+            "mesh_inbound_disabled": self.mesh_inbound_disabled,
+            "mesh_vault_disabled": self.mesh_vault_disabled,
         }
 
 
@@ -197,6 +215,17 @@ def _apply_layer(state: dict[str, Any], layer: dict[str, Any], where: str, path:
     if "allowed_roots" in vault:
         state["vault_allowed_roots"] = [*state["vault_allowed_roots"],
                                         *_paths(vault["allowed_roots"], "vault.allowed_roots", path)]
+    mesh = _check_section(layer.get("mesh", {}), _MESH_KEYS, f"{where}mesh", path)
+    if "enabled" in mesh:
+        state["mesh_enabled"] = _bool(mesh["enabled"], "mesh.enabled", path)
+    if "allow_inbound_tools" in mesh:
+        state["mesh_allow_inbound_tools"] = _bool(
+            mesh["allow_inbound_tools"], "mesh.allow_inbound_tools", path
+        )
+    if "allow_vault_access" in mesh:
+        state["mesh_allow_vault_access"] = _bool(
+            mesh["allow_vault_access"], "mesh.allow_vault_access", path
+        )
 
 
 def _user_groups() -> set[str]:
@@ -224,7 +253,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise HostPolicyError(f"{path}: {exc}") from None
-    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "vault", "groups"})
+    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "vault", "mesh", "groups"})
     _require(not unknown, path, f"unknown section(s): {', '.join(unknown)}")
     state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": [],
                              "sandbox_allowed_hosts": [], "vault_allowed_roots": []}
@@ -235,7 +264,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
     matched: list[str] = []
     for index, entry in enumerate(entries):
         _require(isinstance(entry, dict), path, f"groups[{index}] must be a table")
-        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "vault"})
+        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "vault", "mesh"})
         _require(not unknown, path, f"unknown key(s) in groups[{index}]: {', '.join(unknown)}")
         name = entry.get("name")
         _require(isinstance(name, str) and bool(name), path, f"groups[{index}].name must be a group name")
@@ -262,6 +291,9 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         outbound_strict=state.get("outbound_mode") == "strict",
         outbound_allowed_hosts=tuple(dict.fromkeys(state["outbound_allowed_hosts"])),
         vault_allowed_roots=tuple(dict.fromkeys(state["vault_allowed_roots"])),
+        mesh_disabled=state.get("mesh_enabled") is False,
+        mesh_inbound_disabled=state.get("mesh_allow_inbound_tools") is False,
+        mesh_vault_disabled=state.get("mesh_allow_vault_access") is False,
     )
 
 
@@ -338,6 +370,24 @@ def enforce(config: "Config", policy: HostPolicy | None = None) -> HostPolicy:
               lambda v: setattr(tools.exec, "sandbox_network", v))
     if policy.mcp_disabled:
         force(MCP_SERVERS_PATH, tools.mcp_servers, {}, lambda v: setattr(tools, "mcp_servers", v))
+    mesh = config.mesh
+    if policy.mesh_disabled:
+        force(MESH_ENABLED_PATH, mesh.enabled, False, lambda v: setattr(mesh, "enabled", v))
+        force(MESH_HUB_ENABLED_PATH, mesh.hub.enabled, False, lambda v: setattr(mesh.hub, "enabled", v))
+    if policy.mesh_inbound_disabled:
+        force(
+            MESH_INBOUND_PATH,
+            mesh.allow_inbound_tools,
+            False,
+            lambda v: setattr(mesh, "allow_inbound_tools", v),
+        )
+    if policy.mesh_vault_disabled:
+        force(
+            MESH_VAULT_PATH,
+            mesh.allow_vault_access,
+            False,
+            lambda v: setattr(mesh, "allow_vault_access", v),
+        )
     return policy
 
 
