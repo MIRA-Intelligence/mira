@@ -37,6 +37,7 @@ from loguru import logger
 from mira_engine import __version__
 from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.sandbox import sandbox_status
+from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
 from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
@@ -1173,6 +1174,7 @@ class UiChannel(BaseChannel):
         self._sockets: set[web.WebSocketResponse] = set()
         # Sockets whose client understands turn_started/turn_finished; older
         # clients would render them as empty messages.
+        self._interaction_sockets: set[web.WebSocketResponse] = set()
         self._turn_event_sockets: set[web.WebSocketResponse] = set()
         self._client_project_dirs: dict[str, Path | None] = {}
         # Accumulates streamed assistant text per session so the final turn can
@@ -1541,6 +1543,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_delete("/api/projects/{session_id}/skill-plugins/{plugin_id}", self._handle_skill_plugins_uninstall)
         self._workflow_api.add_routes(self._app)
         self._mcp_api.add_routes(self._app)
+        self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
         if _knowledge_config().enabled:
             self._knowledge_api.add_routes(self._app)
             self._app.router.add_get("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
@@ -1762,6 +1765,20 @@ class UiChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         metadata = msg.metadata or {}
+        if metadata.get("_user_interaction"):
+            # A blocking question/form from an agent tool. This is a control
+            # frame; the answer comes back over POST /api/interactions/{id}/answer.
+            ws = self._clients.get(msg.chat_id) if msg.chat_id else None
+            frame = metadata["_user_interaction"]
+            if ws in self._interaction_sockets and not ws.closed:
+                try:
+                    await ws.send_json({"type": "user_interaction", "session_id": msg.chat_id,
+                                        "content": "", "metadata": {"user_interaction": frame}})
+                    return
+                except ConnectionError:
+                    pass
+            INTERACTIONS.unavailable(frame["interaction_id"])
+            return
         if "_vault_matches" in metadata:
             # Only the currently bound local window gets these names. Do not add
             # them to session history, workflow activity, audit details or model input.
@@ -2258,6 +2275,8 @@ class UiChannel(BaseChannel):
         await ws.prepare(request)
         emit_event("websocket.connected", connection_id=connection_id)
         self._sockets.add(ws)
+        if request.query.get("interactions") == "1":
+            self._interaction_sockets.add(ws)
         if request.query.get("turn_events") == "1":
             self._turn_event_sockets.add(ws)
 
@@ -2869,6 +2888,12 @@ class UiChannel(BaseChannel):
                         session_key=f"ui:{session_id}", project_dir=project_dir_path
                     ):
                         await ws.send_json({"type": "session_private", "session_id": session_id, "content": ""})
+                    for pending in INTERACTIONS.pending_for_session(session_id):
+                        if ws in self._interaction_sockets:
+                            await ws.send_json({"type": "user_interaction", "session_id": session_id,
+                                                "content": "", "metadata": {"user_interaction": pending.payload}})
+                        else:
+                            INTERACTIONS.unavailable(pending.id)
                     # A window opened while a turn waits for an answer gets the question too.
                     for frame in outbound_broker.pending_frames(self.name, session_id):
                         await ws.send_json({"type": "outbound_confirm_request", "session_id": session_id,
@@ -2884,6 +2909,11 @@ class UiChannel(BaseChannel):
             # Runs on errors too, so a crashed loop cannot leave a stale client bound.
             emit_event("websocket.disconnected", connection_id=connection_id, code=getattr(ws, "close_code", None))
             self._sockets.discard(ws)
+            self._interaction_sockets.discard(ws)
+            for bound_session, client in self._clients.items():
+                if client is ws:
+                    for pending in INTERACTIONS.pending_for_session(bound_session):
+                        INTERACTIONS.unavailable(pending.id)
             self._turn_event_sockets.discard(ws)
             if session_id and self._clients.get(session_id) is ws:
                 del self._clients[session_id]
@@ -3559,6 +3589,21 @@ class UiChannel(BaseChannel):
         )
         payload["project_location"] = self._project_location_payload()
         return web.json_response(payload)
+
+    async def _handle_interaction_answer(self, request: web.Request) -> web.Response:
+        """Resolve one pending ask_user / MCP form / confirmation."""
+        interaction_id = request.match_info.get("interaction_id", "").strip()
+        if not interaction_id:
+            return web.json_response({"error": "interaction_id is required"}, status=400)
+        body = await McpHttpApi._json(request)
+        if "response" not in body:
+            return web.json_response({"error": "response is required"}, status=400)
+        if not INTERACTIONS.resolve(interaction_id, body["response"]):
+            return web.json_response(
+                {"error": "interaction is not pending (expired or already answered)"},
+                status=404,
+            )
+        return web.json_response({"ok": True, "interaction_id": interaction_id})
 
     async def _apply_mcp_config(self, config: Config) -> None:
         """Hand an MCP server change to the live agent, like a settings save does."""
