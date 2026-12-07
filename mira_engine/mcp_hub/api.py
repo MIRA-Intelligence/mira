@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import secrets
 import shutil
@@ -28,6 +29,8 @@ from mira_engine.config.schema import Config, MCPServerConfig
 from mira_engine.runtime.python_env import PythonEnvError
 from mira_engine.security import host_policy
 
+from mira_engine.mcp_hub import tools as generic
+
 from . import bundle
 from .catalog import build_server_config, catalog_entry, catalog_payload
 
@@ -41,7 +44,7 @@ TEST_TIMEOUT_S = 120
 # A freshly installed bundle's first start also builds caches (fonts, numba, ...).
 BUNDLE_FIRST_START_TIMEOUT_S = 600
 # Fields a PATCH may change; everything else in the config is left as is.
-_EDITABLE = {"command", "args", "url", "tool_timeout", "enabled_tools"}
+_EDITABLE = {"command", "args", "url", "tool_timeout", "enabled_tools", "permission", "permission_overrides", "manifest", "description"}
 MAX_BUNDLE_UPLOAD_BYTES = 2 * 1024**3
 STAGING_MAX_AGE_S = 24 * 3600
 _KEPT_JOBS = 20
@@ -63,7 +66,11 @@ def _server_payload(name: str, cfg: MCPServerConfig, status: dict[str, Any] | No
         "name": name,
         "catalog_id": cfg.catalog_id,
         "icon": entry["icon"] if entry else "",
-        "description": entry["description"] if entry else None,
+        "description": ({"en": cfg.description, "zh": cfg.description}
+                        if cfg.description else (entry["description"] if entry else None)),
+        "custom_description": cfg.description,
+        "permission": cfg.permission,
+        "permission_overrides": dict(cfg.permission_overrides),
         "homepage": entry["homepage"] if entry else "",
         "enabled": cfg.enabled,
         "transport": mcp_transport(cfg) or "",
@@ -93,6 +100,9 @@ class McpHttpApi:
         self._tasks: set[asyncio.Task] = set()
 
     def add_routes(self, app: web.Application) -> None:
+        app.router.add_get("/api/mcp/servers/{name}/tools", self.list_tools)
+        app.router.add_get("/api/mcp/servers/{name}/manifest", self.manifest)
+        app.router.add_post("/api/mcp/servers/{name}/tools/{tool}/call", self.call_tool)
         app.router.add_get("/api/mcp", self.overview)
         app.router.add_post("/api/mcp/servers", self.install)
         app.router.add_patch("/api/mcp/servers/{name}", self.update)
@@ -160,6 +170,42 @@ class McpHttpApi:
         config = config_loader.load_config(config_loader.get_config_path().expanduser().resolve())
         return web.json_response(self._payload(config))
 
+    async def list_tools(self, request: web.Request) -> web.Response:
+        try:
+            result = await generic.list_tools(request.match_info["name"], include_disabled=request.query.get("include_disabled") == "1")
+        except PermissionError as exc:
+            return _error(str(exc), 403)
+        except ValueError as exc:
+            return _error(str(exc), 404)
+        return web.json_response(result, status=200 if result["ok"] else 502)
+
+    async def manifest(self, request: web.Request) -> web.Response:
+        try:
+            result = generic.ui_manifest(request.match_info["name"])
+        except PermissionError as exc:
+            return _error(str(exc), 403)
+        except ValueError as exc:
+            return _error(str(exc), 404)
+        return web.json_response(result, status=200 if result["ok"] else 400)
+
+    async def call_tool(self, request: web.Request) -> web.Response:
+        name, tool = request.match_info["name"], request.match_info["tool"]
+        body = await self._json(request)
+        args = body.get("arguments", {})
+        timeout = body.get("timeout")
+        if not isinstance(args, dict):
+            return _error("arguments must be an object", 400)
+        if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+            return _error("timeout must be a positive finite number", 400)
+        try:
+            result = await generic.call_tool(name, tool, args, timeout=timeout, confirmed=body.get("confirmed") is True)
+        except PermissionError as exc:
+            return _error(str(exc), 403)
+        except ValueError as exc:
+            return _error(str(exc), 404)
+        self._audit("api_mcp_tool_called", {"server": name, "tool": tool, "ok": result["ok"]})
+        return web.json_response(result, status=200 if result["ok"] else 502)
+
     async def install(self, request: web.Request) -> web.Response:
         """Install from the catalog (``catalog_id`` + ``inputs``) or a custom ``server`` config."""
         body = await self._json(request)
@@ -225,6 +271,8 @@ class McpHttpApi:
             if cfg is None:
                 raise KeyError(f"no MCP server named '{name}'")
             data = cfg.model_dump()
+            if "transport" in body:
+                data["type"] = body["transport"]
             if "enabled" in body:
                 data["enabled"] = bool(body["enabled"])
             for field in _EDITABLE & body.keys():

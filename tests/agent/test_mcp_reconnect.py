@@ -39,7 +39,7 @@ def _fake_connect(events: list[tuple[str, object]]):
         finally:
             events.append(("close", name, asyncio.current_task()))
 
-    async def connect(servers, tools, stack) -> None:
+    async def connect(servers, tools, stack, *, send_callback) -> None:
         for name in servers:
             await stack.enter_async_context(transport(name))
 

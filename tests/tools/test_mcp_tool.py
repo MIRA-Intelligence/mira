@@ -8,14 +8,19 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from mira_engine.agent.tools.mcp import (
+    MCPResourceWrapper,
     mcp_status_snapshot,
     reset_mcp_status,
-    MCPResourceWrapper,
     MCPPromptWrapper,
     MCPToolWrapper,
     connect_mcp_servers,
+    resolve_permission,
+    sanitize_tool_name,
+    set_mcp_turn_context,
+    unique_tool_name,
 )
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.config.schema import MCPServerConfig
 
 
@@ -118,6 +123,85 @@ def _make_wrapper(session: object, *, timeout: float = 0.1) -> MCPToolWrapper:
         inputSchema={"type": "object", "properties": {}},
     )
     return MCPToolWrapper(session, "test", tool_def, tool_timeout=timeout)
+
+
+def test_destructive_tools_default_to_confirm_and_overrides_win() -> None:
+    tool_def = SimpleNamespace(
+        name="delete",
+        description="delete",
+        inputSchema={"type": "object", "properties": {}},
+        annotations=SimpleNamespace(destructiveHint=True, readOnlyHint=False),
+    )
+    cfg = MCPServerConfig(command="fake")
+
+    assert resolve_permission("test", tool_def, cfg) == "confirm"
+    cfg.permission_overrides = {"delete": "auto"}
+    assert resolve_permission("test", tool_def, cfg) == "auto"
+    cfg.permission_overrides = {"mcp_test_delete": "blocked"}
+    assert resolve_permission("test", tool_def, cfg) == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_blocked_tool_is_not_called() -> None:
+    called = False
+
+    async def call_tool(_name: str, arguments: dict) -> object:
+        nonlocal called
+        called = True
+        return SimpleNamespace(content=[])
+
+    tool_def = SimpleNamespace(
+        name="demo",
+        description="demo",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    wrapper = MCPToolWrapper(
+        SimpleNamespace(call_tool=call_tool), "test", tool_def, permission="blocked"
+    )
+
+    result = await wrapper.execute()
+
+    assert "blocked by the server's permission policy" in result
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_confirm_policy_waits_for_the_ui_answer() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    async def call_tool(_name: str, arguments: dict) -> object:
+        assert arguments == {"value": 3}
+        return SimpleNamespace(content=[_FakeTextContent("done")])
+
+    tool_def = SimpleNamespace(
+        name="demo",
+        description="demo",
+        inputSchema={"type": "object", "properties": {}},
+    )
+    wrapper = MCPToolWrapper(
+        SimpleNamespace(call_tool=call_tool),
+        "test",
+        tool_def,
+        permission="confirm",
+        send_callback=send,
+    )
+    set_mcp_turn_context("ui", "chat-1")
+    task = asyncio.create_task(wrapper.execute(value=3))
+
+    for _ in range(100):
+        if sent:
+            break
+        await asyncio.sleep(0.01)
+    frame = sent[0].metadata["_user_interaction"]
+    assert frame["kind"] == "confirmation"
+    assert frame["server"] == "test"
+    assert frame["tool"] == "demo"
+    assert INTERACTIONS.resolve(frame["interaction_id"], {"approved": True})
+
+    assert await task == "done"
 
 
 def test_wrapper_preserves_non_nullable_unions() -> None:
@@ -410,6 +494,32 @@ def test_resource_wrapper_properties() -> None:
     assert wrapper.read_only is True
 
 
+def test_resource_wrapper_sanitizes_provider_unsafe_names() -> None:
+    wrapper = MCPResourceWrapper(
+        None, "everything", _make_resource_def(name="architecture.md")
+    )
+    assert wrapper.name == "mcp_everything_resource_architecture_md"
+
+
+def test_prompt_wrapper_sanitizes_provider_unsafe_names() -> None:
+    wrapper = MCPPromptWrapper(None, "srv", _make_prompt_def(name="my.prompt"))
+    assert wrapper.name == "mcp_srv_prompt_my_prompt"
+
+
+def test_sanitize_tool_name_matches_provider_pattern_and_length() -> None:
+    name = sanitize_tool_name("mcp.server/resource:" + "x" * 100)
+    assert len(name) <= 64
+    assert name[0].isalnum() or name[0] in "_-"
+    assert all(char.isalnum() or char in "_-" for char in name)
+
+
+def test_unique_tool_name_suffixes_collisions() -> None:
+    used: set[str] = set()
+    assert unique_tool_name("mcp_a_b", used) == "mcp_a_b"
+    assert unique_tool_name("mcp_a_b", used) == "mcp_a_b_2"
+    assert unique_tool_name("mcp_a_b", used) == "mcp_a_b_3"
+
+
 @pytest.mark.asyncio
 async def test_resource_wrapper_execute_returns_text() -> None:
     async def read_resource(uri: str) -> object:
@@ -635,6 +745,36 @@ async def test_connect_registers_resources_and_prompts(
     assert "mcp_test_tool_a" in registry.tool_names
     assert "mcp_test_resource_res_b" in registry.tool_names
     assert "mcp_test_prompt_prompt_c" in registry.tool_names
+
+
+@pytest.mark.asyncio
+async def test_connect_sanitizes_unsafe_resource_prompt_and_tool_names(
+    fake_mcp_runtime: dict[str, object | None],
+) -> None:
+    fake_mcp_runtime["session"] = _make_fake_session_with_capabilities(
+        tool_names=["foo.bar"],
+        resource_names=["architecture.md", "startup.md", "architecture_md"],
+        prompt_names=["my.prompt"],
+    )
+    registry = ToolRegistry()
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    try:
+        await connect_mcp_servers(
+            {"test": MCPServerConfig(command="fake")},
+            registry,
+            stack,
+        )
+    finally:
+        await stack.aclose()
+
+    assert "mcp_test_foo_bar" in registry.tool_names
+    assert "mcp_test_resource_architecture_md" in registry.tool_names
+    assert "mcp_test_resource_startup_md" in registry.tool_names
+    assert "mcp_test_resource_architecture_md_2" in registry.tool_names
+    assert "mcp_test_prompt_my_prompt" in registry.tool_names
+    for name in registry.tool_names:
+        assert all(char.isalnum() or char in "_-" for char in name)
 
 
 @pytest.mark.asyncio

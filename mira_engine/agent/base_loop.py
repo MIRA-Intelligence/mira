@@ -59,6 +59,7 @@ from mira_engine.agent.tools.filesystem import (
 )
 from mira_engine.agent.tools.message import MessageTool
 from mira_engine.agent.tools.plan import SetPlanTool
+from mira_engine.agent.tools.interactions import AskUserTool, PresentMcpFormTool
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
@@ -95,6 +96,10 @@ if TYPE_CHECKING:
     from mira_engine.cron.service import CronService
 
 UNIFIED_SESSION_KEY = "unified:default"
+
+# Tools that block on a user response. A single assistant batch may invoke at
+# most one of them: the next question must be decided after seeing the answer.
+_INTERACTIVE_TOOL_NAMES = frozenset({"ask_user", "present_mcp_form"})
 
 # Whether the last _run_agent_loop in this task ended on text the model streamed.
 # Synthesized endings (iteration limit, stop guards, errors) are never streamed,
@@ -549,6 +554,8 @@ class BaseAgentLoop:
         self.tools.register(VaultTool(self._show_vault_matches))
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
+        self.tools.register(AskUserTool(send_callback=self.bus.publish_outbound))
+        self.tools.register(PresentMcpFormTool(self.tools, send_callback=self.bus.publish_outbound))
         self.tools.register(WorkflowInteractionTool())
         self.tools.register(InitiationResearchResultTool())
         self.tools.register(WorkflowArtifactTool())
@@ -613,7 +620,7 @@ class BaseAgentLoop:
             try:
                 async with AsyncExitStack() as stack:
                     try:
-                        await connect_mcp_servers(servers, tools, stack)
+                        await connect_mcp_servers(servers, tools, stack, send_callback=self.bus.publish_outbound)
                     except Exception as exc:
                         ready.set_exception(exc)
                         return
@@ -774,6 +781,12 @@ class BaseAgentLoop:
         chat_dir: Path | None = None,
     ) -> None:
         """Update context for all tools that need routing info."""
+        from mira_engine.agent.interactions import interaction_workflow_run
+        from mira_engine.agent.tools.mcp import set_mcp_turn_context
+
+        interaction_workflow_run.set(workflow_run_id)
+
+        set_mcp_turn_context(channel, chat_id)
         if project_ref is not None:
             allowed_dir = project_ref.project_dir if self.restrict_to_workspace else None
             extra_allowed_dirs = self._skill_access_dirs_for_workspace(project_ref.project_dir)
@@ -798,7 +811,14 @@ class BaseAgentLoop:
                 if hasattr(exec_tool, "set_default_cwd"):
                     exec_tool.set_default_cwd(chat_dir)
 
-        for name in ("message", "spawn", "wait_subagents", "cron"):
+        for name in (
+            "message",
+            "spawn",
+            "wait_subagents",
+            "cron",
+            "ask_user",
+            "present_mcp_form",
+        ):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
@@ -1254,9 +1274,34 @@ class BaseAgentLoop:
                 if hook:
                     await hook.before_execute_tools(hook_ctx)
 
+                interactive_used: str | None = None
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
                     logger.info("Tool call: {} (arguments omitted)", tool_call.name)
+                    if tool_call.name in _INTERACTIVE_TOOL_NAMES and interactive_used is not None:
+                        result = (
+                            f"Error: '{tool_call.name}' was not executed because "
+                            f"'{interactive_used}' already ran in this batch. Only one "
+                            "interactive tool call is allowed per assistant turn. Wait for "
+                            "the user's answer, then ask the next question in a new turn."
+                        )
+                        logger.warning(
+                            "Blocked second interactive tool call in one batch: {}",
+                            tool_call.name,
+                        )
+                        emit_event(
+                            "tool.blocked",
+                            tool=tool_call.name,
+                            reason="interactive_batch",
+                        )
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                        hook_ctx.tool_results.append(result)
+                        hook_ctx.tool_events.append(
+                            {"name": tool_call.name, "status": "blocked", "detail": result}
+                        )
+                        continue
                     tool_started = time.monotonic()
                     emit_event("tool.started", tool=tool_call.name)
                     if audit_hook:
@@ -1281,6 +1326,8 @@ class BaseAgentLoop:
                                     search_progress.reset(token)
                             else:
                                 result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            if tool_call.name in _INTERACTIVE_TOOL_NAMES:
+                                interactive_used = tool_call.name
                     except asyncio.CancelledError:
                         # /stop and shutdown cancel tools; they are not tool failures.
                         emit_event("tool.cancelled", tool=tool_call.name)
