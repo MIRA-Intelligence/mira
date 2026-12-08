@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -682,37 +681,39 @@ def save_ui_runtime_update(
     current_projects_root: Path,
     config_path: Path,
 ) -> None:
-    """Persist a UI settings update as a fully-resolved config.
+    """Persist a UI settings update as a fully-resolved config under one cross-process lock.
 
-    The base is the complete ``model_dump`` of the loaded config, so every
-    parameter (including schema defaults) is written to disk, giving users
-    full visibility over the effective configuration. The existing raw file is
-    deep-merged on top so authored forms the schema cannot round-trip (model
-    candidate lists) and any legacy/unknown keys are preserved verbatim.
+    The base is the complete ``model_dump`` of the loaded config (minus
+    unchanged default channel stubs and policy overrides), so every parameter
+    is visible on disk while existing raw JSON keys (candidate model lists,
+    ``${VAR}`` expressions, legacy/unknown keys, explicit channel sections, and
+    concurrent edits from other writers) are preserved verbatim.
     """
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+    from mira_engine.config.loader import locked_update_config_data
+    from mira_engine.security.host_policy import restore_user_values
 
-    # ``config`` is loaded from ``config_path`` at the call site, so this dump
-    # already reflects on-disk user values merged with schema defaults.
-    data = config.model_dump(by_alias=True)
-    if config_path.exists():
-        try:
-            with open(config_path, encoding="utf-8") as f:
-                existing = json.load(f)
-            if isinstance(existing, dict):
-                data = _fill_missing_defaults(data, existing)
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+    def _mutate(existing: dict[str, Any]) -> dict[str, Any]:
+        base = restore_user_values(config, config.model_dump(by_alias=True))
+        channels = base.get("channels")
+        if isinstance(channels, dict):
+            for name in config.channels.unchanged_defaults():
+                channels.pop(name, None)
 
-    apply_ui_runtime_update_to_raw_data(
-        data,
-        payload,
-        current_projects_root=current_projects_root,
+        data = _fill_missing_defaults(base, existing) if existing else base
+        apply_ui_runtime_update_to_raw_data(
+            data,
+            payload,
+            current_projects_root=current_projects_root,
+        )
+        restore_user_values(config, data)
+        team_layer.restore_team_values(config, data)
+        return data
+
+    locked_update_config_data(
+        config_path,
+        _mutate,
+        allow_invalid_existing=True,
     )
-    team_layer.restore_team_values(config, data)
-
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 def apply_ui_runtime_update(

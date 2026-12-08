@@ -78,6 +78,7 @@ _HEAD_LIMIT = 64 * 1024
 class EgressPolicy:
     allowed_hosts: tuple[str, ...] = RESEARCH_PRESET
     llm_hosts: tuple[str, ...] = _LLM_HOSTS
+    allowed_connect_ports: tuple[int, ...] | None = None
 
 
 _policy = EgressPolicy()
@@ -130,7 +131,7 @@ def validate_hosts(values: list[object]) -> list[str]:
     leading dot are accepted and dropped), or a URL whose host is taken. Paths,
     ports, private addresses and anything not a host name are refused.
     """
-    from mira_engine.security.network import _is_private
+    from mira_engine.security.network import is_always_private
 
     hosts: list[str] = []
     for value in values:
@@ -144,12 +145,13 @@ def validate_hosts(values: list[object]) -> list[str]:
                 raise ValueError(f"{raw}: give a host name, not a full address")
             host = parsed.hostname or ""
         host = host.removeprefix("*.").lstrip(".").rstrip(".")
+        stripped_host = host.strip("[]")
         try:
-            address = ipaddress.ip_address(host.strip("[]"))
+            address = ipaddress.ip_address(stripped_host.split("%", 1)[0])
         except ValueError:
             address = None
         if address is not None:
-            if _is_private(address):
+            if "%" in stripped_host or is_always_private(address):
                 raise ValueError(f"{raw}: private and local addresses are never reachable from a command")
             host = str(address)
         elif not (host and len(host) <= 253 and "." in host and all(map(_HOST_LABEL.match, host.split(".")))):
@@ -209,15 +211,19 @@ def decide_host(host: str, policy: EgressPolicy | None = None) -> tuple[bool, st
 
 async def _resolve(host: str, port: int) -> tuple[str | None, str]:
     """An address to connect to, refusing names that point inside the machine or network."""
-    from mira_engine.security.network import _is_private
+    from mira_engine.security.network import is_always_private
 
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         return None, f"cannot resolve {host}: {exc}"
-    addresses = [info[4][0] for info in infos]
+    addresses = [str(info[4][0]) for info in infos]
     for address in addresses:
-        if _is_private(ipaddress.ip_address(address.split("%")[0])):
+        try:
+            addr = ipaddress.ip_address(address.split("%", 1)[0])
+        except ValueError:
+            return None, f"{host} resolved to an unparseable address ({address})"
+        if is_always_private(addr):
             return None, f"{host} resolves to a private address ({address})"
     return (addresses[0], "") if addresses else (None, f"cannot resolve {host}")
 
@@ -312,16 +318,31 @@ class EgressProxy:
             await _reply(writer, 407, "Proxy Authentication Required",
                          "Proxy-Authenticate: Basic realm=\"mira\"\r\n")
             return
-        if method.upper() == "CONNECT":
+        is_connect = method.upper() == "CONNECT"
+        if is_connect:
             host, _, port_text = target.rpartition(":")
-            host, port = host.strip("[]"), int(port_text or 443)
-        else:
-            url = urlparse(target)
-            if url.scheme != "http" or not url.hostname:
+            try:
+                host, port = host.strip("[]"), int(port_text or 443)
+            except ValueError:
                 await _reply(writer, 400, "Bad Request")
                 return
-            host, port = url.hostname, url.port or 80
+            if not host or not (1 <= port <= 65535):
+                await _reply(writer, 400, "Bad Request")
+                return
+        else:
+            url = urlparse(target)
+            try:
+                port = url.port or 80
+            except ValueError:
+                await _reply(writer, 400, "Bad Request")
+                return
+            if url.scheme != "http" or not url.hostname or not (1 <= port <= 65535):
+                await _reply(writer, 400, "Bad Request")
+                return
+            host = url.hostname
         allowed, reason = decide_host(host)
+        if allowed and is_connect and _policy.allowed_connect_ports is not None and port not in _policy.allowed_connect_ports:
+            allowed, reason = False, f"port {port} is not allowed for CONNECT"
         address = None
         if allowed:
             address, error = await _resolve(host, port)
@@ -334,17 +355,39 @@ class EgressProxy:
             return
         upstream_reader, upstream_writer = await asyncio.wait_for(asyncio.open_connection(address, port), timeout=30)
         try:
-            if method.upper() == "CONNECT":
+            if is_connect:
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 await writer.drain()
+                await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
             else:
                 path = url.path or "/"
                 if url.query:
                     path += "?" + url.query
-                kept = [h for h in headers if not h.lower().startswith(("proxy-authorization:", "proxy-connection:"))]
+                canonical_host = f"[{host}]" if ":" in host else host
+                if port != 80:
+                    canonical_host = f"{canonical_host}:{port}"
+                content_length, chunked = _plain_http_body_framing(headers)
+                if content_length == -1:
+                    await _reply(writer, 400, "Bad Request")
+                    return
+                kept = [
+                    h for h in headers
+                    if not h.lower().startswith((
+                        "proxy-authorization:", "proxy-connection:",
+                        "connection:", "keep-alive:", "host:",
+                    ))
+                ]
+                kept.insert(0, f"Host: {canonical_host}")
+                kept.append("Connection: close")
                 upstream_writer.write("\r\n".join([f"{method} {path} {version}", *kept, "", ""]).encode("latin-1"))
                 await upstream_writer.drain()
-            await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
+                if chunked:
+                    await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
+                else:
+                    await asyncio.gather(
+                        _pipe_limited(reader, upstream_writer, content_length),
+                        _pipe(upstream_reader, writer),
+                    )
         finally:
             upstream_writer.close()
 
@@ -375,6 +418,52 @@ async def _reply(writer: asyncio.StreamWriter, status: int, text: str, extra: st
     writer.write((f"HTTP/1.1 {status} {text}\r\n{extra}Content-Type: text/plain\r\n"
                   f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode("latin-1") + data)
     await writer.drain()
+
+
+def _plain_http_body_framing(headers: list[str]) -> tuple[int, bool]:
+    """Return ``(content_length, is_chunked)`` for a single plain-HTTP request.
+
+    Returns ``(-1, False)`` on invalid or conflicting ``Content-Length`` headers.
+    """
+    content_length: int | None = None
+    chunked = False
+    for header in headers:
+        name, _, value = header.partition(":")
+        key = name.strip().lower()
+        val = value.strip()
+        if key == "transfer-encoding" and "chunked" in val.lower():
+            chunked = True
+        elif key == "content-length":
+            try:
+                parsed = int(val)
+            except ValueError:
+                return -1, False
+            if parsed < 0 or (content_length is not None and content_length != parsed):
+                return -1, False
+            content_length = parsed
+    if chunked:
+        return 0, True
+    return content_length or 0, False
+
+
+async def _pipe_limited(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, remaining: int) -> None:
+    """Forward at most ``remaining`` body bytes for one plain-HTTP request, then half-close."""
+    try:
+        while remaining > 0:
+            data = await reader.read(min(65536, remaining))
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+            remaining -= len(data)
+    except (OSError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+        except OSError:
+            pass
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

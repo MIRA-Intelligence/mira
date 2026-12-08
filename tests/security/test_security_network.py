@@ -143,3 +143,45 @@ def test_whitelist_invalid_cidr_ignored():
             assert ok
     finally:
         configure_ssrf_whitelist([])
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "::",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.1",
+        "fe80::1%en0",
+    ],
+)
+def test_blocks_ipv6_unspecified_mapped_and_scoped_addresses(ip: str):
+    def _resolver(hostname, port, family=0, type_=0):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (ip, 0, 0, 0))]
+
+    with patch("mira_engine.security.network.socket.getaddrinfo", _resolver):
+        ok, err = validate_url_target("http://evil.com/")
+        assert not ok, f"Should block {ip}, got ok=True"
+        assert "private" in err.lower() or "blocked" in err.lower()
+
+
+def test_validate_resolved_url_blocks_ipv4_mapped_and_unspecified():
+    from mira_engine.security.network import validate_resolved_url
+
+    for url in (
+        "http://[::]/",
+        "http://[::ffff:127.0.0.1]/secret",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    ):
+        ok, _ = validate_resolved_url(url)
+        assert not ok, f"validate_resolved_url should block {url}"
+
+
+def test_validate_url_target_fails_closed_on_unparseable_ip():
+    def _resolver(hostname, port, family=0, type_=0):
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("not-an-ip", 0, 0, 0))]
+
+    with patch("mira_engine.security.network.socket.getaddrinfo", _resolver):
+        ok, _ = validate_url_target("http://weird.example/")
+        assert not ok
+

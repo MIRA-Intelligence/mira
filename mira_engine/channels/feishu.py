@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 from loguru import logger
@@ -827,10 +828,23 @@ class FeishuChannel(BaseChannel):
                     filename = f"{filename}.opus"
 
         if data and filename:
-            file_path = media_dir / filename
-            file_path.write_bytes(data)
+            from mira_engine.utils.helpers import save_media_bytes
+
+            required_suffix = ".opus" if msg_type == "audio" else None
+            default_name = f"{msg_type}.jpg" if msg_type == "image" else msg_type
+            file_path = await asyncio.to_thread(
+                save_media_bytes,
+                media_dir,
+                filename,
+                data,
+                default_name=default_name,
+                required_suffix=required_suffix,
+            )
+            display_name = PurePosixPath(filename.replace("\\", "/")).name.strip()
+            if not display_name or display_name in {".", ".."} or "\x00" in display_name:
+                display_name = file_path.name
             logger.debug("Downloaded {} to {}", msg_type, file_path)
-            return str(file_path), f"[{msg_type}: {filename}]"
+            return str(file_path), f"[{msg_type}: {display_name}]"
 
         return None, f"[{msg_type}: download failed]"
 

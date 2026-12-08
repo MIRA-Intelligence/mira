@@ -181,3 +181,24 @@ async def test_command_only_from_the_user_in_the_mira_window(channel: str, atten
 
 def test_help_lists_the_command() -> None:
     assert "/sandbox" in build_help_text()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_update_acquires_interprocess_lock(monkeypatch, _isolated) -> None:
+    from contextlib import contextmanager
+    from mira_engine.utils import locks
+
+    locked_paths: list[Path] = []
+    orig_lock = locks.interprocess_lock
+
+    @contextmanager
+    def spy_lock(target: Path, *, timeout: float = 10.0):
+        locked_paths.append(Path(target))
+        with orig_lock(target, timeout=timeout) as ok:
+            yield ok
+
+    monkeypatch.setattr(locks, "interprocess_lock", spy_lock)
+    await sandbox_settings.update(enabled=True)
+    expected = (Path(os.environ["MIRA_HOME"]) / "config.json").resolve()
+    assert expected in [p.resolve() for p in locked_paths]
+
