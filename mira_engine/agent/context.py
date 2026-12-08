@@ -31,10 +31,17 @@ class ContextBuilder:
     _REATTACH_SKILL_CHARS = 20_000
     _REATTACH_TOTAL_CHARS = 40_000
 
-    def __init__(self, workspace: Path, *, project: bool | None = None):
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        project: bool | None = None,
+        mesh_summary_provider: Any = None,
+    ):
         self.workspace = workspace
         self.memory = MemoryStore(workspace, project=project)
         self.skills = SkillsLoader(workspace)
+        self._mesh_summary_provider = mesh_summary_provider
 
     def build_system_prompt(
         self,
@@ -179,6 +186,7 @@ class ContextBuilder:
         run_mode: str | None = None,
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
+        mesh_peers_summary: str | None = None,
     ) -> str:
         """Build untrusted runtime metadata block for injection before the user message."""
         now = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
@@ -197,6 +205,8 @@ class ContextBuilder:
                 f"Possibly Relevant Skills: {', '.join(relevant_skills)} "
                 "(load one with the skill tool if it applies to this request)"
             )
+        if mesh_peers_summary:
+            lines.append(mesh_peers_summary)
         return ContextBuilder._RUNTIME_CONTEXT_TAG + "\n" + "\n".join(lines)
 
     @staticmethod
@@ -336,11 +346,19 @@ class ContextBuilder:
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
         invoked_skills: list[str] | None = None,
+        mesh_peers_summary: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build the complete message list for an LLM call."""
+        summary = mesh_peers_summary
+        if summary is None and callable(self._mesh_summary_provider):
+            try:
+                summary = self._mesh_summary_provider() or None
+            except Exception:
+                summary = None
         runtime_ctx = self._build_runtime_context(
             channel, chat_id, project_dir, run_mode, working_dir=working_dir,
             relevant_skills=relevant_skills,
+            mesh_peers_summary=summary,
         )
         user_content = self._build_user_content(current_message, media)
 

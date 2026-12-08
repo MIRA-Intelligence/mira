@@ -51,6 +51,7 @@ from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
 from mira_engine.knowledge.api import KnowledgeHttpApi
 from mira_engine.knowledge.service import KnowledgeService
 from mira_engine.mcp_hub.api import McpHttpApi
+from mira_engine.mesh.api import MeshHttpApi
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
 from mira_engine.config.ui_runtime import (
     apply_ui_runtime_update,
@@ -1116,6 +1117,7 @@ class UiChannel(BaseChannel):
         restrict_to_workspace: bool = True,
         on_runtime_config_updated: Callable[[Config, Path], Awaitable[None]] | None = None,
         auth_token: str | None = None,
+        mesh_runtime: Any = None,
     ):
         super().__init__(config, bus)
         self.config: UiChannelConfig = config
@@ -1194,6 +1196,7 @@ class UiChannel(BaseChannel):
             on_config_updated=self._apply_mcp_config,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
+        self._mesh_api = MeshHttpApi(mesh_runtime)
         self._workflow_executor_id = uuid4().hex
         # Auto-mode experiment forms answer themselves with the recommended choice.
         self._auto_decider = AutoDecider(
@@ -1544,6 +1547,7 @@ class UiChannel(BaseChannel):
         self._workflow_api.add_routes(self._app)
         self._mcp_api.add_routes(self._app)
         self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
+        self._mesh_api.add_routes(self._app)
         if _knowledge_config().enabled:
             self._knowledge_api.add_routes(self._app)
             self._app.router.add_get("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)

@@ -728,6 +728,52 @@ class VaultConfig(Base):
     paths: list[str] = Field(default_factory=list)
 
 
+DEFAULT_MESH_EXPOSED_TOOLS: tuple[str, ...] = (
+    "exec",
+    "bg",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "grep",
+    "glob",
+)
+
+
+class MeshHubConfig(Base):
+    """Embedded or standalone LAN Mesh Hub listener settings."""
+
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = Field(default=18795, ge=1, le=65535)
+    tls_cert: str = ""
+    tls_key: str = ""
+    pair_code_ttl_s: int = Field(default=300, ge=30, le=3600)
+
+
+class MeshConfig(Base):
+    """LAN Mesh networking configuration (symmetric peer tool execution)."""
+
+    enabled: bool = False
+    node_id: str = ""
+    display_name: str = ""
+    tags: list[str] = Field(default_factory=list)
+    hub_url: str = ""
+    token: str = ""
+    account_auto_join: bool = True
+    relay_url: str = ""
+    require_e2ee_on_relay: bool = True
+    allow_inbound_tools: bool = False
+    allow_vault_access: bool = False
+    exposed_tools: list[str] = Field(default_factory=lambda: list(DEFAULT_MESH_EXPOSED_TOOLS))
+    allowed_callers: list[str] = Field(default_factory=list)
+    max_concurrent_calls: int = Field(default=8, ge=1, le=64)
+    default_tool_timeout_s: int = Field(default=300, ge=5, le=3600)
+    max_transfer_mb: int = Field(default=20, ge=1, le=200)
+    tls_ca: str = ""
+    hub: MeshHubConfig = Field(default_factory=MeshHubConfig)
+
+
 class ToolsConfig(Base):
     """Tools configuration."""
 
@@ -750,6 +796,7 @@ class Config(BaseSettings):
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     vault: VaultConfig = Field(default_factory=VaultConfig)
+    mesh: MeshConfig = Field(default_factory=MeshConfig)
 
     # The user's own values of settings the host policy overrides
     # (security/host_policy.py), keyed by config.json path; save_config writes

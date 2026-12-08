@@ -60,19 +60,22 @@ def _is_engine_owned(path: Path) -> bool:
     if (own := outbound.own_private_chat_dir()) is not None and _is_under(path, own):
         return False
     owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin",
-             home / "private")
+             home / "private", home / "mesh")
     return any(_is_under(path, directory) for directory in owned)
 
 
 def _is_private_data(path: Path) -> bool:
     """``MIRA_HOME/private`` (private chats, their history, the send log with full
-    payloads), a vault folder, or a private conversation's log.
+    payloads), ``MIRA_HOME/mesh`` (mesh credentials and Hub node ledger),
+    a vault folder, or a private conversation's log.
 
     No file tool reads them: a normal session could otherwise pass them on.
     Vault files are read only through the audited ``vault`` tool; a private turn
     reads its own folder and the private mind.
     """
     home = get_home_dir().expanduser().resolve()
+    if _is_under(path, home / "mesh"):
+        return True
     if any(vault.inside(path, old) for old in legacy_private_sandbox_dirs(home)):
         return True
     if _is_under(path, home / "private"):

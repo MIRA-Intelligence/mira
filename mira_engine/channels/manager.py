@@ -29,10 +29,12 @@ class ChannelManager:
         bus: MessageBus,
         *,
         on_ui_runtime_config_updated: Callable[[Config, Path], Awaitable[None]] | None = None,
+        mesh_runtime: Any = None,
     ):
         self.config = config
         self.bus = bus
         self.on_ui_runtime_config_updated = on_ui_runtime_config_updated
+        self.mesh_runtime = mesh_runtime
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
         self._init_channels()
@@ -118,6 +120,7 @@ class ChannelManager:
                     kwargs["restrict_to_workspace"] = self.config.tools.restrict_to_workspace
                     kwargs["on_runtime_config_updated"] = self.on_ui_runtime_config_updated
                     kwargs["auth_token"] = self.config.gateway.auth_token
+                    kwargs["mesh_runtime"] = self.mesh_runtime
                 self.channels[name] = cls(self._to_ns(section), self.bus, **kwargs)
                 logger.info("{} channel enabled", name)
             except ImportError as e:

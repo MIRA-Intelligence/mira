@@ -178,10 +178,12 @@ class BaseAgentLoop:
         context_window_tokens: int | None = None,
         hooks: list[AgentHook] | None = None,
         unified_session: bool = False,
+        mesh_runtime: Any = None,
     ):
         from mira_engine.config.schema import ExecToolConfig, KnowledgeConfig
         self.bus = bus
         self.channels_config = channels_config
+        self.mesh_runtime = mesh_runtime
         self.provider_factory = provider_factory
         self.role_provider_factory = role_provider_factory
         self.provider = provider
@@ -206,7 +208,11 @@ class BaseAgentLoop:
         self._start_time = time.time()
         self._last_usage: dict[str, int] = {}
 
-        self.context = ContextBuilder(workspace, project=False)
+        self.context = ContextBuilder(
+            workspace,
+            project=False,
+            mesh_summary_provider=self._mesh_peers_summary,
+        )
         self.sessions = session_manager or SessionManager(workspace)
         self._project_sessions: dict[str, SessionManager] = {}
         self._project_contexts: dict[str, ContextBuilder] = {}
@@ -465,7 +471,11 @@ class BaseAgentLoop:
             self.context_window_tokens = context_window_tokens
 
         if workspace_changed:
-            self.context = ContextBuilder(next_workspace, project=False)
+            self.context = ContextBuilder(
+                next_workspace,
+                project=False,
+                mesh_summary_provider=self._mesh_peers_summary,
+            )
             self.sessions = SessionManager(next_workspace)
             self._project_sessions.clear()
 
@@ -568,6 +578,34 @@ class BaseAgentLoop:
             cron_tool = CronTool(self.cron_service)
             setattr(cron_tool, "_default_timezone", self.timezone)
             self.tools.register(cron_tool)
+        if self.mesh_runtime is not None:
+            from mira_engine.agent.tools.mesh import (
+                MeshCallTool,
+                MeshPeersTool,
+                MeshTransferTool,
+            )
+
+            self.tools.register(MeshPeersTool(self.mesh_runtime))
+            self.tools.register(MeshCallTool(self.mesh_runtime))
+            max_transfer_mb = getattr(
+                getattr(getattr(self.mesh_runtime, "_config", None), "mesh", None),
+                "max_transfer_mb",
+                20,
+            )
+            self.tools.register(
+                MeshTransferTool(
+                    self.mesh_runtime,
+                    workspace=self.workspace,
+                    allowed_dir=allowed_dir,
+                    max_transfer_mb=int(max_transfer_mb),
+                )
+            )
+
+    def _mesh_peers_summary(self) -> str:
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
+            return ""
+        return mesh_runtime.prompt_peers_summary()
 
     def _skill_access_dirs_for_workspace(self, workspace: Path) -> list[Path]:
         if not (self.restrict_to_workspace or self.exec_config.sandbox):
@@ -715,7 +753,11 @@ class BaseAgentLoop:
         cache_key = self._project_scope_key(project_ref)
         ctx = self._project_contexts.get(cache_key)
         if ctx is None or ctx.workspace.resolve(strict=False) != project_ref.project_dir.resolve(strict=False):
-            ctx = ContextBuilder(project_ref.project_dir, project=True)
+            ctx = ContextBuilder(
+                project_ref.project_dir,
+                project=True,
+                mesh_summary_provider=self._mesh_peers_summary,
+            )
             self._project_contexts[cache_key] = ctx
         return ctx
 
@@ -768,6 +810,11 @@ class BaseAgentLoop:
             hidden = set(self._MODULE_RUN_ONLY_TOOLS)
             if not meta.get("_plan_event"):
                 hidden |= self._PLAN_EVENT_ONLY_TOOLS
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
+            from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
+
+            hidden |= MESH_TOOL_NAMES
         self.tools.hide_for_turn(hidden)
 
     def _set_tool_context(
