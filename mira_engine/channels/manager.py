@@ -62,10 +62,22 @@ class ChannelManager:
         if d is not None:
             ns_dict: dict[str, Any] = {}
             for k, v in d.items():
-                ns_dict[k] = v
+                if isinstance(v, BaseModel):
+                    converted = ChannelManager._to_ns(v)
+                elif isinstance(v, dict):
+                    if k == "groups":
+                        converted = {
+                            gk: ChannelManager._to_ns(gv) if isinstance(gv, (dict, BaseModel)) else gv
+                            for gk, gv in v.items()
+                        }
+                    else:
+                        converted = ChannelManager._to_ns(v)
+                else:
+                    converted = v
+                ns_dict[k] = converted
                 snake_k = to_snake(k)
                 if snake_k != k:
-                    ns_dict.setdefault(snake_k, v)
+                    ns_dict.setdefault(snake_k, converted)
             return SimpleNamespace(**ns_dict)
 
         return value
@@ -113,6 +125,9 @@ class ChannelManager:
                 kwargs: dict[str, Any] = {}
                 if name in {"telegram", "feishu"}:
                     kwargs["groq_api_key"] = getattr(self.config.providers.groq, "api_key", "")
+                if name == "matrix":
+                    kwargs["workspace"] = self.config.workspace_path
+                    kwargs["restrict_to_workspace"] = self.config.tools.restrict_to_workspace
                 if name == "ui":
                     kwargs["workspace"] = self.config.workspace_path
                     kwargs["bind_host"] = self.config.gateway.host

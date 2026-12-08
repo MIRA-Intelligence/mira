@@ -395,13 +395,15 @@ class MemoryStore:
         return [row for row in self._read_rows(source) if row["cursor"] > since_cursor]
 
     def compact_history(self) -> None:
-        entries = self.read_unprocessed_history(since_cursor=0)
-        if len(entries) <= self.max_history_entries:
-            return
-        keep = entries[-self.max_history_entries :]
-        with open(self.history_jsonl_file, "w", encoding="utf-8") as f:
-            for entry in keep:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+
+        with interprocess_lock(self.history_jsonl_file):
+            entries = self.read_unprocessed_history(since_cursor=0)
+            if len(entries) <= self.max_history_entries:
+                return
+            keep = entries[-self.max_history_entries :]
+            content = "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in keep)
+            atomic_write_text(self.history_jsonl_file, content)
 
     @staticmethod
     def _parse_timestamped_line(line: str) -> tuple[str, str] | None:
@@ -1157,8 +1159,11 @@ class Dream:
             logger.exception("Dream Phase 2 failed")
             result = None
 
+        if not (result and result.stop_reason == "completed"):
+            return False
+
         new_cursor = batch[-1]["cursor"]
         self.store.set_last_dream_cursor(new_cursor)
         self.store.compact_history()
         self.store.git.auto_commit(f"dream: {current_date}, history up to #{new_cursor}")
-        return bool(result and result.stop_reason == "completed")
+        return True

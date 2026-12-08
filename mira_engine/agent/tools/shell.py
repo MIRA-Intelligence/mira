@@ -660,6 +660,7 @@ class ExecTool(Tool):
                 cwd=cwd,
                 env=env,
                 description=kwargs.get("description"),
+                egress_tokens=egress_tokens,
             )
 
         create_shell = getattr(asyncio, "create_subprocess_shell", None)
@@ -751,6 +752,7 @@ class ExecTool(Tool):
         env: dict[str, str],
         description: str | None,
         argv: list[str] | None = None,
+        egress_tokens: list[str] | None = None,
     ) -> str:
         """Spawn a detached subprocess and register it with the bg registry.
 
@@ -762,6 +764,7 @@ class ExecTool(Tool):
         assert self.background_registry is not None  # guarded by enable_background
         jobs_root = Path(cwd) / ".mira" / "jobs"
         cleanup_old_job_dirs(jobs_root)
+        transferred = list(egress_tokens or [])
         try:
             job = await spawn_background_job(
                 registry=self.background_registry,
@@ -773,9 +776,16 @@ class ExecTool(Tool):
                 job_dir_root=jobs_root,
                 owner_session_id=self._runtime_session_id.get(),
                 owner_turn_id=self._runtime_turn_id.get(),
+                egress_tokens=transferred,
             )
         except Exception as e:
+            for tok in transferred:
+                egress.proxy().close(tok)
+            if egress_tokens is not None:
+                egress_tokens.clear()
             return f"Error launching background job: {e}"
+        if egress_tokens is not None:
+            egress_tokens.clear()
         return (
             f"Started background job {job.job_id} (pid={job.pid}).\n"
             f"Logs: {job.log_dir}\n"

@@ -258,7 +258,14 @@ class SubagentManager:
             self._session_runtimes[session_key] = runtime
         return runtime
 
-    def _build_tools(self, run_workspace: Path, role: str | None = None) -> ToolRegistry:
+    def _build_tools(
+        self,
+        run_workspace: Path,
+        role: str | None = None,
+        *,
+        provider: LLMProvider | None = None,
+        model: str | None = None,
+    ) -> ToolRegistry:
         """Build the subagent toolset, restricted by role allowlist when set."""
         allowed = ROLE_CONFIGS.get(role or "", {}).get("allowed_tools")
         policy = self._delegation_policy.get()
@@ -271,7 +278,9 @@ class SubagentManager:
         tools = ToolRegistry()
         allowed_dir = run_workspace if self.restrict_to_workspace else None
         read_paths = policy.read_paths if policy else ()
-        supports_vision = self.provider.supports_vision(self.model)
+        active_provider = provider or self.provider
+        active_model = model or self.model
+        supports_vision = active_provider.supports_vision(active_model)
         if _permitted("read_file"):
             tools.register(ReadFileTool(workspace=run_workspace, allowed_dir=allowed_dir, supports_vision=supports_vision, read_paths=read_paths))
         if _permitted("write_file"):
@@ -453,8 +462,8 @@ class SubagentManager:
         run_workspace = workspace or self.workspace
 
         try:
-            tools = self._build_tools(run_workspace, role)
             provider, model, runner = self._resolve_role(role)
+            tools = self._build_tools(run_workspace, role, provider=provider, model=model)
             role_temperature = ROLE_CONFIGS.get(role or "", {}).get("temperature", self.temperature)
 
             loaded_skills: list[str] = []
@@ -476,12 +485,16 @@ class SubagentManager:
                     max_tokens=self.max_tokens,
                     reasoning_effort=self.reasoning_effort,
                     fail_on_tool_error=False,
+                    workspace=run_workspace,
+                    context_window_tokens=getattr(self, "context_window_tokens", None),
                     hook=await self._skill_hook(f"{role or 'subagent'}:{task_id}", loaded_skills),
                 )
             )
+            has_final_answer = bool((result.final_content or "").strip())
             final_result = result.final_content or "Task completed but no final response was generated."
             status = "ok" if result.stop_reason != "parent_closed" else "stopped"
-            if any(e.get("status") == "error" for e in result.tool_events):
+            recovered = result.stop_reason == "completed" and has_final_answer
+            if any(e.get("status") == "error" for e in result.tool_events) and not recovered:
                 completed = [e for e in result.tool_events if e.get("status") == "ok"]
                 errors = [e for e in result.tool_events if e.get("status") == "error"]
                 lines = []
@@ -733,6 +746,8 @@ Stay focused on the assigned task. Your final response will be reported back to 
                 max_tokens=self.max_tokens,
                 reasoning_effort=self.reasoning_effort,
                 fail_on_tool_error=False,
+                workspace=run_workspace,
+                context_window_tokens=getattr(self, "context_window_tokens", None),
                 hook=await self._skill_hook(consult_id, loaded_skills),
             )
         )

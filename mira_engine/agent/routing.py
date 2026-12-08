@@ -107,7 +107,10 @@ class RoutedProviderManager:
                     continue
                 raise
 
-            if response.finish_reason != "error" or not self._should_retry_with_fallback(response.content):
+            if response.finish_reason != "error" or not self._should_retry_with_fallback(
+                response.content,
+                status_code=response.error_status_code,
+            ):
                 if response.finish_reason == "error":
                     self._mark_model_failed(model)
                 else:
@@ -209,7 +212,10 @@ class RoutedProviderManager:
                     continue
                 raise
 
-            if response.finish_reason != "error" or not self._should_retry_with_fallback(response.content):
+            if response.finish_reason != "error" or not self._should_retry_with_fallback(
+                response.content,
+                status_code=response.error_status_code,
+            ):
                 if response.finish_reason == "error":
                     self._mark_model_failed(model)
                 else:
@@ -294,8 +300,18 @@ class RoutedProviderManager:
         self._successful_models.insert(0, model)
 
     @staticmethod
-    def _should_retry_with_fallback(error_text: str | None) -> bool:
+    def _should_retry_with_fallback(
+        error_text: str | None,
+        *,
+        status_code: int | None = None,
+    ) -> bool:
         """Return True when an error is likely transient or model-specific."""
+        if status_code is not None:
+            if status_code == 429 or status_code >= 500:
+                return True
+            if 400 <= status_code < 500:
+                return False
+
         if not error_text:
             return True
 

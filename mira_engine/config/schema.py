@@ -170,7 +170,10 @@ class WhatsAppConfig(ChannelConfig):
 
 
 class DiscordConfig(ChannelConfig):
-    pass
+    token: str = ""
+    gateway_url: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+    intents: int = 37377  # GUILDS + GUILD_MESSAGES + DIRECT_MESSAGES + MESSAGE_CONTENT
+    group_policy: Literal["open", "mention"] = "mention"
 
 
 class FeishuConfig(ChannelConfig):
@@ -184,8 +187,35 @@ class FeishuConfig(ChannelConfig):
     streaming: bool = True
 
 
+class MochatMentionConfig(Base):
+    require_in_groups: bool = False
+
+
+class MochatGroupRule(Base):
+    require_mention: bool = False
+
+
 class MochatConfig(ChannelConfig):
-    pass
+    base_url: str = "https://mochat.io"
+    socket_url: str = ""
+    socket_path: str = "/socket.io"
+    socket_disable_msgpack: bool = False
+    socket_reconnect_delay_ms: int = 1000
+    socket_max_reconnect_delay_ms: int = 10000
+    socket_connect_timeout_ms: int = 10000
+    refresh_interval_ms: int = 30000
+    watch_timeout_ms: int = 25000
+    watch_limit: int = 100
+    retry_delay_ms: int = 500
+    max_retry_attempts: int = 0
+    claw_token: str = ""
+    agent_user_id: str = ""
+    sessions: list[str] = Field(default_factory=list)
+    panels: list[str] = Field(default_factory=list)
+    mention: MochatMentionConfig = Field(default_factory=MochatMentionConfig)
+    groups: dict[str, MochatGroupRule] = Field(default_factory=dict)
+    reply_delay_mode: Literal["off", "non-mention"] = "non-mention"
+    reply_delay_ms: int = 120000
 
 
 class DingTalkConfig(ChannelConfig):

@@ -136,6 +136,17 @@ class BackgroundJob:
     description: str | None = None
     owner_session_id: str | None = None
     owner_turn_id: str | None = None
+    egress_tokens: list[str] = field(default_factory=list)
+    reaped: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def release_egress(self) -> None:
+        if not self.egress_tokens:
+            return
+        from mira_engine.security import egress
+
+        tokens, self.egress_tokens = list(self.egress_tokens), []
+        for token in tokens:
+            egress.proxy().close(token)
 
     @property
     def running(self) -> bool:
@@ -196,6 +207,7 @@ class BackgroundJob:
         ``SIGTERM`` semantics there.
         """
         if not self.running:
+            self.release_egress()
             return
         try:
             if _IS_WINDOWS:
@@ -203,9 +215,11 @@ class BackgroundJob:
             else:
                 os.killpg(self.pid, signal.SIGTERM)
         except ProcessLookupError:
+            self.release_egress()
             return
         try:
             await asyncio.wait_for(self.process.wait(), timeout=_KILL_GRACE_SECONDS)
+            self.release_egress()
             return
         except asyncio.TimeoutError:
             pass
@@ -215,7 +229,14 @@ class BackgroundJob:
             else:
                 os.killpg(self.pid, signal.SIGKILL)
         except ProcessLookupError:
+            self.release_egress()
             return
+        try:
+            await asyncio.wait_for(self.process.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self.release_egress()
         try:
             await asyncio.wait_for(self.process.wait(), timeout=_KILL_GRACE_SECONDS)
         except asyncio.TimeoutError:
@@ -286,6 +307,9 @@ class BackgroundJobRegistry:
             raise
         except Exception:
             logger.exception("Reaper for background job {} failed", job.job_id)
+        finally:
+            job.release_egress()
+            job.reaped.set()
 
     async def shutdown(self) -> None:
         """Kill all live jobs and cancel reapers. Idempotent."""
@@ -335,6 +359,7 @@ async def spawn_background_job(
     owner_session_id: str | None = None,
     owner_turn_id: str | None = None,
     argv: list[str] | None = None,
+    egress_tokens: list[str] | None = None,
 ) -> BackgroundJob:
     """Spawn ``command`` as a detached shell subprocess and register it.
 
@@ -404,6 +429,7 @@ async def spawn_background_job(
         description=description,
         owner_session_id=owner_session_id,
         owner_turn_id=owner_turn_id,
+        egress_tokens=list(egress_tokens or []),
     )
     await registry.register(job)
     logger.info(
@@ -588,9 +614,15 @@ class BgTool(Tool):
         if not job.running:
             tail = _tail_file(job.stdout_path, tail_lines)
             tail_block = f"\n--- stdout tail ---\n{tail}" if tail else ""
+            runtime = (
+                (job.exited_at - job.started_at)
+                if job.exited_at is not None
+                else max(0.0, time.time() - job.started_at)
+            )
+            code = job.exit_code if job.exit_code is not None else job.process.returncode
             return (
-                f"job {job.job_id} already exited (code={job.exit_code}, "
-                f"runtime={job.exited_at - job.started_at:.1f}s).{tail_block}"
+                f"job {job.job_id} already exited (code={code}, "
+                f"runtime={runtime:.1f}s).{tail_block}"
             )
         try:
             await asyncio.wait_for(job.process.wait(), timeout=timeout)
@@ -603,17 +635,21 @@ class BgTool(Tool):
                 f"(elapsed={elapsed:.1f}s). Call bg(action='wait') again or "
                 f"bg(action='kill') to terminate.{tail_block}"
             )
-        # exit metadata is stamped by the reaper task; give it a beat.
-        await asyncio.sleep(0)
+        # Wait briefly for the reaper task to stamp exit metadata.
+        try:
+            await asyncio.wait_for(job.reaped.wait(), timeout=0.5)
+        except asyncio.TimeoutError:
+            pass
         tail = _tail_file(job.stdout_path, tail_lines)
         tail_block = f"\n--- stdout tail ---\n{tail}" if tail else ""
         runtime = (
             (job.exited_at - job.started_at)
             if job.exited_at is not None
-            else (time.time() - job.started_at)
+            else max(0.0, time.time() - job.started_at)
         )
+        code = job.exit_code if job.exit_code is not None else job.process.returncode
         return (
-            f"job {job.job_id} exited (code={job.exit_code}, "
+            f"job {job.job_id} exited (code={code}, "
             f"runtime={runtime:.1f}s).{tail_block}"
         )
 

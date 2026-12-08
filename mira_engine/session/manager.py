@@ -285,6 +285,8 @@ class Session:
 
         self.messages = self.messages[start:]
         self.last_consolidated = max(0, self.last_consolidated - start)
+        self._reset_pending = True
+        self._persisted_messages = 0
         self.updated_at = datetime.now()
 
 
@@ -418,22 +420,41 @@ class SessionManager:
             updated_at = None
             last_consolidated = 0
 
+            corrupt_lines = 0
             with open(path, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
+                for line_no, raw_line in enumerate(f, start=1):
+                    line = raw_line.strip()
                     if not line:
                         continue
-
-                    data = json.loads(line)
+                    try:
+                        data = json.loads(line)
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        corrupt_lines += 1
+                        logger.warning(
+                            "Skipping corrupted JSONL line {} in session {}: {}",
+                            line_no,
+                            key,
+                            exc,
+                        )
+                        continue
+                    if not isinstance(data, dict):
+                        corrupt_lines += 1
+                        continue
                     event_type = data.get("_type")
 
                     # Backward-compatible metadata entries
                     if event_type == _EVENT_METADATA:
                         metadata = data.get("metadata", {})
                         if data.get("created_at"):
-                            created_at = datetime.fromisoformat(data["created_at"])
+                            try:
+                                created_at = datetime.fromisoformat(data["created_at"])
+                            except ValueError:
+                                pass
                         if data.get("updated_at"):
-                            updated_at = datetime.fromisoformat(data["updated_at"])
+                            try:
+                                updated_at = datetime.fromisoformat(data["updated_at"])
+                            except ValueError:
+                                pass
                         last_consolidated = int(data.get("last_consolidated", 0) or 0)
                         continue
 
@@ -458,7 +479,7 @@ class SessionManager:
                         continue
 
                     # Legacy raw message line format
-                    if isinstance(data, dict) and data.get("role"):
+                    if data.get("role"):
                         messages.append(data)
 
             session = Session(
@@ -472,33 +493,58 @@ class SessionManager:
             )
             session._persisted_messages = len(messages)
             session._persisted_ui_events = len(ui_events)
+            session._rewrite_pending = corrupt_lines > 0
             return session
         except Exception as e:
             logger.warning("Failed to load session {}: {}", key, e)
             return None
 
     def save(self, session: Session) -> None:
-        """Persist session changes in append-only event form."""
+        """Persist session changes in append-only event form (or clean atomic rewrite after corruption)."""
+        from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+
         path = self._get_session_path(session.key)
-        if not path.exists():
-            self._append_event(path, self._session_metadata_event(session))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with interprocess_lock(path):
+            if getattr(session, "_rewrite_pending", False):
+                events: list[dict[str, Any]] = [self._session_metadata_event(session)]
+                for msg in session.messages:
+                    events.append(self._message_event(session.key, msg))
+                for event in session.ui_events:
+                    events.append(self._ui_event(session.key, event))
+                events.append(self._session_metadata_event(session))
+                content = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events)
+                atomic_write_text(path, content)
+                session._rewrite_pending = False
+                session._reset_pending = False
+                session._persisted_messages = len(session.messages)
+                session._persisted_ui_events = len(session.ui_events)
+                self._cache[session.key] = session
+                return
 
-        if session._reset_pending:
-            self._append_event(path, self._reset_event(session.key, session.updated_at.isoformat()))
-            session._reset_pending = False
-            session._persisted_messages = 0
+            pending_events: list[dict[str, Any]] = []
+            if not path.exists():
+                pending_events.append(self._session_metadata_event(session))
 
-        new_messages = session.messages[session._persisted_messages:]
-        for msg in new_messages:
-            self._append_event(path, self._message_event(session.key, msg))
-        session._persisted_messages = len(session.messages)
+            if session._reset_pending:
+                pending_events.append(self._reset_event(session.key, session.updated_at.isoformat()))
+                session._reset_pending = False
+                session._persisted_messages = 0
 
-        new_ui_events = session.ui_events[session._persisted_ui_events:]
-        for event in new_ui_events:
-            self._append_event(path, self._ui_event(session.key, event))
-        session._persisted_ui_events = len(session.ui_events)
+            new_messages = session.messages[session._persisted_messages:]
+            for msg in new_messages:
+                pending_events.append(self._message_event(session.key, msg))
+            session._persisted_messages = len(session.messages)
 
-        self._append_event(path, self._session_metadata_event(session))
+            new_ui_events = session.ui_events[session._persisted_ui_events:]
+            for event in new_ui_events:
+                pending_events.append(self._ui_event(session.key, event))
+            session._persisted_ui_events = len(session.ui_events)
+
+            pending_events.append(self._session_metadata_event(session))
+            with open(path, "a", encoding="utf-8") as f:
+                for ev in pending_events:
+                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
         self._cache[session.key] = session
 
@@ -585,8 +631,11 @@ class SessionManager:
                         line = line.strip()
                         if not line:
                             continue
-                        data = json.loads(line)
-                        if data.get("_type") == _EVENT_METADATA:
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(data, dict) and data.get("_type") == _EVENT_METADATA:
                             latest_meta = data
 
                 if latest_meta:

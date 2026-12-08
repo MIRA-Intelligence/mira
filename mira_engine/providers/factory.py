@@ -19,6 +19,7 @@ class BundleSetupRequiredProvider(LLMProvider):
     """Placeholder provider that keeps the bundle gateway alive until UI setup."""
 
     def __init__(self, default_model: str = _BUNDLE_SETUP_MODEL):
+        super().__init__(api_key=None, api_base=None)
         self.default_model = default_model
 
     async def chat(

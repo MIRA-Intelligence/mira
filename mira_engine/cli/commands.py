@@ -981,13 +981,19 @@ def onboard(
                     if not normalized_model:
                         console.print("[yellow]! Invalid model name (empty or contains spaces)[/yellow]")
                         continue
+                    user_confirmed_mismatch = False
                     if not _model_matches_provider(normalized_model, selected.name):
                         if not typer.confirm(
                             "Model name may not match selected provider. Continue anyway?",
                             default=False,
                         ):
                             continue
-                    cfg.agents.defaults.model = _coerce_model_for_provider(normalized_model, selected.name)
+                        user_confirmed_mismatch = True
+                    cfg.agents.defaults.model = (
+                        normalized_model
+                        if user_confirmed_mismatch
+                        else _coerce_model_for_provider(normalized_model, selected.name)
+                    )
                     if cfg.agents.defaults.model != normalized_model:
                         console.print(
                             f"[yellow]! Model '{normalized_model}' does not match provider '{selected.name}', "
@@ -1545,19 +1551,20 @@ def gateway(
         if isinstance(message_tool, MessageTool) and message_tool._sent_in_turn:
             return response
 
+        should_notify = True
         try:
             from mira_engine.utils.evaluator import evaluate_response
 
-            await evaluate_response(
+            should_notify = await evaluate_response(
                 response=response,
                 task_context=reminder_note,
-                provider_arg=provider,
+                provider=provider,
                 model=agent.model,
             )
         except Exception:
-            pass
+            should_notify = True
 
-        if job.payload.deliver and job.payload.to and response:
+        if should_notify and job.payload.deliver and job.payload.to and response:
             from mira_engine.bus.events import OutboundMessage
             await bus.publish_outbound(OutboundMessage(
                 channel=job.payload.channel or "cli",
@@ -1848,6 +1855,12 @@ def serve(
 
     cfg = _load_runtime_config(config, workspace)
     from mira_engine.observability import configure_runtime_logging
+    from mira_engine.security import egress, outbound, vault
+
+    outbound.configure(cfg.tools.outbound)
+    egress.configure(cfg)
+    vault.configure(cfg.vault)
+    vault.ensure_default_root()
 
     diagnostics = configure_runtime_logging(mode="api")
     sync_workspace_templates(cfg.workspace_path)
@@ -1897,6 +1910,11 @@ def serve(
         async def configure_api_diagnostics(_app):
             diagnostics.install_asyncio_handler(asyncio.get_running_loop())
         api_app.on_startup.append(configure_api_diagnostics)
+
+    async def _close_api_mcp(_app):
+        await agent_loop.close_mcp()
+
+    api_app.on_cleanup.append(_close_api_mcp)
     web.run_app(api_app, host=api_host, port=api_port, print=None)
 
 
@@ -2158,8 +2176,11 @@ def _run_cli_agent_session(
     if hasattr(signal, 'SIGTTIN'):
         signal.signal(signal.SIGTTIN, signal.SIG_IGN)
 
+    _main_interactive_task_ref: list[asyncio.Task | None] = [None]
+
     async def run_interactive():
         _loop_ref[0] = asyncio.get_running_loop()
+        _main_interactive_task_ref[0] = asyncio.current_task()
         bus_task = asyncio.create_task(agent_loop.run())
         turn_done = asyncio.Event()
         turn_interrupt_evt = asyncio.Event()
@@ -2217,6 +2238,10 @@ def _run_cli_agent_session(
             await _cancel_current_turn()
             _restore_terminal()
             console.print("\nGoodbye!")
+            main_task = _main_interactive_task_ref[0]
+            if main_task is not None and not main_task.done() and main_task is not asyncio.current_task():
+                main_task.cancel()
+                return
             raise _CliSessionExit()
 
         _shutdown_ref[0] = _shutdown_cli_session
@@ -2479,6 +2504,12 @@ def agent(
             workspace = os.getcwd()
 
     config = _load_runtime_config(config, workspace)
+    from mira_engine.security import egress, outbound, vault
+
+    outbound.configure(config.tools.outbound)
+    egress.configure(config)
+    vault.configure(config.vault)
+    vault.ensure_default_root()
 
     sync_workspace_templates(config.workspace_path)
 
@@ -2597,6 +2628,12 @@ def research(
             workspace = os.getcwd()
 
     config = _load_runtime_config(config, workspace)
+    from mira_engine.security import egress, outbound, vault
+
+    outbound.configure(config.tools.outbound)
+    egress.configure(config)
+    vault.configure(config.vault)
+    vault.ensure_default_root()
 
     sync_workspace_templates(config.workspace_path)
 

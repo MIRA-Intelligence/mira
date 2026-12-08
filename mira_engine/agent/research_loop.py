@@ -1101,9 +1101,9 @@ class ResearchAgentLoop(BaseAgentLoop):
         if auto_round >= max_rounds:
             logger.warning("Auto mode max rounds ({}) reached", max_rounds)
             return False, f"max rounds reached ({max_rounds})"
-        strict_heuristics = self._strict_heuristics_from_policy(automation_policy)
-        if strict_heuristics and self._looks_like_provider_error(final_content):
+        if self._looks_like_provider_error(final_content):
             return False, "provider error"
+        strict_heuristics = self._strict_heuristics_from_policy(automation_policy)
         if strict_heuristics and self._looks_like_failure_response(final_content):
             return False, "failure heuristic matched"
         if strict_heuristics and self._looks_like_user_input_request(final_content):
@@ -1467,13 +1467,14 @@ class ResearchAgentLoop(BaseAgentLoop):
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
-            lock = self._consolidation_locks.setdefault(key, asyncio.Lock())
+            lock = project_consolidator.get_lock(session.key)
             _mw = memory_workspace
 
             async def _consolidate_and_unlock():
                 try:
                     async with lock:
-                        await self._consolidate_memory(session, workspace_override=_mw)
+                        if await self._consolidate_memory(session, workspace_override=_mw):
+                            sessions_mgr.save(session)
                 finally:
                     self._consolidating.discard(key)
                     _task = asyncio.current_task()

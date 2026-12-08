@@ -430,15 +430,19 @@ class LocalServiceManager:
             "engine_sha256": state.get("engine_sha256"),
         }
 
+    @staticmethod
+    def _is_dir_writable(path: Path) -> bool:
+        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+
     def doctor(self) -> tuple[int, dict[str, Any]]:
         self.paths.ensure()
         status_code, status_payload = self.status()
         checks = {
             "python_executable": bool(sys.executable),
-            "config_dir_writable": self.paths.config_dir.exists(),
-            "data_dir_writable": self.paths.data_dir.exists(),
-            "logs_dir_writable": self.paths.logs_dir.exists(),
-            "runtime_dir_writable": self.paths.runtime_dir.exists(),
+            "config_dir_writable": self._is_dir_writable(self.paths.config_dir),
+            "data_dir_writable": self._is_dir_writable(self.paths.data_dir),
+            "logs_dir_writable": self._is_dir_writable(self.paths.logs_dir),
+            "runtime_dir_writable": self._is_dir_writable(self.paths.runtime_dir),
             "state_file_present": self.paths.state_file.exists(),
             "log_file_present": self.paths.log_file.exists(),
         }
@@ -450,7 +454,7 @@ class LocalServiceManager:
                 "checks": checks,
                 "log_file": str(self.paths.log_file),
                 "status": status_payload if status_code == EXIT_OK else {},
-                "agent_package_version": _current_version("mira"),
+                "agent_package_version": _current_version("mira-engine"),
             },
         )
 
@@ -536,17 +540,45 @@ class SystemdUserServiceManager(LocalServiceManager):
 
     SERVICE_MODE = "systemd-user"
 
-    def _run_systemctl(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["systemctl", "--user", *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    def _run_systemctl(self, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                ["systemctl", "--user", *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                ["systemctl", "--user", *args],
+                124,
+                "",
+                f"systemctl --user {' '.join(args)} timed out after {timeout}s",
+            )
 
-    def _write_unit(self, host: str, port: int) -> None:
+    def _write_unit(
+        self,
+        host: str,
+        port: int,
+        *,
+        home: str | None = None,
+        config_path: str | None = None,
+    ) -> None:
         self.paths.systemd_unit.parent.mkdir(parents=True, exist_ok=True)
         exec_start = _gateway_service_command(host, port)
+        env_lines = [
+            "Environment=PYTHONUNBUFFERED=1",
+            f"Environment=MIRA_SERVICE_MODE={self.SERVICE_MODE}",
+            "Environment=PYINSTALLER_RESET_ENVIRONMENT=1",
+        ]
+        if home:
+            resolved_home = str(Path(home).expanduser())
+            env_lines.append(f"Environment=HOME={resolved_home}")
+            env_lines.append(f"Environment=MIRA_HOME={Path(resolved_home) / '.mira'}")
+        if config_path:
+            env_lines.append(f"Environment=MIRA_CONFIG_PATH={Path(config_path).expanduser()}")
+        env_block = "\n".join(env_lines)
         content = f"""[Unit]
 Description=Mira Local Agent Service
 After=network.target
@@ -556,7 +588,7 @@ Type=simple
 ExecStart={exec_start}
 Restart=always
 RestartSec=2
-Environment=PYTHONUNBUFFERED=1
+{env_block}
 StandardOutput=append:{self.paths.log_file}
 StandardError=append:{self.paths.log_file}
 
@@ -578,7 +610,9 @@ WantedBy=default.target
         state = self.load_state()
         self._write_unit(
             str(state.get("host", "127.0.0.1")),
-            int(state.get("port", DEFAULT_PORT))
+            int(state.get("port", DEFAULT_PORT)),
+            home=home or state.get("home"),
+            config_path=config_path or state.get("config_path"),
         )
         self._run_systemctl("daemon-reload")
         enable = self._run_systemctl("enable", SYSTEMD_UNIT_NAME)

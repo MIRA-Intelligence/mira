@@ -2120,13 +2120,14 @@ class BaseAgentLoop:
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
-            lock = self._consolidation_locks.setdefault(key, asyncio.Lock())
+            lock = project_consolidator.get_lock(session.key)
             _mw = memory_workspace
 
             async def _consolidate_and_unlock():
                 try:
                     async with lock:
-                        await self._consolidate_memory(session, workspace_override=_mw)
+                        if await self._consolidate_memory(session, workspace_override=_mw):
+                            sessions_mgr.save(session)
                 finally:
                     self._consolidating.discard(key)
                     _task = asyncio.current_task()

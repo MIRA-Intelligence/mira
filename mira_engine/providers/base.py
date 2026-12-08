@@ -519,6 +519,10 @@ class LLMProvider(ABC):
             return True
 
         lower = (response.content or "").lower()
+        if any(marker in lower for marker in cls._NON_RETRYABLE_429_ERROR_TOKENS):
+            return False
+        if any(marker in lower for marker in cls._NON_RETRYABLE_429_TEXT_MARKERS):
+            return False
         return any(marker in lower for marker in cls._TRANSIENT_ERROR_MARKERS)
 
     async def _sleep_with_heartbeat(
