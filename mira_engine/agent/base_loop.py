@@ -218,7 +218,14 @@ class BaseAgentLoop:
         self.restrict_to_workspace = restrict_to_workspace
         self._unified_session = unified_session
         self._start_time = time.time()
-        self._last_usage: dict[str, int] = {}
+        self._turn_usage_var: ContextVar[dict[str, int] | None] = ContextVar(
+            f"mira_turn_usage_{id(self)}", default=None
+        )
+        self._turn_tokens_var: ContextVar[int | None] = ContextVar(
+            f"mira_turn_tokens_{id(self)}", default=None
+        )
+        self._last_usage_fallback: dict[str, int] = {}
+        self._last_loop_tokens_used_fallback: int = 0
 
         self.context = ContextBuilder(
             workspace,
@@ -261,9 +268,13 @@ class BaseAgentLoop:
         self._consolidation_tasks: set[asyncio.Task] = set()  # Strong refs to in-flight tasks
         self._consolidation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._active_tasks: dict[str, list[asyncio.Task]] = {}  # session_key -> tasks
-        self._last_loop_tokens_used: int = 0
         self._processing_lock = asyncio.Lock()
-        # Runtime swap saved while a turn held the lock; applied when it ends.
+        self._active_stream_turns: int = 0
+        self._stream_turns_drained = asyncio.Event()
+        self._stream_turns_drained.set()
+        self._runtime_swap_waiting = asyncio.Event()
+        self._runtime_swap_waiting.set()
+        # Runtime swap saved while a turn held the lock or streamed; applied once drained.
         self._pending_runtime_swap: Callable[[], Awaitable[None]] | None = None
         self._runtime_swap_task: asyncio.Task[None] | None = None
         # Shared registry for `exec(background=true)` jobs. Lives for the whole
@@ -277,6 +288,38 @@ class BaseAgentLoop:
         register_builtin_commands(self._command_router)
         self._dream_config: DreamConfig | None = None
         self._rebuild_memory_helpers()
+
+    @property
+    def _last_usage(self) -> dict[str, int]:
+        var = getattr(self, "_turn_usage_var", None)
+        if var is not None:
+            val = var.get()
+            if val is not None:
+                return val
+        return getattr(self, "_last_usage_fallback", {})
+
+    @_last_usage.setter
+    def _last_usage(self, value: dict[str, int]) -> None:
+        var = getattr(self, "_turn_usage_var", None)
+        if var is not None:
+            var.set(value)
+        self._last_usage_fallback = value
+
+    @property
+    def _last_loop_tokens_used(self) -> int:
+        var = getattr(self, "_turn_tokens_var", None)
+        if var is not None:
+            val = var.get()
+            if val is not None:
+                return val
+        return getattr(self, "_last_loop_tokens_used_fallback", 0)
+
+    @_last_loop_tokens_used.setter
+    def _last_loop_tokens_used(self, value: int) -> None:
+        var = getattr(self, "_turn_tokens_var", None)
+        if var is not None:
+            var.set(value)
+        self._last_loop_tokens_used_fallback = value
 
     def _rebuild_memory_helpers(self) -> None:
         generation_max_tokens = getattr(getattr(self.provider, "generation", None), "max_tokens", None)
@@ -383,20 +426,27 @@ class BaseAgentLoop:
                 mcp_servers=mcp_servers,
             )
 
-        idle = not self._processing_lock.locked() and (
-            self._runtime_swap_task is None or self._runtime_swap_task.done()
+        idle = (
+            not self._processing_lock.locked()
+            and self._active_stream_turns == 0
+            and (self._runtime_swap_task is None or self._runtime_swap_task.done())
         )
         if idle:
             # Nothing running: swap now, so errors reach the caller as before.
             self._pending_runtime_swap = None
-            async with self._processing_lock:
-                await _swap()
+            self._runtime_swap_waiting.clear()
+            try:
+                async with self._processing_lock:
+                    await self._stream_turns_drained.wait()
+                    await _swap()
+            finally:
+                self._runtime_swap_waiting.set()
             return
         # Newest settings win if several saves arrive during one turn.
         self._pending_runtime_swap = _swap
         if self._runtime_swap_task is None or self._runtime_swap_task.done():
             self._runtime_swap_task = asyncio.create_task(self._apply_pending_runtime_swap())
-        logger.info("Runtime limits applied; provider/workspace swap deferred until the current turn ends")
+        logger.info("Runtime limits applied; provider/workspace swap deferred until active turns end")
 
     def _apply_runtime_limits(
         self,
@@ -421,16 +471,21 @@ class BaseAgentLoop:
             subagents.max_iterations = self.max_iterations
 
     async def _apply_pending_runtime_swap(self) -> None:
-        while self._pending_runtime_swap is not None:
-            async with self._processing_lock:
-                swap, self._pending_runtime_swap = self._pending_runtime_swap, None
-                if swap is None:
-                    continue
-                try:
-                    await swap()
-                except Exception:
-                    # Deferred: no caller is waiting to receive the error.
-                    logger.exception("Failed to apply the deferred runtime config update")
+        self._runtime_swap_waiting.clear()
+        try:
+            while self._pending_runtime_swap is not None:
+                async with self._processing_lock:
+                    await self._stream_turns_drained.wait()
+                    swap, self._pending_runtime_swap = self._pending_runtime_swap, None
+                    if swap is None:
+                        continue
+                    try:
+                        await swap()
+                    except Exception:
+                        # Deferred: no caller is waiting to receive the error.
+                        logger.exception("Failed to apply the deferred runtime config update")
+        finally:
+            self._runtime_swap_waiting.set()
 
     async def _swap_runtime(
         self,
@@ -454,6 +509,7 @@ class BaseAgentLoop:
         """Replace provider, workspace, tools and MCP connections (caller holds the lock)."""
         next_workspace = workspace.expanduser()
         workspace_changed = next_workspace != self.workspace
+        old_provider = self.provider
 
         await self._release_mcp()
         if mcp_servers is not None:
@@ -490,7 +546,9 @@ class BaseAgentLoop:
             )
             self.sessions = SessionManager(next_workspace)
             self._project_sessions.clear()
+            self._project_contexts.clear()
 
+        self._project_consolidators.clear()
         self._session_model_runtimes.clear()
 
         self.subagents.provider = provider
@@ -508,7 +566,16 @@ class BaseAgentLoop:
 
         self.tools = ToolRegistry()
         self._register_default_tools()
+        self.subagents.shared_tools = self.tools
         self._rebuild_memory_helpers()
+
+        if old_provider is not None and old_provider is not provider:
+            aclose = getattr(old_provider, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception as exc:
+                    logger.warning("Failed to close replaced provider {}: {}", type(old_provider).__name__, exc)
 
         logger.info("Agent runtime reconfigured: model={}, workspace={}", self.model, self.workspace)
 
@@ -1824,6 +1891,9 @@ class BaseAgentLoop:
                     )
                 )
 
+            await self._runtime_swap_waiting.wait()
+            self._active_stream_turns += 1
+            self._stream_turns_drained.clear()
             try:
                 response = await self._process_message(
                     msg, on_stream=_on_stream, on_stream_end=_on_stream_end
@@ -1847,6 +1917,10 @@ class BaseAgentLoop:
                 emit_event("agent.turn.failed", level="ERROR", exception=exc)
                 set_turn_stop_reason(TURN_ERROR)
                 await self.bus.publish_outbound(self._build_error_outbound(msg, exc))
+            finally:
+                self._active_stream_turns = max(0, self._active_stream_turns - 1)
+                if self._active_stream_turns == 0:
+                    self._stream_turns_drained.set()
             return
         async with self._processing_lock:
             try:

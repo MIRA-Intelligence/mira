@@ -1042,12 +1042,18 @@ def _resolve_zip_member_path(extract_root: Path, member_name: str) -> Path | Non
     return candidate
 
 
+_MAX_UPLOAD_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_UPLOAD_FILES = 1000
+_MAX_REF_ZIP_ENTRIES = 5000
+_MAX_REF_ZIP_EXTRACTED_BYTES = 512 * 1024 * 1024
+
+
 def _extract_zip_into_references(
     archive_path: Path,
     references_dir: Path,
     project_dir: Path,
 ) -> list[dict[str, Any]]:
-    """Extract a ZIP archive into references/<zip_stem>/ with traversal checks."""
+    """Extract a ZIP archive into references/<zip_stem>/ with traversal, entry, and byte-budget checks."""
     stem = Path(archive_path.name).stem.strip() or "archive"
     extract_root = _next_available_dir(references_dir, stem)
     extracted: list[dict[str, Any]] = []
@@ -1055,22 +1061,40 @@ def _extract_zip_into_references(
 
     try:
         with zipfile.ZipFile(archive_path) as zf:
-            for member in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > _MAX_REF_ZIP_ENTRIES:
+                raise ValueError(f"zip archive exceeds {_MAX_REF_ZIP_ENTRIES} entries")
+            total_written = 0
+            for member in infos:
+                if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError(f"zip archive contains symlink: {member.filename}")
                 if member.is_dir():
                     continue
                 target = _resolve_zip_member_path(extract_root, member.filename)
                 if target is None:
                     raise ValueError(f"unsafe zip entry: {member.filename}")
                 target.parent.mkdir(parents=True, exist_ok=True)
+                file_written = 0
                 with zf.open(member, "r") as src, target.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    while chunk := src.read(65536):
+                        total_written += len(chunk)
+                        if total_written > _MAX_REF_ZIP_EXTRACTED_BYTES:
+                            raise ValueError(
+                                f"zip archive exceeds extracted size limit ({_MAX_REF_ZIP_EXTRACTED_BYTES} bytes)"
+                            )
+                        dst.write(chunk)
+                        file_written += len(chunk)
                 extracted.append({
                     "archive": archive_rel,
                     "path": target.relative_to(project_dir).as_posix(),
-                    "size": target.stat().st_size,
+                    "size": file_written,
                 })
     except zipfile.BadZipFile as exc:
+        shutil.rmtree(extract_root, ignore_errors=True)
         raise ValueError("invalid zip archive") from exc
+    except BaseException:
+        shutil.rmtree(extract_root, ignore_errors=True)
+        raise
 
     return extracted
 
@@ -2086,11 +2110,51 @@ class UiChannel(BaseChannel):
         except OSError as exc:
             logger.warning("Failed to write experiment snapshot {}: {}", snapshot_path, exc)
 
-    def _recover_snapshot_from_git_history(
-        self, project_dir: Path, exp_id: str
-    ) -> dict[str, Any] | None:
-        if not (project_dir / ".git").is_dir():
+    @staticmethod
+    def _read_git_head_marker(project_dir: Path) -> str | None:
+        """Read current git HEAD hash without spawning a subprocess whenever possible."""
+        git_dir = project_dir / ".git"
+        if not git_dir.is_dir():
             return None
+        head_file = git_dir / "HEAD"
+        try:
+            head_text = head_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if head_text.startswith("ref: "):
+            ref_name = head_text[5:].strip()
+            ref_file = git_dir / ref_name
+            try:
+                if ref_file.is_file():
+                    return ref_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+            packed_refs = git_dir / "packed-refs"
+            try:
+                if packed_refs.is_file():
+                    for line in packed_refs.read_text(encoding="utf-8").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith(("#", "^")):
+                            continue
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1] == ref_name:
+                            return parts[0]
+            except OSError:
+                pass
+            return ref_name
+        return head_text or None
+
+    def _recover_snapshots_from_git_history(
+        self, project_dir: Path, exp_ids: list[str]
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """Recover snapshots for multiple experiments in one git-history pass.
+
+        Returns ``(recovered_by_exp_id, had_transient_error)``. Callers must not
+        negatively cache misses when ``had_transient_error`` is ``True``.
+        """
+        wanted = {eid for eid in exp_ids if eid}
+        if not wanted or not (project_dir / ".git").is_dir():
+            return {}, False
         try:
             log_result = subprocess.run(
                 ["git", "log", "--format=%H", "-n", "40", "--", PLAN_FILENAME],
@@ -2101,12 +2165,16 @@ class UiChannel(BaseChannel):
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return None
+            return {}, True
         if log_result.returncode != 0:
-            return None
+            return {}, True
 
+        recovered: dict[str, dict[str, Any]] = {}
+        had_transient_error = False
         commits = [line.strip() for line in log_result.stdout.splitlines() if line.strip()]
         for commit in commits:
+            if not wanted:
+                break
             try:
                 show_result = subprocess.run(
                     ["git", "show", f"{commit}:{PLAN_FILENAME}"],
@@ -2117,6 +2185,7 @@ class UiChannel(BaseChannel):
                     check=False,
                 )
             except (OSError, subprocess.TimeoutExpired):
+                had_transient_error = True
                 continue
             if show_result.returncode != 0:
                 continue
@@ -2132,17 +2201,32 @@ class UiChannel(BaseChannel):
             for item in experiments:
                 if not isinstance(item, dict):
                     continue
-                if item.get("id") != exp_id:
+                exp_id = item.get("id")
+                if not isinstance(exp_id, str) or exp_id not in wanted:
                     continue
                 if _is_snapshot_candidate(item):
-                    return _snapshot_from_experiment(item, source=f"git:{commit[:7]}")
-        return None
+                    recovered[exp_id] = _snapshot_from_experiment(item, source=f"git:{commit[:7]}")
+                    wanted.discard(exp_id)
+        return recovered, had_transient_error
 
-    def _attach_experiment_snapshots(self, project_dir: Path, data: dict[str, Any]) -> None:
+    def _recover_snapshot_from_git_history(
+        self, project_dir: Path, exp_id: str
+    ) -> dict[str, Any] | None:
+        recovered, _ = self._recover_snapshots_from_git_history(project_dir, [exp_id])
+        return recovered.get(exp_id)
+
+    def _attach_experiment_snapshots(
+        self,
+        project_dir: Path,
+        data: dict[str, Any],
+        *,
+        plan_sig: tuple[int, int] | None = None,
+    ) -> None:
         experiments = data.get("experiments")
         if not isinstance(experiments, list):
             return
 
+        missing_items: list[tuple[str, dict[str, Any]]] = []
         for item in experiments:
             if not isinstance(item, dict):
                 continue
@@ -2156,11 +2240,51 @@ class UiChannel(BaseChannel):
                     snapshot = _snapshot_from_experiment(item, source="task_plan")
                     self._save_experiment_snapshot(project_dir, exp_id, snapshot)
                 elif item.get("status") == "completed":
-                    snapshot = self._recover_snapshot_from_git_history(project_dir, exp_id)
-                    if snapshot is not None:
-                        self._save_experiment_snapshot(project_dir, exp_id, snapshot)
+                    missing_items.append((exp_id, item))
+                    continue
             if snapshot is not None:
                 item["snapshot"] = snapshot
+
+        if not missing_items or not (project_dir / ".git").is_dir():
+            return
+
+        head_marker = self._read_git_head_marker(project_dir)
+        miss_cache: dict[tuple[str, str, tuple[int, int] | None, str], bool] = getattr(
+            self, "_git_snapshot_miss_cache", {}
+        )
+        if not hasattr(self, "_git_snapshot_miss_cache"):
+            self._git_snapshot_miss_cache = miss_cache
+        proj_key = str(project_dir.resolve())
+
+        uncached: list[tuple[str, dict[str, Any]]] = []
+        for exp_id, item in missing_items:
+            if head_marker is not None and (proj_key, head_marker, plan_sig, exp_id) in miss_cache:
+                continue
+            uncached.append((exp_id, item))
+
+        if not uncached:
+            return
+
+        if "_recover_snapshot_from_git_history" in self.__dict__:
+            recovered = {}
+            for exp_id, _ in uncached:
+                snap = self._recover_snapshot_from_git_history(project_dir, exp_id)
+                if snap is not None:
+                    recovered[exp_id] = snap
+            had_transient_error = False
+        else:
+            recovered, had_transient_error = self._recover_snapshots_from_git_history(
+                project_dir, [exp_id for exp_id, _ in uncached]
+            )
+        for exp_id, item in uncached:
+            snapshot = recovered.get(exp_id)
+            if snapshot is not None:
+                self._save_experiment_snapshot(project_dir, exp_id, snapshot)
+                item["snapshot"] = snapshot
+            elif head_marker is not None and not had_transient_error:
+                if len(miss_cache) >= 2048:
+                    miss_cache.clear()
+                miss_cache[(proj_key, head_marker, plan_sig, exp_id)] = True
 
     def _load_plan_data(self, session_id: str, *, reconcile: bool = True) -> dict[str, Any] | None:
         project_dir = self._resolve_project_dir(session_id)
@@ -2171,6 +2295,8 @@ class UiChannel(BaseChannel):
             return None
 
         try:
+            st = plan_path.stat()
+            before_sig = (st.st_mtime_ns, st.st_size)
             data = json.loads(plan_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError) as exc:
             raise ValueError(f"Failed to read {plan_path}: {exc}") from exc
@@ -2179,14 +2305,21 @@ class UiChannel(BaseChannel):
 
         if reconcile and self._reconcile_plan_data(project_dir, data):
             try:
-                plan_path.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+                from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+
+                with interprocess_lock(plan_path):
+                    cur_st = plan_path.stat()
+                    if (cur_st.st_mtime_ns, cur_st.st_size) == before_sig:
+                        atomic_write_text(
+                            plan_path,
+                            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                        )
+                        new_st = plan_path.stat()
+                        before_sig = (new_st.st_mtime_ns, new_st.st_size)
             except OSError as exc:
                 logger.warning("Failed to write reconciled {}: {}", plan_path, exc)
 
-        self._attach_experiment_snapshots(project_dir, data)
+        self._attach_experiment_snapshots(project_dir, data, plan_sig=before_sig)
         return data
 
     def _persist_plan_patch(self, project_dir: Path, patch: dict[str, Any]) -> None:
@@ -3958,22 +4091,26 @@ class UiChannel(BaseChannel):
             return web.json_response(None)
 
         try:
-            data = self._load_plan_data(session_id)
+            data = await asyncio.to_thread(self._load_plan_data, session_id)
         except ValueError as exc:
             logger.warning(str(exc))
             return web.json_response({"error": str(exc)}, status=500)
         project_dir = self._resolve_project_dir(session_id)
         if project_dir is not None:
-            from mira_engine.workflows import JsonWorkflowRepository
-            from mira_engine.workflows.experiments import project_experiments
-            from mira_engine.workflows.legacy import LegacyProjectImporter, link_legacy_experiments
+            def _load_workflow_records() -> list[dict[str, Any]]:
+                from mira_engine.workflows import JsonWorkflowRepository
+                from mira_engine.workflows.experiments import project_experiments
+                from mira_engine.workflows.legacy import LegacyProjectImporter, link_legacy_experiments
 
-            repository = JsonWorkflowRepository(project_dir, session_id)
-            LegacyProjectImporter(repository).import_if_needed()
-            records = project_experiments(repository)
-            if data is not None:
-                # Old experiments stay as served from task_plan.json; imported Runs only link to them.
-                records = link_legacy_experiments(data, records)
+                repository = JsonWorkflowRepository(project_dir, session_id)
+                LegacyProjectImporter(repository).import_if_needed()
+                records = project_experiments(repository)
+                if data is not None:
+                    # Old experiments stay as served from task_plan.json; imported Runs only link to them.
+                    records = link_legacy_experiments(data, records)
+                return records
+
+            records = await asyncio.to_thread(_load_workflow_records)
             if records:
                 data = {**(data or {}), "experiments": [*(data or {}).get("experiments", []), *records]}
         if data is None:
@@ -4631,6 +4768,13 @@ class UiChannel(BaseChannel):
         except Exception:
             return [], web.json_response({"error": "expected multipart/form-data"}, status=400)
         uploaded: list[dict[str, Any]] = []
+        created_paths: list[Path] = []
+        total_bytes = 0
+
+        def _cleanup_created() -> None:
+            for p in reversed(created_paths):
+                p.unlink(missing_ok=True)
+
         while True:
             part = await multipart.next()
             if part is None:
@@ -4638,18 +4782,34 @@ class UiChannel(BaseChannel):
             if part.name != "files" or not part.filename:
                 await part.release()
                 continue
+            if len(uploaded) >= _MAX_UPLOAD_FILES:
+                await part.release()
+                _cleanup_created()
+                return [], web.json_response({"error": f"too many files (limit {_MAX_UPLOAD_FILES})"}, status=400)
             destination = _resolve_upload_destination(upload_dir, part.filename, preserve_relative_path=True)
             if destination is None:
                 await part.release()
+                _cleanup_created()
                 return [], web.json_response({"error": f"unsafe upload path: {part.filename}"}, status=400)
             size = 0
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with destination.open("wb") as f:
+                    created_paths.append(destination)
                     while chunk := await part.read_chunk():
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_UPLOAD_TOTAL_BYTES:
+                            f.close()
+                            await part.release()
+                            _cleanup_created()
+                            return [], web.json_response(
+                                {"error": f"upload exceeds size limit ({_MAX_UPLOAD_TOTAL_BYTES} bytes)"},
+                                status=413,
+                            )
                         f.write(chunk)
                         size += len(chunk)
             except OSError as exc:
+                _cleanup_created()
                 logger.warning("Failed to write uploaded file {}: {}", destination, exc)
                 return [], web.json_response({"error": str(exc)}, status=500)
             uploaded.append({
@@ -4756,6 +4916,12 @@ class UiChannel(BaseChannel):
 
         uploaded: list[dict[str, Any]] = []
         extracted: list[dict[str, Any]] = []
+        created_paths: list[Path] = []
+        total_bytes = 0
+
+        def _cleanup_created() -> None:
+            for p in reversed(created_paths):
+                p.unlink(missing_ok=True)
 
         while True:
             part = await multipart.next()
@@ -4767,6 +4933,13 @@ class UiChannel(BaseChannel):
             if not part.filename:
                 await part.release()
                 continue
+            if len(uploaded) >= _MAX_UPLOAD_FILES:
+                await part.release()
+                _cleanup_created()
+                return web.json_response(
+                    {"error": f"too many files (limit {_MAX_UPLOAD_FILES})"},
+                    status=400,
+                )
 
             preserve_relative_path = target == "data"
             destination = _resolve_upload_destination(
@@ -4777,6 +4950,7 @@ class UiChannel(BaseChannel):
             if destination is None:
                 await part.release()
                 if preserve_relative_path:
+                    _cleanup_created()
                     return web.json_response(
                         {"error": f"unsafe upload path: {part.filename}"},
                         status=400,
@@ -4785,6 +4959,8 @@ class UiChannel(BaseChannel):
             if target == "references":
                 suffix = destination.suffix.lower()
                 if suffix not in {".pdf", ".zip"}:
+                    await part.release()
+                    _cleanup_created()
                     return web.json_response(
                         {
                             "error": (
@@ -4798,13 +4974,24 @@ class UiChannel(BaseChannel):
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with destination.open("wb") as f:
+                    created_paths.append(destination)
                     while True:
                         chunk = await part.read_chunk()
                         if not chunk:
                             break
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_UPLOAD_TOTAL_BYTES:
+                            f.close()
+                            await part.release()
+                            _cleanup_created()
+                            return web.json_response(
+                                {"error": f"upload exceeds size limit ({_MAX_UPLOAD_TOTAL_BYTES} bytes)"},
+                                status=413,
+                            )
                         f.write(chunk)
                         size += len(chunk)
             except OSError as exc:
+                _cleanup_created()
                 logger.warning("Failed to write uploaded file {}: {}", destination, exc)
                 return web.json_response({"error": str(exc)}, status=500)
 
@@ -4816,11 +5003,15 @@ class UiChannel(BaseChannel):
             if target == "references" and destination.suffix.lower() == ".zip":
                 try:
                     extracted.extend(
-                        _extract_zip_into_references(destination, upload_dir, project_dir)
+                        await asyncio.to_thread(
+                            _extract_zip_into_references, destination, upload_dir, project_dir
+                        )
                     )
                 except ValueError as exc:
+                    _cleanup_created()
                     return web.json_response({"error": str(exc)}, status=400)
                 except OSError as exc:
+                    _cleanup_created()
                     logger.warning(
                         "Failed to extract reference archive {}: {}",
                         destination,

@@ -62,17 +62,71 @@ class ResearchAgentLoop(BaseAgentLoop):
         self._session_run_modes: dict[str, str] = {}
         self._session_agent_profiles: dict[str, str] = {}
         self._session_automation_policies: dict[str, dict[str, Any] | None] = {}
-        self._last_task_plan_guard_issues: list[str] = []
-        self._last_task_plan_guard_repairable_issues: list[str] = []
-        self._last_task_plan_guard_fatal_issues: list[str] = []
-        self._last_task_plan_guard_fixed: bool = False
-        self._last_task_plan_guard_blocking: bool = False
+        import contextvars
+
+        self._guard_state_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+            f"mira_task_plan_guard_{id(self)}", default=None
+        )
         # Cumulative tokens consumed by each session, surfaced to UI clients
         # via progress / response metadata so users can monitor usage against
         # their automation token budget. Cleared when the session is reset
         # (e.g. via the /new slash command). Lives in memory only; restoring
         # a session after engine restart starts the counter back at zero.
         self._session_tokens_used: dict[str, int] = {}
+
+    def _guard_state(self) -> dict[str, Any]:
+        var = getattr(self, "_guard_state_var", None)
+        if var is None:
+            state = getattr(self, "_guard_state_fallback", None)
+            if state is None:
+                state = {"issues": [], "repairable": [], "fatal": [], "fixed": False, "blocking": False}
+                self._guard_state_fallback = state
+            return state
+        state = var.get()
+        if state is None:
+            state = {"issues": [], "repairable": [], "fatal": [], "fixed": False, "blocking": False}
+            var.set(state)
+        return state
+
+    @property
+    def _last_task_plan_guard_issues(self) -> list[str]:
+        return self._guard_state()["issues"]
+
+    @_last_task_plan_guard_issues.setter
+    def _last_task_plan_guard_issues(self, value: list[str]) -> None:
+        self._guard_state()["issues"] = value
+
+    @property
+    def _last_task_plan_guard_repairable_issues(self) -> list[str]:
+        return self._guard_state()["repairable"]
+
+    @_last_task_plan_guard_repairable_issues.setter
+    def _last_task_plan_guard_repairable_issues(self, value: list[str]) -> None:
+        self._guard_state()["repairable"] = value
+
+    @property
+    def _last_task_plan_guard_fatal_issues(self) -> list[str]:
+        return self._guard_state()["fatal"]
+
+    @_last_task_plan_guard_fatal_issues.setter
+    def _last_task_plan_guard_fatal_issues(self, value: list[str]) -> None:
+        self._guard_state()["fatal"] = value
+
+    @property
+    def _last_task_plan_guard_fixed(self) -> bool:
+        return bool(self._guard_state()["fixed"])
+
+    @_last_task_plan_guard_fixed.setter
+    def _last_task_plan_guard_fixed(self, value: bool) -> None:
+        self._guard_state()["fixed"] = bool(value)
+
+    @property
+    def _last_task_plan_guard_blocking(self) -> bool:
+        return bool(self._guard_state()["blocking"])
+
+    @_last_task_plan_guard_blocking.setter
+    def _last_task_plan_guard_blocking(self, value: bool) -> None:
+        self._guard_state()["blocking"] = bool(value)
 
     def _apply_runtime_limits(self, *, auto_max_rounds: int | None = None, **limits: Any) -> None:
         super()._apply_runtime_limits(**limits)

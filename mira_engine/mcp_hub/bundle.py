@@ -116,6 +116,7 @@ def stage_archive(archive: Path, token: str) -> int:
             if len(infos) > MAX_FILES:
                 raise BundleError(f"the archive has more than {MAX_FILES} entries")
             total = 0
+            written = 0
             for info in infos:
                 name = PurePosixPath(info.filename.replace("\\", "/"))
                 if name.is_absolute() or ".." in name.parts:
@@ -134,7 +135,11 @@ def stage_archive(archive: Path, token: str) -> int:
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, target.open("wb") as out:
-                    shutil.copyfileobj(src, out)
+                    while chunk := src.read(65536):
+                        written += len(chunk)
+                        if written > MAX_EXTRACTED_BYTES:
+                            raise BundleError("the archive is larger than 4 GB when extracted")
+                        out.write(chunk)
                 mode = (info.external_attr >> 16) & 0o777
                 if mode & 0o100:
                     target.chmod(0o755)

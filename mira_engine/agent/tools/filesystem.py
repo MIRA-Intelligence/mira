@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import mimetypes
 import sys
@@ -258,10 +259,13 @@ class _FsTool(Tool):
     )
 )
 class ReadFileTool(_FsTool):
-    """Read file contents with optional line-based pagination."""
+    """Read file contents with bounded streaming line-based pagination."""
 
     _MAX_CHARS = 128_000
     _DEFAULT_LIMIT = 2000
+    _MAX_IMAGE_BYTES = 20 * 1024 * 1024
+    _MAX_LINE_BYTES = 256 * 1024
+    _FAST_FULL_READ_BYTES = 2 * 1024 * 1024
 
     @property
     def name(self) -> str:
@@ -278,6 +282,195 @@ class ReadFileTool(_FsTool):
     def read_only(self) -> bool:
         return True
 
+    @staticmethod
+    def _decode_utf8_prefix(raw: bytes) -> str:
+        """Decode UTF-8 bytes, trimming an incomplete trailing multi-byte sequence if sliced."""
+        for trim in range(4):
+            chunk = raw[:-trim] if trim else raw
+            try:
+                return chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                if trim == 3 or len(raw) <= trim + 1:
+                    raise
+        raise UnicodeDecodeError("utf-8", raw, 0, len(raw), "invalid utf-8")
+
+    def _read_bounded_line(self, handle: Any, *, max_bytes: int) -> tuple[bytes, bool, bool]:
+        """Read one line bounded to ``max_bytes``.
+
+        Returns ``(prefix_bytes, was_truncated, eof)``. When truncated, the
+        remainder of the line up to the next newline is discarded in fixed chunks.
+        """
+        data = handle.readline(max_bytes + 1)
+        if not data:
+            return b"", False, True
+        if len(data) <= max_bytes or data.endswith(b"\n"):
+            return data, False, False
+        # Drain the rest of the oversized line without unbounded buffering.
+        while True:
+            extra = handle.readline(65536)
+            if not extra or extra.endswith(b"\n"):
+                break
+        return data[:max_bytes], True, False
+
+    def _read_sync(self, fp: Path, path: str, offset: int, limit: int | None) -> Any:
+        file_size = fp.stat().st_size
+        if file_size == 0:
+            return f"(Empty file: {path})"
+
+        with fp.open("rb") as f:
+            head = f.read(64)
+            mime = detect_image_mime(head) or mimetypes.guess_type(path)[0]
+            if mime and mime.startswith("image/"):
+                if not self._supports_vision:
+                    return (
+                        f"(Image file: {path} — {file_size:,} bytes, {mime}. "
+                        "The current model has no vision support, so the image "
+                        "cannot be shown. Switch to a vision-capable model to "
+                        "view it.)"
+                    )
+                if file_size > self._MAX_IMAGE_BYTES:
+                    return (
+                        f"Error: Image file {path} is too large "
+                        f"({file_size:,} bytes; limit {self._MAX_IMAGE_BYTES:,} bytes)."
+                    )
+                raw = fp.read_bytes()
+                return build_image_content_blocks(raw, mime, str(fp), f"(Image file: {path})")
+
+            # Fast binary check on an initial bounded sample before streaming.
+            f.seek(0)
+            sample = f.read(min(8192, file_size))
+            if b"\x00" in sample:
+                return (
+                    f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                    "Only UTF-8 text and images are supported."
+                )
+            try:
+                self._decode_utf8_prefix(sample)
+            except UnicodeDecodeError:
+                return (
+                    f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                    "Only UTF-8 text and images are supported."
+                )
+
+            f.seek(0)
+            # Keep skill instructions on the numbered-text path even for a
+            # one-line file, so successful loads have an unambiguous signature.
+            if offset == 1 and limit is None and fp.name.lower() != "skill.md":
+                probe_limit = max(self._MAX_CHARS * 4 + 4, self._MAX_LINE_BYTES)
+                first_raw, first_trunc, _ = self._read_bounded_line(f, max_bytes=probe_limit)
+                if not first_trunc and b"\n" not in first_raw and not f.read(1):
+                    try:
+                        text_content = first_raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return (
+                            f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                            "Only UTF-8 text and images are supported."
+                        )
+                    if len(text_content) > self._MAX_CHARS:
+                        return (
+                            text_content[: self._MAX_CHARS]
+                            + f"\n\n... (truncated — file is {len(text_content):,} chars, limit {self._MAX_CHARS:,})"
+                            + "\n(File too large)"
+                        )
+                    return text_content
+                if first_trunc and b"\n" not in first_raw and not f.read(1):
+                    try:
+                        prefix_text = self._decode_utf8_prefix(first_raw)
+                    except UnicodeDecodeError:
+                        return (
+                            f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                            "Only UTF-8 text and images are supported."
+                        )
+                    return (
+                        prefix_text[: self._MAX_CHARS]
+                        + f"\n\n... (truncated — file is {file_size:,} bytes, limit {self._MAX_CHARS:,} chars)"
+                        + "\n(File too large)"
+                    )
+                f.seek(0)
+
+            if offset < 1:
+                offset = 1
+            effective_limit = limit or self._DEFAULT_LIMIT
+            line_no = 0
+            selected: list[str] = []
+            chars = 0
+            stopped_by_limit = False
+
+            while True:
+                raw_line, line_truncated, eof = self._read_bounded_line(f, max_bytes=self._MAX_LINE_BYTES)
+                if eof:
+                    break
+                line_no += 1
+                if line_no < offset:
+                    continue
+                try:
+                    decoded = (
+                        self._decode_utf8_prefix(raw_line)
+                        if line_truncated
+                        else raw_line.decode("utf-8")
+                    )
+                except UnicodeDecodeError:
+                    return (
+                        f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                        "Only UTF-8 text and images are supported."
+                    )
+                line_text = decoded.rstrip("\r\n")
+                if line_truncated:
+                    line_text += " ... (line truncated)"
+                formatted = f"{line_no}| {line_text}"
+                if selected and chars + len(formatted) + 1 > self._MAX_CHARS:
+                    stopped_by_limit = True
+                    break
+                if not selected and len(formatted) > self._MAX_CHARS:
+                    formatted = formatted[: self._MAX_CHARS] + " ... (line truncated)"
+                selected.append(formatted)
+                chars += len(formatted) + 1
+                if len(selected) >= effective_limit:
+                    stopped_by_limit = True
+                    break
+
+            if not selected:
+                return f"Error: offset {offset} is beyond end of file ({line_no} lines)"
+
+            end = offset + len(selected) - 1
+            result = "\n".join(selected)
+
+            if file_size <= self._FAST_FULL_READ_BYTES:
+                total = line_no
+                if stopped_by_limit:
+                    # Count remaining lines cheaply for small/medium files.
+                    if end < line_no:
+                        # The line that tripped MAX_CHARS was already counted in line_no.
+                        pass
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        total += chunk.count(b"\n")
+                    # If the file does not end with a trailing newline, check last byte.
+                    if total == line_no and end == line_no:
+                        f.seek(file_size - 1)
+                        if f.read(1) != b"\n":
+                            pass
+                if end < total:
+                    result += (
+                        f"\n\n(Showing lines {offset}-{end} of {total}. "
+                        f"Use offset={end + 1} to continue.)"
+                    )
+                else:
+                    result += f"\n\n(End of file — {total} lines total)"
+                return result
+
+            has_more = (end < line_no) or bool(f.read(1))
+            if has_more:
+                result += (
+                    f"\n\n(Showing lines {offset}-{end} of {file_size:,}-byte file. "
+                    f"Use offset={end + 1} to continue.)"
+                )
+            else:
+                result += f"\n\n(End of file — {end} lines total)"
+            return result
+
     async def execute(
         self,
         path: str | None = None,
@@ -293,73 +486,7 @@ class ReadFileTool(_FsTool):
                 return f"Error: File not found: {path}"
             if not fp.is_file():
                 return f"Error: Not a file: {path}"
-
-            raw = fp.read_bytes()
-            if not raw:
-                return f"(Empty file: {path})"
-
-            mime = detect_image_mime(raw) or mimetypes.guess_type(path)[0]
-            if mime and mime.startswith("image/"):
-                if not self._supports_vision:
-                    return (
-                        f"(Image file: {path} — {len(raw):,} bytes, {mime}. "
-                        "The current model has no vision support, so the image "
-                        "cannot be shown. Switch to a vision-capable model to "
-                        "view it.)"
-                    )
-                return build_image_content_blocks(raw, mime, str(fp), f"(Image file: {path})")
-
-            try:
-                text_content = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                return (
-                    f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
-                    "Only UTF-8 text and images are supported."
-                )
-
-            # Keep skill instructions on the numbered-text path even for a
-            # one-line file, so successful loads have an unambiguous signature.
-            if offset == 1 and limit is None and "\n" not in text_content and fp.name.lower() != "skill.md":
-                if len(text_content) > self._MAX_CHARS:
-                    return (
-                        text_content[: self._MAX_CHARS]
-                        + f"\n\n... (truncated — file is {len(text_content):,} chars, limit {self._MAX_CHARS:,})"
-                        + "\n(File too large)"
-                    )
-                return text_content
-
-            all_lines = text_content.splitlines()
-            total = len(all_lines)
-            if offset < 1:
-                offset = 1
-            if offset > total:
-                return f"Error: offset {offset} is beyond end of file ({total} lines)"
-
-            start = offset - 1
-            effective_limit = limit or self._DEFAULT_LIMIT
-            end = min(start + effective_limit, total)
-            numbered = [f"{start + i + 1}| {line}" for i, line in enumerate(all_lines[start:end])]
-            result = "\n".join(numbered)
-
-            if len(result) > self._MAX_CHARS:
-                trimmed: list[str] = []
-                chars = 0
-                for line in numbered:
-                    chars += len(line) + 1
-                    if chars > self._MAX_CHARS:
-                        break
-                    trimmed.append(line)
-                end = start + len(trimmed)
-                result = "\n".join(trimmed)
-
-            if end < total:
-                result += (
-                    f"\n\n(Showing lines {offset}-{end} of {total}. "
-                    f"Use offset={end + 1} to continue.)"
-                )
-            else:
-                result += f"\n\n(End of file — {total} lines total)"
-            return result
+            return await asyncio.to_thread(self._read_sync, fp, path, offset, limit)
         except PermissionError as e:
             return f"Error: {e}"
         except Exception as e:

@@ -1119,3 +1119,113 @@ async def test_model_refusals_reach_the_client_with_their_error_code(
     ok = await loop._process_message(InboundMessage(channel="ui", sender_id="u", chat_id="PRJ-1", content="again"))
     assert ok.content == "ok"
     assert "error_code" not in ok.metadata
+
+
+async def test_reconfigure_during_streaming_turn_defers_swap_until_turn_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR-07: Streaming turns must block runtime swap until finished without blocking settings save."""
+    loop = _make_real_loop(tmp_path)
+    closed_providers: list[object] = []
+
+    class _ClosableProvider(_NoopProvider):
+        async def aclose(self) -> None:
+            closed_providers.append(self)
+
+    old_provider = _ClosableProvider()
+    new_provider = _ClosableProvider()
+    loop.provider = old_provider
+    old_tools = loop.tools
+
+    turn_entered = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    async def fake_process_message(msg, on_stream=None, on_stream_end=None, **kwargs):
+        turn_entered.set()
+        await release_turn.wait()
+        # Provider & tools must remain intact throughout the active streaming turn.
+        assert loop.provider is old_provider
+        assert loop.tools is old_tools
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    monkeypatch.setattr(loop, "_process_message", fake_process_message)
+
+    msg = InboundMessage(
+        channel="ui",
+        sender_id="u",
+        chat_id="stream-1",
+        content="hello",
+        metadata={"_wants_stream": True},
+    )
+    turn_task = asyncio.create_task(loop._dispatch_with_context(msg))
+    await asyncio.wait_for(turn_entered.wait(), timeout=2)
+
+    await asyncio.wait_for(
+        loop.reconfigure_runtime(**_reconfigure_kwargs(tmp_path, new_provider, max_iterations=11, temperature=0.3)),
+        timeout=1,
+    )
+    # Safe limits apply immediately, but provider/tools must wait for streaming turn drain.
+    assert loop.max_iterations == 11
+    assert loop.temperature == 0.3
+    assert loop.provider is old_provider
+    assert loop.tools is old_tools
+    assert closed_providers == []
+
+    release_turn.set()
+    await asyncio.wait_for(turn_task, timeout=2)
+    assert loop._runtime_swap_task is not None
+    await asyncio.wait_for(loop._runtime_swap_task, timeout=2)
+
+    assert loop.provider is new_provider
+    assert loop.tools is not old_tools
+    assert loop.subagents.shared_tools is loop.tools
+    assert closed_providers == [old_provider]
+
+
+async def test_swap_runtime_rebinds_subagent_shared_tools_and_clears_project_consolidators(
+    tmp_path: Path,
+) -> None:
+    loop = _make_real_loop(tmp_path)
+    loop._project_consolidators["proj-a"] = object()  # type: ignore[assignment]
+    old_tools = loop.tools
+
+    await loop.reconfigure_runtime(**_reconfigure_kwargs(tmp_path, _NoopProvider()))
+
+    assert loop.tools is not old_tools
+    assert loop.subagents.shared_tools is loop.tools
+    assert loop._project_consolidators == {}
+
+
+async def test_concurrent_set_plan_calls_stay_isolated_per_task(tmp_path: Path) -> None:
+    from mira_engine.agent.tools.plan import SetPlanTool
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    tool = SetPlanTool()
+
+    both_bound = asyncio.Event()
+    bound_count = 0
+
+    async def run_for(project_dir: Path, summary: str) -> str:
+        nonlocal bound_count
+        tool.set_project_dir(str(project_dir))
+        bound_count += 1
+        if bound_count == 2:
+            both_bound.set()
+        await asyncio.wait_for(both_bound.wait(), timeout=2)
+        return await tool.execute(phase="draft", draft={"summary": summary, "experiments": []})
+
+    res_a, res_b = await asyncio.gather(
+        asyncio.create_task(run_for(proj_a, "Summary A")),
+        asyncio.create_task(run_for(proj_b, "Summary B")),
+    )
+    assert "Saved plan draft" in res_a and "Saved plan draft" in res_b
+    import json
+
+    data_a = json.loads((proj_a / "task_plan.json").read_text(encoding="utf-8"))
+    data_b = json.loads((proj_b / "task_plan.json").read_text(encoding="utf-8"))
+    assert data_a["plan"]["draft"]["summary"] == "Summary A"
+    assert data_b["plan"]["draft"]["summary"] == "Summary B"
+
