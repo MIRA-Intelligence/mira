@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from mira_engine.mesh.auth import MeshHubAuthStore, discover_lan_ips
 from mira_engine.mesh.protocol import (
     DEFAULT_MAX_FRAME_BYTES,
+    FRAME_E2EE_ENVELOPE,
     FRAME_FILE_PULL_REQUEST,
     FRAME_FILE_PUSH_REQUEST,
     FRAME_FILE_TRANSFER_RESPONSE,
@@ -61,6 +62,7 @@ _ROUTED_REQUEST_TYPES = frozenset(
 )
 _ROUTED_TYPES = frozenset(
     {
+        FRAME_E2EE_ENVELOPE,
         FRAME_TOOL_REQUEST,
         FRAME_TOOL_PROGRESS,
         FRAME_TOOL_CANCEL,
@@ -421,7 +423,14 @@ class MeshHub:
             await ws.close(code=WS_CLOSE_PROTOCOL_ERROR, reason="invalid node_id")
             return None
 
-        token = str(frame.get("token") or "")
+        token = str(frame.get("token") or "").strip()
+        if not token:
+            req_headers = getattr(getattr(ws, "request", None), "headers", None)
+            if req_headers is not None:
+                auth_header = str(req_headers.get("Authorization") or "")
+                scheme, _, value = auth_header.partition(" ")
+                if scheme.lower() == "bearer" and value.strip():
+                    token = value.strip()
         if not self.auth.authenticate(node_id, token):
             logger.warning("Rejected unauthorized mesh peer {}", node_id)
             await self._send_frame(
@@ -533,13 +542,16 @@ class MeshHub:
         forwarded = dict(frame)
         forwarded["from_node"] = sender.info.node_id
 
+        expects_reply = frame_type in _ROUTED_REQUEST_TYPES or (
+            frame_type == FRAME_E2EE_ENVELOPE and bool(frame.get("expect_reply"))
+        )
         target = self._peers.get(to_node)
         if target is None:
-            if frame_type in _ROUTED_REQUEST_TYPES:
+            if expects_reply:
                 reply_type = (
-                    FRAME_TOOL_RESPONSE
-                    if frame_type == FRAME_TOOL_REQUEST
-                    else FRAME_FILE_TRANSFER_RESPONSE
+                    FRAME_FILE_TRANSFER_RESPONSE
+                    if frame_type in {FRAME_FILE_PUSH_REQUEST, FRAME_FILE_PULL_REQUEST}
+                    else FRAME_TOOL_RESPONSE
                 )
                 await self._send_frame(
                     sender.ws,
@@ -556,11 +568,11 @@ class MeshHub:
             return
 
         sent = await self._send_frame(target.ws, forwarded)
-        if not sent and frame_type in _ROUTED_REQUEST_TYPES:
+        if not sent and expects_reply:
             reply_type = (
-                FRAME_TOOL_RESPONSE
-                if frame_type == FRAME_TOOL_REQUEST
-                else FRAME_FILE_TRANSFER_RESPONSE
+                FRAME_FILE_TRANSFER_RESPONSE
+                if frame_type in {FRAME_FILE_PUSH_REQUEST, FRAME_FILE_PULL_REQUEST}
+                else FRAME_TOOL_RESPONSE
             )
             await self._send_frame(
                 sender.ws,

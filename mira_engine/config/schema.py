@@ -760,6 +760,9 @@ class MeshConfig(Base):
     tags: list[str] = Field(default_factory=list)
     hub_url: str = ""
     token: str = ""
+    account_auto_join: bool = True
+    relay_url: str = ""
+    require_e2ee_on_relay: bool = True
     allow_inbound_tools: bool = False
     allow_vault_access: bool = False
     exposed_tools: list[str] = Field(default_factory=lambda: list(DEFAULT_MESH_EXPOSED_TOOLS))

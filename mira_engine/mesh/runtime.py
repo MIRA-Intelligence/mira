@@ -1,4 +1,4 @@
-"""Unified lifecycle manager coordinating embedded MeshHub and MeshNodeClient."""
+"""Unified lifecycle manager coordinating LAN Mesh Hub/Client and MIRA Account CVM Relay."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.config.schema import Config
+from mira_engine.mesh.account_bridge import load_account_relay_credentials
 from mira_engine.mesh.auth import (
     MeshCredentialStore,
     ensure_node_id,
@@ -17,6 +18,7 @@ from mira_engine.mesh.auth import (
     resolve_node_token,
 )
 from mira_engine.mesh.client import MeshCallError, MeshNodeClient, pair_with_hub
+from mira_engine.mesh.crypto import MeshIdentity
 from mira_engine.mesh.executor import MeshToolExecutor
 from mira_engine.mesh.hub import MeshHub
 from mira_engine.mesh.protocol import PeerInfo
@@ -24,7 +26,7 @@ from mira_engine.security.host_policy import HostPolicy, load_host_policy
 
 
 class MeshRuntime:
-    """Manages optional embedded MeshHub + MeshNodeClient for a Mira instance."""
+    """Manages optional embedded LAN MeshHub, LAN MeshNodeClient, and MIRA Account Relay client."""
 
     def __init__(
         self,
@@ -37,12 +39,23 @@ class MeshRuntime:
         self._home = home
         self._policy = host_policy
         self._hub: MeshHub | None = None
-        self._client: MeshNodeClient | None = None
+        self._client: MeshNodeClient | None = None  # LAN Hub / manual pair client
+        self._relay_client: MeshNodeClient | None = None  # MIRA Account CVM Relay client
+        self._account_email: str = ""
         self._lock = asyncio.Lock()
         self._started = False
 
     def _effective_policy(self) -> HostPolicy:
         return self._policy if self._policy is not None else load_host_policy()
+
+    def _account_creds(self):
+        mesh_cfg = self._config.mesh
+        if not mesh_cfg.account_auto_join:
+            return None
+        return load_account_relay_credentials(
+            configured_relay_url=mesh_cfg.relay_url,
+            home=self._home,
+        )
 
     @property
     def enabled(self) -> bool:
@@ -50,7 +63,7 @@ class MeshRuntime:
         if policy.mesh_disabled:
             return False
         mesh = self._config.mesh
-        return bool(mesh.enabled or mesh.hub.enabled)
+        return bool(mesh.enabled or mesh.hub.enabled or self._account_creds() is not None)
 
     @property
     def hub(self) -> MeshHub | None:
@@ -58,16 +71,26 @@ class MeshRuntime:
 
     @property
     def client(self) -> MeshNodeClient | None:
+        return self._client or self._relay_client
+
+    @property
+    def lan_client(self) -> MeshNodeClient | None:
         return self._client
 
     @property
+    def relay_client(self) -> MeshNodeClient | None:
+        return self._relay_client
+
+    @property
     def active(self) -> bool:
-        return self._started and self._client is not None
+        return self._started and (self._client is not None or self._relay_client is not None)
 
     @property
     def node_id(self) -> str:
         if self._client is not None:
             return self._client.node_id
+        if self._relay_client is not None:
+            return self._relay_client.node_id
         return ensure_node_id(self._config.mesh.node_id, home=self._home)
 
     async def start(self) -> None:
@@ -83,9 +106,17 @@ class MeshRuntime:
             return
 
         mesh_cfg = self._config.mesh
-        if not (mesh_cfg.enabled or mesh_cfg.hub.enabled):
+        acct_creds = self._account_creds()
+        self._account_email = acct_creds.account_email if acct_creds is not None else ""
+
+        if not (mesh_cfg.enabled or mesh_cfg.hub.enabled or acct_creds is not None):
             return
 
+        identity = MeshIdentity.load_or_create(home=self._home)
+        node_id = ensure_node_id(mesh_cfg.node_id, home=self._home)
+        display_name = (mesh_cfg.display_name or socket.gethostname()).strip() or node_id
+
+        # 1. Optional embedded LAN Hub (for LAN direct + offline servers).
         if mesh_cfg.hub.enabled:
             self._hub = MeshHub(
                 host=mesh_cfg.hub.host,
@@ -98,15 +129,14 @@ class MeshRuntime:
             )
             await self._hub.start()
 
+        # 2. Optional LAN / manual-pair client.
         hub_url = (mesh_cfg.hub_url or "").strip()
         using_local_hub = False
         if not hub_url and self._hub is not None:
             hub_url = self._hub.local_ws_url
             using_local_hub = True
 
-        if hub_url:
-            node_id = ensure_node_id(mesh_cfg.node_id, home=self._home)
-            display_name = (mesh_cfg.display_name or socket.gethostname()).strip() or node_id
+        if hub_url and (mesh_cfg.enabled or mesh_cfg.hub.enabled):
             token = (
                 self._hub.auth.static_token
                 if using_local_hub and self._hub is not None
@@ -136,12 +166,42 @@ class MeshRuntime:
                     display_name=display_name,
                     token=token,
                     executor=executor,
+                    home=self._home,
+                    identity=identity,
+                    require_e2ee=False,
+                    use_bearer_header=False,
+                    transport_label="lan",
                     tls_ca=mesh_cfg.tls_ca,
                     default_timeout_s=float(mesh_cfg.default_tool_timeout_s),
                 )
                 await self._client.start()
                 if using_local_hub:
                     await self._client.wait_connected(timeout_s=5.0)
+
+        # 3. Automatic MIRA Account CVM Relay client (E2EE blind relay).
+        if acct_creds is not None:
+            relay_executor = MeshToolExecutor(
+                workspace=self._config.workspace_path,
+                mesh_config=mesh_cfg,
+                exec_config=self._config.tools.exec,
+                restrict_to_workspace=self._config.tools.restrict_to_workspace,
+                host_policy=policy,
+            )
+            self._relay_client = MeshNodeClient(
+                hub_url=acct_creds.relay_url,
+                node_id=node_id,
+                display_name=display_name,
+                token=acct_creds.access_token,
+                executor=relay_executor,
+                home=self._home,
+                identity=identity,
+                require_e2ee=bool(mesh_cfg.require_e2ee_on_relay),
+                use_bearer_header=True,
+                transport_label="relay",
+                tls_ca=mesh_cfg.tls_ca,
+                default_timeout_s=float(mesh_cfg.default_tool_timeout_s),
+            )
+            await self._relay_client.start()
 
         self._started = True
 
@@ -151,6 +211,9 @@ class MeshRuntime:
 
     async def _stop_locked(self) -> None:
         self._started = False
+        if self._relay_client is not None:
+            await self._relay_client.stop()
+            self._relay_client = None
         if self._client is not None:
             await self._client.stop()
             self._client = None
@@ -164,25 +227,53 @@ class MeshRuntime:
             self._config = next_config
             await self._start_locked()
 
-    def list_peers(self, *, include_self: bool = True) -> list[PeerInfo]:
+    def _merged_peers_with_transport(
+        self, *, include_self: bool = True
+    ) -> list[tuple[PeerInfo, str]]:
+        """Merge LAN and Relay peers, preferring LAN direct when a peer is on both."""
+        by_id: dict[str, tuple[PeerInfo, str]] = {}
+        if self._relay_client is not None:
+            for peer in self._relay_client.list_peers(include_self=include_self):
+                by_id[peer.node_id] = (peer, "relay")
         if self._client is not None:
-            return self._client.list_peers(include_self=include_self)
-        if self._hub is not None:
-            return self._hub.list_online_peers()
-        return []
+            for peer in self._client.list_peers(include_self=include_self):
+                by_id[peer.node_id] = (peer, "lan")
+        elif self._hub is not None and not by_id:
+            for peer in self._hub.list_online_peers():
+                if include_self or peer.node_id != self.node_id:
+                    by_id[peer.node_id] = (peer, "lan")
+        return sorted(by_id.values(), key=lambda item: item[0].node_id)
+
+    def list_peers(self, *, include_self: bool = True) -> list[PeerInfo]:
+        return [peer for peer, _transport in self._merged_peers_with_transport(include_self=include_self)]
+
+    def list_peers_with_transport(self, *, include_self: bool = True) -> list[tuple[PeerInfo, str]]:
+        return self._merged_peers_with_transport(include_self=include_self)
 
     def online_remote_peers(self) -> list[PeerInfo]:
         return self.list_peers(include_self=False)
 
+    def _pick_client_for_target(self, target: str) -> MeshNodeClient:
+        """Select the best connected transport for ``target`` (prefers LAN direct over Relay)."""
+        if self._client is not None and self._client.connected and self._client.resolve_peer(target) is not None:
+            return self._client
+        if self._relay_client is not None and self._relay_client.connected and self._relay_client.resolve_peer(target) is not None:
+            return self._relay_client
+        if self._client is not None and self._client.connected:
+            return self._client
+        if self._relay_client is not None and self._relay_client.connected:
+            return self._relay_client
+        raise MeshCallError("disconnected", "Mesh runtime is not connected to any Hub or Relay")
+
     def prompt_peers_summary(self) -> str:
         """Compact runtime summary for ContextBuilder when >=1 remote peer is online."""
-        remotes = self.online_remote_peers()
+        remotes = self._merged_peers_with_transport(include_self=False)
         if not remotes:
             return ""
         lines = [
-            "Connected LAN Mesh peers (use `mesh_peers`, `mesh_call`, or `mesh_transfer` to work on them):"
+            "Connected Mira Mesh peers (use `mesh_peers`, `mesh_call`, or `mesh_transfer` to work on them):"
         ]
-        for peer in remotes:
+        for peer, transport in remotes:
             caps = peer.capabilities
             tags = f", tags={','.join(caps.tags)}" if caps.tags else ""
             if caps.accept_inbound and caps.tools:
@@ -190,14 +281,29 @@ class MeshRuntime:
             else:
                 tools_str = "inbound disabled"
             plat = caps.platform or "unknown OS"
+            via = "LAN" if transport == "lan" else "Relay+E2EE"
             lines.append(
-                f"- `{peer.node_id}` ({peer.display_name}, {plat}{tags}): tools=[{tools_str}]"
+                f"- `{peer.node_id}` ({peer.display_name}, {plat}, via {via}{tags}): tools=[{tools_str}]"
             )
         return "\n".join(lines)
 
     def status(self) -> dict[str, Any]:
         mesh_cfg = self._config.mesh
         policy = self._effective_policy()
+        primary = self._client or self._relay_client
+        connected = bool(
+            (self._client and self._client.connected)
+            or (self._relay_client and self._relay_client.connected)
+        )
+        if connected:
+            state = "connected"
+        elif self._client is not None:
+            state = self._client.state
+        elif self._relay_client is not None:
+            state = self._relay_client.state
+        else:
+            state = "disabled"
+
         hub_info: dict[str, Any] = {
             "enabled": bool(mesh_cfg.hub.enabled) and not policy.mesh_disabled,
             "running": self._hub.running if self._hub is not None else False,
@@ -207,13 +313,27 @@ class MeshRuntime:
             "tls": self._hub.tls_enabled if self._hub is not None else False,
             "urls": self._hub.suggested_urls() if self._hub is not None else [],
         }
+        acct_creds = self._account_creds()
+        relay_info: dict[str, Any] = {
+            "auto_join": bool(mesh_cfg.account_auto_join) and not policy.mesh_disabled,
+            "signed_in": acct_creds is not None,
+            "account_email": self._account_email or (acct_creds.account_email if acct_creds else ""),
+            "connected": bool(self._relay_client and self._relay_client.connected),
+            "state": self._relay_client.state if self._relay_client is not None else "disabled",
+            "url": self._relay_client.hub_url if self._relay_client is not None else (acct_creds.relay_url if acct_creds else ""),
+            "e2ee_required": bool(mesh_cfg.require_e2ee_on_relay),
+            "last_error": self._relay_client.last_error if self._relay_client is not None else "",
+        }
         return {
             "enabled": self.enabled,
             "node_id": self.node_id,
             "display_name": mesh_cfg.display_name or socket.gethostname(),
-            "connected": self._client.connected if self._client is not None else False,
-            "state": self._client.state if self._client is not None else "disabled",
-            "last_error": self._client.last_error if self._client is not None else "",
+            "connected": connected,
+            "state": state,
+            "last_error": (
+                (self._client.last_error if self._client and not self._client.connected else "")
+                or (self._relay_client.last_error if self._relay_client and not self._relay_client.connected else "")
+            ),
             "hub_url": self._client.hub_url if self._client is not None else mesh_cfg.hub_url,
             "allow_inbound_tools": bool(
                 mesh_cfg.allow_inbound_tools
@@ -228,18 +348,19 @@ class MeshRuntime:
                 and not policy.mesh_vault_disabled
             ),
             "offline_sandbox_available": (
-                self._client.executor.offline_sandbox_status[0]
-                if self._client is not None
+                primary.executor.offline_sandbox_status[0]
+                if primary is not None
                 else False
             ),
             "exposed_tools": (
-                list(self._client.executor.exposed_tool_names)
-                if self._client is not None
+                list(primary.executor.exposed_tool_names)
+                if primary is not None
                 else []
             ),
             "peer_count": len(self.list_peers(include_self=True)),
             "remote_peer_count": len(self.online_remote_peers()),
             "hub": hub_info,
+            "relay": relay_info,
         }
 
     def create_pair_code(self, ttl_s: int | None = None) -> dict[str, Any]:
@@ -270,13 +391,15 @@ class MeshRuntime:
         hub_port: int | None = None,
         allow_inbound_tools: bool | None = None,
         allow_vault_access: bool | None = None,
+        account_auto_join: bool | None = None,
+        relay_url: str | None = None,
         allowed_callers: list[str] | None = None,
         exposed_tools: list[str] | None = None,
         tags: list[str] | None = None,
         display_name: str | None = None,
     ) -> dict[str, Any]:
         policy = self._effective_policy()
-        if policy.mesh_disabled and (enabled is True or hub_enabled is True):
+        if policy.mesh_disabled and (enabled is True or hub_enabled is True or account_auto_join is True):
             raise MeshCallError("forbidden", "Mesh networking is disabled by host policy")
         if policy.mesh_inbound_disabled and allow_inbound_tools is True:
             raise MeshCallError("forbidden", "Inbound mesh tools are disabled by host policy")
@@ -298,6 +421,10 @@ class MeshRuntime:
             mesh_cfg.allow_inbound_tools = bool(allow_inbound_tools)
         if allow_vault_access is not None:
             mesh_cfg.allow_vault_access = bool(allow_vault_access)
+        if account_auto_join is not None:
+            mesh_cfg.account_auto_join = bool(account_auto_join)
+        if relay_url is not None:
+            mesh_cfg.relay_url = relay_url.strip()
         if allowed_callers is not None:
             mesh_cfg.allowed_callers = [c.strip() for c in allowed_callers if isinstance(c, str) and c.strip()]
         if exposed_tools is not None:
@@ -401,9 +528,8 @@ class MeshRuntime:
         timeout_s: float | None = None,
         caller_context: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
-        if self._client is None:
-            raise MeshCallError("disconnected", "Mesh runtime is not connected to a Hub")
-        return await self._client.call_tool_with_meta(
+        client = self._pick_client_for_target(node_id)
+        return await client.call_tool_with_meta(
             node_id=node_id,
             tool=tool,
             params=params,
@@ -420,9 +546,8 @@ class MeshRuntime:
         overwrite: bool = True,
         timeout_s: float = 60.0,
     ) -> dict[str, Any]:
-        if self._client is None:
-            raise MeshCallError("disconnected", "Mesh runtime is not connected to a Hub")
-        return await self._client.push_file(
+        client = self._pick_client_for_target(node_id)
+        return await client.push_file(
             node_id=node_id,
             remote_path=remote_path,
             data=data,
@@ -437,9 +562,8 @@ class MeshRuntime:
         remote_path: str,
         timeout_s: float = 60.0,
     ) -> tuple[bytes, dict[str, Any]]:
-        if self._client is None:
-            raise MeshCallError("disconnected", "Mesh runtime is not connected to a Hub")
-        return await self._client.pull_file(
+        client = self._pick_client_for_target(node_id)
+        return await client.pull_file(
             node_id=node_id,
             remote_path=remote_path,
             timeout_s=timeout_s,

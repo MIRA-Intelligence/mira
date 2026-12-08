@@ -263,6 +263,16 @@ def mesh_config(
         "--allow-vault/--no-allow-vault",
         help="Allow paired peers to access this machine's Vault (enforces private session + offline sandbox)",
     ),
+    account_auto_join: bool | None = typer.Option(
+        None,
+        "--account-auto-join/--no-account-auto-join",
+        help="Automatically join the Mira Account CVM Mesh Relay (E2EE) when signed in",
+    ),
+    relay_url: str | None = typer.Option(
+        None,
+        "--relay-url",
+        help="Override CVM Mesh Relay WebSocket URL (pinned to wss://*.mira-intelligence.com)",
+    ),
     allowed_caller: list[str] | None = typer.Option(
         None,
         "--allowed-caller",
@@ -289,6 +299,10 @@ def mesh_config(
         payload["allow_inbound_tools"] = allow_inbound
     if allow_vault is not None:
         payload["allow_vault_access"] = allow_vault
+    if account_auto_join is not None:
+        payload["account_auto_join"] = account_auto_join
+    if relay_url is not None:
+        payload["relay_url"] = relay_url
     if allowed_caller is not None:
         payload["allowed_callers"] = list(allowed_caller)
     if tag is not None:
@@ -326,6 +340,10 @@ def mesh_config(
             cfg.mesh.allow_inbound_tools = payload["allow_inbound_tools"]
         if "allow_vault_access" in payload:
             cfg.mesh.allow_vault_access = payload["allow_vault_access"]
+        if "account_auto_join" in payload:
+            cfg.mesh.account_auto_join = payload["account_auto_join"]
+        if "relay_url" in payload:
+            cfg.mesh.relay_url = payload["relay_url"]
         if "allowed_callers" in payload:
             cfg.mesh.allowed_callers = payload["allowed_callers"]
         if "tags" in payload:
@@ -539,6 +557,13 @@ def mesh_status(
             f"Embedded Hub: running={hub_info.get('running')} "
             f"({hub_info.get('host')}:{hub_info.get('port')})"
         )
+    relay_info = data.get("relay") or {}
+    if relay_info:
+        console.print(
+            f"Account Relay: auto_join={relay_info.get('auto_join')}, "
+            f"signed_in={relay_info.get('signed_in')}, "
+            f"connected={relay_info.get('connected')} ({relay_info.get('url') or 'default'})"
+        )
 
 
 @mesh_app.command("peers")
@@ -561,9 +586,10 @@ def mesh_peers(
     if as_json:
         console.print_json(json.dumps(data))
         return
-    table = Table(title="Mira LAN Mesh Peers")
+    table = Table(title="Mira Mesh Peers")
     table.add_column("Node ID", style="cyan")
     table.add_column("Name")
+    table.add_column("Via")
     table.add_column("Platform")
     table.add_column("Inbound")
     table.add_column("Tools")
@@ -572,9 +598,12 @@ def mesh_peers(
         nid = peer.get("node_id", "")
         if peer.get("is_self"):
             nid = f"{nid} (self)"
+        transport = str(peer.get("transport") or "lan")
+        via = f"{transport}+E2EE" if peer.get("e2ee") else transport
         table.add_row(
             nid,
             peer.get("display_name", ""),
+            via,
             caps.get("platform", ""),
             "yes" if caps.get("accept_inbound") else "no",
             ", ".join(caps.get("tools") or []),

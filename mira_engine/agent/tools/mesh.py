@@ -63,15 +63,19 @@ class MeshPeersTool(Tool):
         if not self._runtime.active:
             return "Error: LAN Mesh is not currently connected."
         self_id = self._runtime.node_id
-        peers = self._runtime.list_peers(include_self=bool(include_self))
+        peers_with_transport = self._runtime.list_peers_with_transport(
+            include_self=bool(include_self)
+        )
         payload = {
             "self_node_id": self_id,
-            "connected": bool(self._runtime.client and self._runtime.client.connected),
+            "connected": bool(self._runtime.status().get("connected")),
             "peers": [
                 {
                     "node_id": p.node_id,
                     "display_name": p.display_name,
                     "is_self": p.node_id == self_id,
+                    "transport": transport,
+                    "e2ee": bool(p.capabilities.e2ee_pubkey),
                     "accept_inbound": p.capabilities.accept_inbound,
                     "allow_vault": p.capabilities.allow_vault,
                     "offline_sandbox_available": p.capabilities.offline_sandbox_available,
@@ -84,7 +88,7 @@ class MeshPeersTool(Tool):
                     "tags": list(p.capabilities.tags),
                     "max_transfer_mb": p.capabilities.max_transfer_mb,
                 }
-                for p in peers
+                for p, transport in peers_with_transport
             ],
         }
         return json.dumps(payload, ensure_ascii=False, indent=2)

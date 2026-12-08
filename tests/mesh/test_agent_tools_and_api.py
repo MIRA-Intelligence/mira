@@ -100,7 +100,7 @@ async def test_agent_loop_mesh_tools_scoping_and_execution(
         )
         user_msg = messages[-1]["content"]
         assert "hospital-b" in user_msg
-        assert "Connected LAN Mesh peers" in user_msg
+        assert "Connected Mira Mesh peers" in user_msg
 
         # Execute mesh_peers, mesh_call, and mesh_transfer through ToolRegistry.
         peers_out = await loop.tools.execute("mesh_peers", {})

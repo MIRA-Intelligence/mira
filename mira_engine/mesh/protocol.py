@@ -50,6 +50,7 @@ FRAME_TOOL_RESPONSE = "tool_response"
 FRAME_FILE_PUSH_REQUEST = "file_push_request"
 FRAME_FILE_PULL_REQUEST = "file_pull_request"
 FRAME_FILE_TRANSFER_RESPONSE = "file_transfer_response"
+FRAME_E2EE_ENVELOPE = "e2ee_envelope"
 
 ALL_FRAME_TYPES = frozenset(
     {
@@ -69,6 +70,7 @@ ALL_FRAME_TYPES = frozenset(
         FRAME_FILE_PUSH_REQUEST,
         FRAME_FILE_PULL_REQUEST,
         FRAME_FILE_TRANSFER_RESPONSE,
+        FRAME_E2EE_ENVELOPE,
     }
 )
 
@@ -110,6 +112,7 @@ class PeerCapabilities:
     accept_inbound: bool = False
     allow_vault: bool = False
     offline_sandbox_available: bool = False
+    e2ee_pubkey: str = ""
     platform: str = ""
     hostname: str = ""
     workspace: str = ""
@@ -125,6 +128,7 @@ class PeerCapabilities:
             "accept_inbound": self.accept_inbound,
             "allow_vault": self.allow_vault,
             "offline_sandbox_available": self.offline_sandbox_available,
+            "e2ee_pubkey": self.e2ee_pubkey,
             "platform": self.platform,
             "hostname": self.hostname,
             "workspace": self.workspace,
@@ -149,6 +153,7 @@ class PeerCapabilities:
             accept_inbound=bool(data.get("accept_inbound", False)),
             allow_vault=bool(data.get("allow_vault", False)),
             offline_sandbox_available=bool(data.get("offline_sandbox_available", False)),
+            e2ee_pubkey=str(data.get("e2ee_pubkey") or ""),
             platform=str(data.get("platform") or ""),
             hostname=str(data.get("hostname") or ""),
             workspace=str(data.get("workspace") or ""),

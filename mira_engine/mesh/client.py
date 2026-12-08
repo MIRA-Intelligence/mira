@@ -1,22 +1,27 @@
-"""Mesh Node WebSocket client: symmetric peer connection, presence, and RPC multiplexer."""
+"""Mesh Node WebSocket client: symmetric peer connection, E2EE, presence, and RPC multiplexer."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import binascii
+import ipaddress
 import ssl
 import uuid
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from mira_engine.mesh.auth import normalize_hub_url
+from mira_engine.mesh.crypto import MeshCryptoError, MeshIdentity
 from mira_engine.mesh.executor import MeshToolExecutor
 from mira_engine.mesh.protocol import (
     DEFAULT_MAX_FRAME_BYTES,
+    FRAME_E2EE_ENVELOPE,
     FRAME_FILE_PULL_REQUEST,
     FRAME_FILE_PUSH_REQUEST,
     FRAME_FILE_TRANSFER_RESPONSE,
@@ -45,6 +50,16 @@ from mira_engine.mesh.protocol import (
 )
 
 _NON_RETRYABLE_CLOSE_CODES = frozenset({WS_CLOSE_UNAUTHORIZED, WS_CLOSE_REVOKED})
+_E2EE_INNER_TYPES = frozenset(
+    {
+        FRAME_TOOL_REQUEST,
+        FRAME_TOOL_CANCEL,
+        FRAME_TOOL_RESPONSE,
+        FRAME_FILE_PUSH_REQUEST,
+        FRAME_FILE_PULL_REQUEST,
+        FRAME_FILE_TRANSFER_RESPONSE,
+    }
+)
 
 
 class MeshCallError(RuntimeError):
@@ -64,6 +79,17 @@ def _build_client_ssl(hub_url: str, tls_ca: str = "") -> ssl.SSLContext | None:
     return ssl.create_default_context()
 
 
+def _is_lan_or_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
 async def pair_with_hub(
     hub_url: str,
     *,
@@ -77,14 +103,15 @@ async def pair_with_hub(
     url = normalize_hub_url(hub_url)
     clean_id = validate_node_id(node_id)
     ssl_ctx = _build_client_ssl(url, tls_ca)
+    connect_kwargs: dict[str, Any] = {
+        "ssl": ssl_ctx,
+        "open_timeout": timeout_s,
+        "max_size": DEFAULT_MAX_FRAME_BYTES,
+    }
+    if _is_lan_or_loopback_url(url):
+        connect_kwargs["proxy"] = None
     try:
-        async with connect(
-            url,
-            ssl=ssl_ctx,
-            proxy=None,
-            open_timeout=timeout_s,
-            max_size=DEFAULT_MAX_FRAME_BYTES,
-        ) as ws:
+        async with connect(url, **connect_kwargs) as ws:
             req = make_frame(
                 FRAME_PAIR_EXCHANGE,
                 code=code,
@@ -118,7 +145,7 @@ async def pair_with_hub(
 
 
 class MeshNodeClient:
-    """Persistent full-duplex peer client connected to a Mesh Hub."""
+    """Persistent full-duplex peer client connected to a Mesh Hub or CVM Relay."""
 
     def __init__(
         self,
@@ -128,6 +155,11 @@ class MeshNodeClient:
         display_name: str,
         token: str,
         executor: MeshToolExecutor,
+        home: Path | None = None,
+        identity: MeshIdentity | None = None,
+        require_e2ee: bool = False,
+        use_bearer_header: bool = False,
+        transport_label: str = "lan",
         tls_ca: str = "",
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
         heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
@@ -138,10 +170,22 @@ class MeshNodeClient:
         self.display_name = (display_name or self.node_id).strip()
         self.token = token
         self.executor = executor
+        self.require_e2ee = bool(require_e2ee)
+        self.use_bearer_header = bool(use_bearer_header)
+        self.transport_label = transport_label
         self.tls_ca = tls_ca
         self.max_frame_bytes = max_frame_bytes
         self.heartbeat_interval_s = heartbeat_interval_s
         self.default_timeout_s = default_timeout_s
+
+        if identity is not None:
+            self._identity: MeshIdentity | None = identity
+        else:
+            try:
+                self._identity = MeshIdentity.load_or_create(home=home)
+            except Exception as exc:
+                logger.warning("Failed to initialize Mesh E2EE identity: {}", exc)
+                self._identity = None
 
         self._ws: ClientConnection | None = None
         self._hub_id: str = ""
@@ -170,6 +214,10 @@ class MeshNodeClient:
     @property
     def last_error(self) -> str:
         return self._last_error
+
+    @property
+    def public_key_b64(self) -> str:
+        return self._identity.public_key_b64 if self._identity is not None else ""
 
     def list_peers(self, *, include_self: bool = True) -> list[PeerInfo]:
         peers = list(self._peers.values())
@@ -248,6 +296,47 @@ class MeshNodeClient:
             raise MeshCallError("disconnected", "Not connected to Mesh Hub")
         await ws.send(encode_frame(frame, max_bytes=self.max_frame_bytes))
 
+    async def _send_routed_frame(
+        self,
+        *,
+        to_node: str,
+        inner_frame: dict[str, Any],
+        expect_reply: bool = False,
+        peer_pubkey_override: str = "",
+    ) -> None:
+        """Send a peer-to-peer RPC frame, wrapping in X25519+AES-GCM E2EE whenever available."""
+        peer = self._peers.get(to_node)
+        peer_pubkey = peer_pubkey_override or (peer.capabilities.e2ee_pubkey if peer else "")
+        if self._identity is not None and peer_pubkey:
+            encrypted = self._identity.encrypt_frame(
+                peer_pubkey_b64=peer_pubkey,
+                from_node=self.node_id,
+                to_node=to_node,
+                frame_id=str(inner_frame["id"]),
+                inner_frame=inner_frame,
+            )
+            envelope = make_frame(
+                FRAME_E2EE_ENVELOPE,
+                frame_id=str(inner_frame["id"]),
+                from_node=self.node_id,
+                to_node=to_node,
+                expect_reply=expect_reply,
+                sender_pubkey=encrypted["sender_pubkey"],
+                nonce=encrypted["nonce"],
+                ciphertext=encrypted["ciphertext"],
+            )
+            await self._send_frame(envelope)
+            return
+
+        if self.require_e2ee:
+            if peer is None:
+                raise MeshCallError("peer_offline", f"Peer '{to_node}' is not online")
+            raise MeshCallError(
+                "e2ee_required",
+                f"Peer '{to_node}' does not advertise an E2EE public key; refusing plaintext over relay",
+            )
+        await self._send_frame(inner_frame)
+
     async def _connection_loop(self) -> None:
         backoff = 1.0
         ssl_ctx = _build_client_ssl(self.hub_url, self.tls_ca)
@@ -255,22 +344,28 @@ class MeshNodeClient:
         while self._running:
             self._state = "connecting"
             self._connected_event.clear()
+            connect_kwargs: dict[str, Any] = {
+                "ssl": ssl_ctx,
+                "open_timeout": 15.0,
+                "max_size": self.max_frame_bytes,
+                "ping_interval": None,
+            }
+            if _is_lan_or_loopback_url(self.hub_url):
+                connect_kwargs["proxy"] = None
+            if self.use_bearer_header and self.token:
+                connect_kwargs["additional_headers"] = {"Authorization": f"Bearer {self.token}"}
+
             try:
-                async with connect(
-                    self.hub_url,
-                    ssl=ssl_ctx,
-                    proxy=None,
-                    open_timeout=15.0,
-                    max_size=self.max_frame_bytes,
-                    ping_interval=None,
-                ) as ws:
+                async with connect(self.hub_url, **connect_kwargs) as ws:
                     self._ws = ws
+                    caps_dict = self.executor.capabilities().to_dict()
+                    caps_dict["e2ee_pubkey"] = self.public_key_b64
                     hello = make_frame(
                         FRAME_HELLO,
                         node_id=self.node_id,
                         display_name=self.display_name,
-                        token=self.token,
-                        capabilities=self.executor.capabilities().to_dict(),
+                        token="" if self.use_bearer_header else self.token,
+                        capabilities=caps_dict,
                         replace=self._has_connected_once,
                     )
                     await ws.send(encode_frame(hello, max_bytes=self.max_frame_bytes))
@@ -302,8 +397,9 @@ class MeshNodeClient:
                     backoff = 1.0
                     self._connected_event.set()
                     logger.info(
-                        "Mesh node {} connected to {} (hub_id={}, peers={})",
+                        "Mesh node {} ({}) connected to {} (hub_id={}, peers={})",
                         self.node_id,
+                        self.transport_label,
                         self.hub_url,
                         self._hub_id,
                         len(self._peers),
@@ -343,8 +439,9 @@ class MeshNodeClient:
             except Exception as exc:
                 self._last_error = str(exc)
                 logger.warning(
-                    "Mesh node {} connection error ({}); retrying in {:.0f}s",
+                    "Mesh node {} ({}) connection error ({}); retrying in {:.0f}s",
                     self.node_id,
+                    self.transport_label,
                     exc,
                     backoff,
                 )
@@ -368,7 +465,12 @@ class MeshNodeClient:
         except (asyncio.CancelledError, ConnectionClosed):
             pass
 
-    async def _handle_frame(self, frame: dict[str, Any]) -> None:
+    async def _handle_frame(
+        self,
+        frame: dict[str, Any],
+        *,
+        decrypted_sender_pubkey: str = "",
+    ) -> None:
         ftype = frame["type"]
 
         if ftype == FRAME_PING:
@@ -389,6 +491,19 @@ class MeshNodeClient:
             left_id = str(frame.get("node_id") or "")
             self._peers.pop(left_id, None)
             return
+        if ftype == FRAME_E2EE_ENVELOPE:
+            await self._handle_e2ee_envelope(frame)
+            return
+
+        # Enforce E2EE on relay for peer-to-peer requests (Hub-generated peer_offline errors remain allowed).
+        if self.require_e2ee and not decrypted_sender_pubkey and ftype in {
+            FRAME_TOOL_REQUEST,
+            FRAME_FILE_PUSH_REQUEST,
+            FRAME_FILE_PULL_REQUEST,
+        }:
+            logger.warning("Refusing unencrypted {} over E2EE-required relay", ftype)
+            return
+
         if ftype in {FRAME_TOOL_RESPONSE, FRAME_FILE_TRANSFER_RESPONSE}:
             fut = self._pending.pop(frame["id"], None)
             if fut is not None and not fut.done():
@@ -398,22 +513,56 @@ class MeshNodeClient:
             self.executor.cancel_request(frame["id"])
             return
         if ftype == FRAME_TOOL_REQUEST:
-            task = asyncio.create_task(self._serve_tool_request(frame))
+            task = asyncio.create_task(self._serve_tool_request(frame, decrypted_sender_pubkey))
             self._inbound_tasks.add(task)
             task.add_done_callback(self._inbound_tasks.discard)
             return
         if ftype == FRAME_FILE_PUSH_REQUEST:
-            task = asyncio.create_task(self._serve_file_push(frame))
+            task = asyncio.create_task(self._serve_file_push(frame, decrypted_sender_pubkey))
             self._inbound_tasks.add(task)
             task.add_done_callback(self._inbound_tasks.discard)
             return
         if ftype == FRAME_FILE_PULL_REQUEST:
-            task = asyncio.create_task(self._serve_file_pull(frame))
+            task = asyncio.create_task(self._serve_file_pull(frame, decrypted_sender_pubkey))
             self._inbound_tasks.add(task)
             task.add_done_callback(self._inbound_tasks.discard)
             return
 
-    async def _serve_tool_request(self, frame: dict[str, Any]) -> None:
+    async def _handle_e2ee_envelope(self, envelope: dict[str, Any]) -> None:
+        if self._identity is None:
+            logger.warning("Received E2EE envelope but local E2EE identity is unavailable")
+            return
+        from_node = str(envelope.get("from_node") or "").strip()
+        frame_id = str(envelope.get("id") or "")
+        sender_pubkey = str(envelope.get("sender_pubkey") or "").strip()
+        peer = self._peers.get(from_node)
+        expected_pubkey = peer.capabilities.e2ee_pubkey if peer else ""
+        if expected_pubkey and sender_pubkey != expected_pubkey:
+            logger.warning("E2EE key mismatch from peer {}; dropping envelope", from_node)
+            return
+        key_to_use = expected_pubkey or sender_pubkey
+        if not key_to_use:
+            return
+        try:
+            inner = self._identity.decrypt_frame(
+                peer_pubkey_b64=key_to_use,
+                from_node=from_node,
+                to_node=self.node_id,
+                frame_id=frame_id,
+                nonce_b64=str(envelope.get("nonce") or ""),
+                ciphertext_b64=str(envelope.get("ciphertext") or ""),
+            )
+        except MeshCryptoError as exc:
+            logger.warning("Failed to decrypt E2EE envelope from {}: {}", from_node, exc)
+            return
+        if inner.get("type") not in _E2EE_INNER_TYPES:
+            return
+        # Bind inner identity strictly to the relay-verified outer sender and frame id.
+        inner["from_node"] = from_node
+        inner["id"] = frame_id
+        await self._handle_frame(inner, decrypted_sender_pubkey=key_to_use)
+
+    async def _serve_tool_request(self, frame: dict[str, Any], peer_pubkey: str = "") -> None:
         req_id = frame["id"]
         from_node = str(frame.get("from_node") or "")
         tool_name = str(frame.get("tool") or "")
@@ -446,11 +595,16 @@ class MeshNodeClient:
             private_write_root=str(meta.get("private_write_root") or ""),
         )
         try:
-            await self._send_frame(reply)
+            await self._send_routed_frame(
+                to_node=from_node,
+                inner_frame=reply,
+                expect_reply=False,
+                peer_pubkey_override=peer_pubkey,
+            )
         except Exception:
             logger.debug("Failed to send mesh tool response for {}", req_id)
 
-    async def _serve_file_push(self, frame: dict[str, Any]) -> None:
+    async def _serve_file_push(self, frame: dict[str, Any], peer_pubkey: str = "") -> None:
         req_id = frame["id"]
         from_node = str(frame.get("from_node") or "")
         ok, meta, error = await self.executor.handle_file_push(
@@ -469,11 +623,16 @@ class MeshNodeClient:
             error=error,
         )
         try:
-            await self._send_frame(reply)
+            await self._send_routed_frame(
+                to_node=from_node,
+                inner_frame=reply,
+                expect_reply=False,
+                peer_pubkey_override=peer_pubkey,
+            )
         except Exception:
             logger.debug("Failed to send file push response for {}", req_id)
 
-    async def _serve_file_pull(self, frame: dict[str, Any]) -> None:
+    async def _serve_file_pull(self, frame: dict[str, Any], peer_pubkey: str = "") -> None:
         req_id = frame["id"]
         from_node = str(frame.get("from_node") or "")
         ok, meta, error = await self.executor.handle_file_pull(
@@ -490,7 +649,12 @@ class MeshNodeClient:
             error=error,
         )
         try:
-            await self._send_frame(reply)
+            await self._send_routed_frame(
+                to_node=from_node,
+                inner_frame=reply,
+                expect_reply=False,
+                peer_pubkey_override=peer_pubkey,
+            )
         except Exception:
             logger.debug("Failed to send file pull response for {}", req_id)
 
@@ -498,7 +662,6 @@ class MeshNodeClient:
         peer = self.resolve_peer(target)
         if peer is not None:
             return peer.node_id
-        # Fall through with cleaned string so the Hub returns an authoritative peer_offline error.
         return (target or "").strip()
 
     async def call_tool(
@@ -551,18 +714,20 @@ class MeshNodeClient:
             caller_context=caller_context or {},
         )
         try:
-            await self._send_frame(frame)
+            await self._send_routed_frame(to_node=target_id, inner_frame=frame, expect_reply=True)
             reply = await asyncio.wait_for(fut, timeout=effective_timeout + 5.0)
         except asyncio.CancelledError:
             self._pending.pop(req_id, None)
             try:
-                await self._send_frame(
-                    make_frame(
+                await self._send_routed_frame(
+                    to_node=target_id,
+                    inner_frame=make_frame(
                         FRAME_TOOL_CANCEL,
                         frame_id=req_id,
                         from_node=self.node_id,
                         to_node=target_id,
-                    )
+                    ),
+                    expect_reply=False,
                 )
             except Exception:
                 pass
@@ -570,13 +735,15 @@ class MeshNodeClient:
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
             try:
-                await self._send_frame(
-                    make_frame(
+                await self._send_routed_frame(
+                    to_node=target_id,
+                    inner_frame=make_frame(
                         FRAME_TOOL_CANCEL,
                         frame_id=req_id,
                         from_node=self.node_id,
                         to_node=target_id,
-                    )
+                    ),
+                    expect_reply=False,
                 )
             except Exception:
                 pass
@@ -624,7 +791,7 @@ class MeshNodeClient:
             overwrite=overwrite,
         )
         try:
-            await self._send_frame(frame)
+            await self._send_routed_frame(to_node=target_id, inner_frame=frame, expect_reply=True)
             reply = await asyncio.wait_for(fut, timeout=timeout_s)
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
@@ -661,7 +828,7 @@ class MeshNodeClient:
             remote_path=remote_path,
         )
         try:
-            await self._send_frame(frame)
+            await self._send_routed_frame(to_node=target_id, inner_frame=frame, expect_reply=True)
             reply = await asyncio.wait_for(fut, timeout=timeout_s)
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)

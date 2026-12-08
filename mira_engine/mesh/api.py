@@ -84,7 +84,7 @@ class MeshHttpApi:
         hub_port = body.get("hub_port")
         if hub_port is not None and (not isinstance(hub_port, int) or not (1 <= hub_port <= 65535)):
             return _error("bad_request", "hub_port must be an integer between 1 and 65535", 400)
-        for key in ("enabled", "hub_enabled", "allow_inbound_tools", "allow_vault_access"):
+        for key in ("enabled", "hub_enabled", "allow_inbound_tools", "allow_vault_access", "account_auto_join"):
             if key in body and body[key] is not None and not isinstance(body[key], bool):
                 return _error("bad_request", f"{key} must be a boolean", 400)
         for key in ("allowed_callers", "exposed_tools", "tags"):
@@ -99,6 +99,8 @@ class MeshHttpApi:
                 hub_port=hub_port,
                 allow_inbound_tools=body.get("allow_inbound_tools"),
                 allow_vault_access=body.get("allow_vault_access"),
+                account_auto_join=body.get("account_auto_join"),
+                relay_url=body.get("relay_url") if isinstance(body.get("relay_url"), str) else None,
                 allowed_callers=body.get("allowed_callers"),
                 exposed_tools=body.get("exposed_tools"),
                 tags=body.get("tags"),
@@ -124,6 +126,10 @@ class MeshHttpApi:
                     cfg.mesh.allow_inbound_tools = bool(body["allow_inbound_tools"])
                 if body.get("allow_vault_access") is not None:
                     cfg.mesh.allow_vault_access = bool(body["allow_vault_access"])
+                if body.get("account_auto_join") is not None:
+                    cfg.mesh.account_auto_join = bool(body["account_auto_join"])
+                if isinstance(body.get("relay_url"), str):
+                    cfg.mesh.relay_url = body["relay_url"].strip()
                 if body.get("allowed_callers") is not None:
                     cfg.mesh.allowed_callers = [
                         c.strip() for c in body["allowed_callers"] if isinstance(c, str) and c.strip()
@@ -150,8 +156,13 @@ class MeshHttpApi:
         include_self = request.query.get("include_self", "1").lower() not in {"0", "false", "no"}
         self_id = self._runtime.node_id
         peers = [
-            {**peer.to_dict(), "is_self": peer.node_id == self_id}
-            for peer in self._runtime.list_peers(include_self=include_self)
+            {
+                **peer.to_dict(),
+                "is_self": peer.node_id == self_id,
+                "transport": transport,
+                "e2ee": bool(peer.capabilities.e2ee_pubkey),
+            }
+            for peer, transport in self._runtime.list_peers_with_transport(include_self=include_self)
         ]
         return web.json_response({"self_node_id": self_id, "peers": peers})
 
