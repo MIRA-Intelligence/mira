@@ -602,9 +602,10 @@ class BaseAgentLoop:
             )
 
     def _mesh_peers_summary(self) -> str:
-        if self.mesh_runtime is None or not self.mesh_runtime.active:
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
             return ""
-        return self.mesh_runtime.prompt_peers_summary()
+        return mesh_runtime.prompt_peers_summary()
 
     def _skill_access_dirs_for_workspace(self, workspace: Path) -> list[Path]:
         if not (self.restrict_to_workspace or self.exec_config.sandbox):
@@ -809,7 +810,8 @@ class BaseAgentLoop:
             hidden = set(self._MODULE_RUN_ONLY_TOOLS)
             if not meta.get("_plan_event"):
                 hidden |= self._PLAN_EVENT_ONLY_TOOLS
-        if self.mesh_runtime is None or not self.mesh_runtime.active:
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
             from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
 
             hidden |= MESH_TOOL_NAMES
