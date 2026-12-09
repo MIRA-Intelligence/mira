@@ -30,7 +30,7 @@ LOG_BACKUPS = 3
 MAX_RUNTIME_FILES = 32
 MAX_TAIL_BYTES = 128 * 1024
 REF_KEY_FILE = "ref.key"
-_context: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("mira_diagnostics", default={})
+_context: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("mira_diagnostics", default=None)
 # Set while asyncio's default handler logs an exception already recorded as an event.
 _mirrored: contextvars.ContextVar[bool] = contextvars.ContextVar("mira_diagnostics_mirrored", default=False)
 _runtime: RuntimeDiagnostics | None = None
@@ -149,7 +149,7 @@ def safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
 
 @contextmanager
 def diagnostic_context(**fields: Any) -> Iterator[dict[str, Any]]:
-    values = {**_context.get(), **safe_fields(fields)}
+    values = {**(_context.get() or {}), **safe_fields(fields)}
     token = _context.set(values)
     try:
         yield values
@@ -297,7 +297,7 @@ class RuntimeDiagnostics:
         if self._closed:
             return
         payload = {**self.identity, "timestamp": utc_now(), "level": level,
-                   "event": event, **_context.get(), **safe_fields(fields)}
+                   "event": event, **(_context.get() or {}), **safe_fields(fields)}
         if exception is not None:
             payload["exception"] = safe_exception(exception)
         try:

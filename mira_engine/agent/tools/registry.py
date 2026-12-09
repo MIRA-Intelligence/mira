@@ -8,6 +8,9 @@ from mira_engine.agent.tools.base import Tool
 from mira_engine.security import outbound
 
 
+TOOL_ERROR_HINT = "\n\n[Analyze the error above and try a different approach.]"
+
+
 class ToolRegistry:
     """
     Registry for agent tools.
@@ -85,7 +88,7 @@ class ToolRegistry:
 
     async def execute(self, name: str, params: dict[str, Any]) -> str:
         """Execute a tool by name with given parameters."""
-        hint = "\n\n[Analyze the error above and try a different approach.]"
+        hint = TOOL_ERROR_HINT
 
         tool = self.get(name)
         if not tool:

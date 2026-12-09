@@ -1316,8 +1316,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             return OutboundMessage(channel=channel, chat_id=chat_id,
                                   content=final_content or "Background task completed.")
 
-        preview = msg.content[:80] + "..." if len(msg.content) > 80 else msg.content
-        logger.info("Processing message from {}:{}: {}", msg.channel, msg.sender_id, preview)
+        logger.info("Processing message on {} (content length={})", msg.channel, len(msg.content))
 
         meta = msg.metadata or {}
         workflow_run_id = meta.get("workflow_run_id")
@@ -1866,8 +1865,7 @@ class ResearchAgentLoop(BaseAgentLoop):
         if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
             return None
 
-        preview = final_content[:120] + "..." if len(final_content) > 120 else final_content
-        logger.info("Response to {}:{}: {}", msg.channel, msg.sender_id, preview)
+        logger.info("Response on {} (content length={})", msg.channel, len(final_content))
         response_metadata = turn_error_metadata(dict(msg.metadata or {}))
         # Internal plan-event routing flags must not leak to the client.
         for _internal_key in ("_plan_event", "_plan_decision", "_plan_feedback"):

@@ -814,7 +814,7 @@ def apply_ui_runtime_update(
 
         if "max_tool_iterations" in runtime_payload:
             max_tool_iterations = runtime_payload["max_tool_iterations"]
-            if not isinstance(max_tool_iterations, int) or max_tool_iterations < 1:
+            if isinstance(max_tool_iterations, bool) or not isinstance(max_tool_iterations, int) or max_tool_iterations < 1:
                 raise ValueError("runtime.max_tool_iterations must be a positive integer")
             if config.agents.defaults.max_tool_iterations != max_tool_iterations:
                 config.agents.defaults.max_tool_iterations = max_tool_iterations

@@ -280,5 +280,5 @@
 - **Wave 1（并发 & 阻塞止血 — 已完成）**：[x] PR-07 流式隔离 & 运行时热换 ｜ [x] PR-08 ReadFile 分页 & UI ZIP 限额 ｜ [x] PR-09 `/api/plan` 异步 git 恢复 ｜ [x] PR-10 Fetch 单读 & 双 WS 代际 ｜ [x] PR-11 Electron 状态/Team/askpass/更新 ｜ [x] PR-12 Engine 管理器 & Remote-SSH 取消/超时
 - **Wave 2（功能 Bug 收敛 — 已完成）**：[x] PR-13 Engine Agent/Memory/Session/Tools ｜ [x] PR-14 Engine CLI/Channels/Server ｜ [x] PR-15 Provider 隔离 & 重试 ｜ [x] PR-16 UI Store/组件/导出路径/ErrorBoundary ｜ [x] PR-17 Mesh 输入与轮询（合入 `lan-mesh-v1` 前）
 - **Wave 3（实测性能优化 — 已完成）**：[x] PR-18 Engine 热路径 & I/O ｜ [x] PR-19 UI 渲染 & PPTX & 主线程诊断
-- **Wave 4（去重 & 补丁 & 契约）**：[ ] PR-20 Engine 去重 & Hotfix 清理 ｜ [ ] PR-21 UI 去重 & 跨仓契约 & i18n
+- **Wave 4（去重 & 补丁 & 契约 — 已完成）**：[x] PR-20 Engine 去重 & Hotfix 清理 ｜ [x] PR-21 UI 去重 & 跨仓契约 & i18n
 - **Wave 5（架构拆分 & CI）**：[ ] 巨型文件拆分 ｜ [ ] CI 门禁升级 ｜ [ ] 根目录 `~/` & `.medpilot/` 溯源清理

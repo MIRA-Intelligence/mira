@@ -663,20 +663,6 @@ class ExecTool(Tool):
                 egress_tokens=egress_tokens,
             )
 
-        create_shell = getattr(asyncio, "create_subprocess_shell", None)
-        if create_shell is not None and argv is None:
-            try:
-                await create_shell(
-                    "true" if not _IS_WINDOWS else "ver",
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd,
-                    env=env,
-                )
-            except Exception as e:
-                return f"Error executing command: {str(e)}"
-
         try:
             if argv is not None:
                 process = await asyncio.create_subprocess_exec(

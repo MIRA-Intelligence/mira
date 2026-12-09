@@ -20,6 +20,45 @@ _EVENT_RESET = "session_reset"
 _SESSION_EVENT_SCHEMA_VERSION = 2
 
 
+def sanitize_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only complete assistant tool_call -> tool_result groups and drop orphan tool messages."""
+    result: list[dict[str, Any]] = []
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            expected_ids = {
+                tc.get("id")
+                for tc in msg["tool_calls"]
+                if isinstance(tc, dict) and tc.get("id")
+            }
+            j = i + 1
+            found_ids: set[str] = set()
+            tool_msgs: list[dict[str, Any]] = []
+            while j < len(messages) and messages[j].get("role") == "tool":
+                tid = messages[j].get("tool_call_id")
+                if tid in expected_ids:
+                    found_ids.add(tid)
+                    tool_msgs.append(messages[j])
+                j += 1
+
+            if expected_ids and found_ids == expected_ids:
+                result.append(msg)
+                result.extend(tool_msgs)
+            else:
+                fallback = Session._assistant_without_tool_calls(msg)
+                if fallback is not None:
+                    result.append(fallback)
+            i = j if j > i + 1 else i + 1
+        elif msg.get("role") == "tool":
+            # Drop standalone orphan tool messages that lack a preceding tool_call.
+            i += 1
+        else:
+            result.append(msg)
+            i += 1
+    return result
+
+
 @dataclass
 class Session:
     """
@@ -163,39 +202,7 @@ class Session:
     @staticmethod
     def _strip_incomplete_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Remove tool_calls from assistant messages whose results are incomplete."""
-        result: list[dict[str, Any]] = []
-        i = 0
-        while i < len(messages):
-            msg = messages[i]
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                expected_ids = {
-                    tc.get("id")
-                    for tc in msg["tool_calls"]
-                    if isinstance(tc, dict) and tc.get("id")
-                }
-                # Collect immediately following tool results
-                j = i + 1
-                found_ids: set[str] = set()
-                while j < len(messages) and messages[j].get("role") == "tool":
-                    tid = messages[j].get("tool_call_id")
-                    if tid in expected_ids:
-                        found_ids.add(tid)
-                    j += 1
-
-                if found_ids == expected_ids:
-                    result.append(msg)
-                else:
-                    # Drop tool_calls and keep only text content (if any).
-                    # Also skip the orphaned tool results.
-                    fallback = Session._assistant_without_tool_calls(msg)
-                    if fallback is not None:
-                        result.append(fallback)
-                    i = j  # skip past the orphaned tool results
-                    continue
-            else:
-                result.append(msg)
-            i += 1
-        return result
+        return sanitize_tool_pairs(messages)
 
     @staticmethod
     def _collapse_consecutive_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

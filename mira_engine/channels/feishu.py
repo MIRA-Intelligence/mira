@@ -343,7 +343,7 @@ class FeishuChannel(BaseChannel):
             import lark_oapi.ws.client as _lark_ws_client
             ws_loop = asyncio.new_event_loop()
             asyncio.set_event_loop(ws_loop)
-            # Patch the module-level loop used by lark's ws Client.start()
+            prev_loop = getattr(_lark_ws_client, "loop", None)
             _lark_ws_client.loop = ws_loop
             try:
                 while self._running:
@@ -354,6 +354,8 @@ class FeishuChannel(BaseChannel):
                     if self._running:
                         time.sleep(5)
             finally:
+                if getattr(_lark_ws_client, "loop", None) is ws_loop:
+                    _lark_ws_client.loop = prev_loop
                 ws_loop.close()
 
         self._ws_thread = threading.Thread(target=run_ws, daemon=True)
