@@ -231,3 +231,33 @@ def test_mira_ai_never_wins_auto_detection() -> None:
                                     "agents": {"defaults": {"model": "deepseek-v3.2"}}})
     assert config.get_provider_name() == "deepseek"
     assert Config.model_validate({"agents": {"defaults": {"model": "deepseek-v3.2"}}}).get_provider_name() is None
+
+
+async def test_registered_direct_user_gets_only_upstream_key_at_paratera(gateway, monkeypatch):
+    async def issue(client, model):
+        assert model == "alias"
+        assert client._token == "mk_device"
+        return {"status": "ready", "api_key": "fixture-provider", "base_url": "https://demo.paratera.com/v1",
+                "model": "upstream-alias", "family": None, "max_output_tokens": 100}
+
+    monkeypatch.setattr(account_client.AccountClient, "paratera_credential", issue)
+    store.save_token("mk_device", account_base=DEFAULT_ACCOUNT_BASE, account={"paratera_direct": True})
+    provider = MiraAIProvider(default_model="mira_ai/alias")
+    response = await provider.chat(messages=_hello())
+    assert response.content == "hi"
+    assert len(gateway.requests) == 1
+    req = gateway.requests[0]
+    assert req.url.host == "demo.paratera.com"
+    assert req.headers["authorization"] == "Bearer fixture-provider"
+    assert json.loads(req.content)["model"] == "upstream-alias"
+
+
+async def test_pending_direct_key_does_not_send_prompt_to_gateway(gateway, monkeypatch):
+    async def pending(client, model):
+        return {"status": "queued"}
+
+    monkeypatch.setattr(account_client.AccountClient, "paratera_credential", pending)
+    store.save_token("mk_device", account_base=DEFAULT_ACCOUNT_BASE, account={"paratera_direct": True})
+    response = await MiraAIProvider().chat_stream(messages=_hello())
+    assert response.error_code == "direct_key_pending"
+    assert not gateway.requests

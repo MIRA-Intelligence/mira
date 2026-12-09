@@ -188,7 +188,10 @@ async def test_sign_in_on_a_fresh_engine_switches_to_mira_ai(api) -> None:
     assert body["runtime"]["runtime"]["model"] == "mira_ai/deepseek-v3.2"
     assert body["runtime"]["runtime"]["setup_required"] is False
     assert body["runtime"]["providers"]["mira_ai"]["configured"] is True
-    assert api.applied == [{"runtime": {"provider": "mira_ai", "model": "mira_ai/deepseek-v3.2"}}]
+    assert api.applied == [{
+        "runtime": {"provider": "mira_ai", "model": "mira_ai/deepseek-v3.2"},
+        "providers": {"mira_ai": {"models": ["mira_ai/deepseek-v3.2"]}},
+    }]
 
     token = store.load_token()
     assert token.access_token == "mk_new"

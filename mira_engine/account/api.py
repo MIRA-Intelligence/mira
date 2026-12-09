@@ -335,7 +335,12 @@ class AccountHttpApi:
         if self._apply_runtime is None:
             return {"error": "runtime updates are not available on this engine",
                     "code": "runtime_unavailable"}, 503
-        return await self._apply_runtime({"runtime": {"provider": PROVIDER, "model": config_model(model)}})
+        target = config_model(model)
+        existing = list(self._config().providers.mira_ai.models)
+        update: dict[str, Any] = {"runtime": {"provider": PROVIDER, "model": target}}
+        if target not in existing:
+            update["providers"] = {PROVIDER: {"models": [*existing, target]}}
+        return await self._apply_runtime(update)
 
     @staticmethod
     def _recommended_model(me: dict[str, Any] | None) -> str | None:

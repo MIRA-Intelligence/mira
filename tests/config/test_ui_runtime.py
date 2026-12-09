@@ -952,24 +952,31 @@ def test_mira_ai_counts_as_configured_only_when_signed_in() -> None:
     assert _runtime_payload(cfg)["runtime"]["setup_code"] == "account_signed_out"
 
 
-def test_signed_in_mira_ai_lists_the_models_its_plan_allows() -> None:
+def test_signed_in_mira_ai_keeps_curated_models_separate_from_fetched_cache() -> None:
     from mira_engine.account import store
     from mira_engine.providers.model_fetch import mira_ai_model_cache, write_model_cache
 
     cfg = Config()
     store.save_token("mk_token", account_base="https://account.mira-intelligence.com")
-    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == []  # nothing fetched yet
+    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == []  # nothing curated yet
 
     write_model_cache(mira_ai_model_cache({"data": [
         {"id": "deepseek-v3.2", "allowed": True},
         {"id": "qwen3-max", "allowed": False},
         {"id": "Qwen/Qwen3-8B", "allowed": True},
     ]}, api_base="https://api.mira-intelligence.com/v1"))
-    entry = _runtime_payload(cfg)["providers"]["mira_ai"]
-    assert entry["models"] == ["mira_ai/deepseek-v3.2", "mira_ai/Qwen/Qwen3-8B"]
+    # Fetching the upstream catalog must not auto-dump all models into the candidate list.
+    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == []
+
+    apply_ui_runtime_update(
+        cfg,
+        {"providers": {"mira_ai": {"models": ["mira_ai/deepseek-v3.2"]}}},
+        current_projects_root=Path("/tmp"),
+    )
+    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == ["mira_ai/deepseek-v3.2"]
 
     store.delete_token()
-    assert _runtime_payload(cfg)["providers"]["mira_ai"]["models"] == []
+    assert _runtime_payload(cfg)["providers"]["mira_ai"]["configured"] is False
 
 
 def test_mira_ai_turned_off_reports_why_and_cannot_be_selected() -> None:

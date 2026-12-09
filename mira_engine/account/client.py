@@ -100,6 +100,9 @@ class AccountClient:
             raise AccountApiError(502, "invalid_response", "the Mira account service returned an invalid answer")
         return payload
 
+    async def paratera_credential(self, model: str) -> dict[str, Any]:
+        return await self._json("POST", "/api/device/paratera-credential", json={"model": model})
+
     async def me(self) -> dict[str, Any]:
         return await self._json("GET", "/api/me")
 

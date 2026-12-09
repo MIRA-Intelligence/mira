@@ -15,6 +15,8 @@ model overrides) apply as they would against the provider directly.
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
@@ -25,7 +27,7 @@ from openai import DefaultAsyncHttpxClient
 
 from mira_engine.account import client as account_client
 from mira_engine.account import store
-from mira_engine.config.schema import DEFAULT_GATEWAY_BASE
+from mira_engine.config.schema import DEFAULT_ACCOUNT_BASE, DEFAULT_GATEWAY_BASE
 from mira_engine.providers import model_fetch
 from mira_engine.providers.base import LLMResponse
 from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
@@ -64,7 +66,9 @@ class MiraAIProvider(OpenAICompatProvider):
         api_base: str | None = None,
         proxy: str | None = None,
         disabled_reason: str | None = None,
+        account_base: str = DEFAULT_ACCOUNT_BASE,
     ):
+        self.account_base = store.pinned_base(account_base, DEFAULT_ACCOUNT_BASE, setting="account.accountBase")
         self.proxy = proxy or None
         self._disabled_reason = disabled_reason
         self._token: str | None = None
@@ -177,6 +181,44 @@ class MiraAIProvider(OpenAICompatProvider):
         finally:
             self._spec = account_spec
 
+    @asynccontextmanager
+    async def _inference_target(self, model: str | None, max_tokens: int):
+        token = store.load_token()
+        name = wire_model(model or self.default_model)
+        if token and (token.account or {}).get("paratera_direct"):
+            account = account_client.AccountClient(self.account_base, token.access_token, proxy=self.proxy)
+            try:
+                info = await account.paratera_credential(name)
+            except account_client.AccountApiError as exc:
+                yield None, self._refusal("Mira could not authorize direct inference", exc.status or 503, exc.code), 0
+                return
+            state = info.get("status")
+            if state == "ready":
+                base = info.get("base_url")
+                parsed = urlsplit(base) if isinstance(base, str) else None
+                if (not parsed or parsed.scheme != "https" or not (parsed.hostname or "").endswith(".paratera.com")
+                        or parsed.username or parsed.password or parsed.query or parsed.fragment
+                        or not isinstance(info.get("api_key"), str) or not info["api_key"]
+                        or not isinstance(info.get("model"), str) or not info["model"]
+                        or not isinstance(info.get("max_output_tokens"), int) or info["max_output_tokens"] < 1):
+                    yield None, self._refusal("Invalid direct inference configuration", 502, "invalid_direct_config"), 0
+                    return
+                family = info.get("family")
+                spec = (find_by_name(family) if isinstance(family, str) else None) or self._spec
+                # Avoid placing a user's key in a process-wide provider environment variable.
+                if spec:
+                    spec = replace(spec, env_key="", strip_model_prefix=False)
+                async with DefaultAsyncHttpxClient(proxy=self.proxy, follow_redirects=False) as http:
+                    direct = OpenAICompatProvider(api_key=info["api_key"], api_base=base, default_model=info["model"],
+                                                  spec=spec, http_client=http)
+                    yield direct, info["model"], min(max_tokens, info["max_output_tokens"])
+                return
+            if state != "gateway":
+                yield None, self._refusal("Your direct inference key is not ready", 503, "direct_key_pending"), 0
+                return
+        await self._ensure_family(name)
+        yield super(), model, max_tokens
+
     # ── public API ───────────────────────────────────────────────────
 
     async def chat(
@@ -191,16 +233,18 @@ class MiraAIProvider(OpenAICompatProvider):
     ) -> LLMResponse:
         if (refusal := self._use_token()) is not None:
             return refusal
-        await self._ensure_family(wire_model(model or self.default_model))
-        return await super().chat(
-            messages=messages,
-            tools=tools,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            reasoning_effort=reasoning_effort,
-            tool_choice=tool_choice,
-        )
+        async with self._inference_target(model, max_tokens) as (target, target_model, limit):
+            if target is None:
+                return target_model
+            return await target.chat(
+                messages=messages,
+                tools=tools,
+                model=target_model,
+                max_tokens=limit,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                tool_choice=tool_choice,
+            )
 
     async def chat_stream(
         self,
@@ -215,14 +259,16 @@ class MiraAIProvider(OpenAICompatProvider):
     ) -> LLMResponse:
         if (refusal := self._use_token()) is not None:
             return refusal
-        await self._ensure_family(wire_model(model or self.default_model))
-        return await super().chat_stream(
-            messages=messages,
-            tools=tools,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            reasoning_effort=reasoning_effort,
-            tool_choice=tool_choice,
-            on_content_delta=on_content_delta,
-        )
+        async with self._inference_target(model, max_tokens) as (target, target_model, limit):
+            if target is None:
+                return target_model
+            return await target.chat_stream(
+                messages=messages,
+                tools=tools,
+                model=target_model,
+                max_tokens=limit,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                tool_choice=tool_choice,
+                on_content_delta=on_content_delta,
+            )

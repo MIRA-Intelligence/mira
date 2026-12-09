@@ -112,6 +112,7 @@ def make_provider(
             default_model=resolved_model,
             api_base=account_store.gateway_base(config),  # pinned; providers.miraAi.apiBase is ignored
             proxy=resolve_provider_proxy(config),
+            account_base=account_store.account_base(config),
             disabled_reason=account_store.disabled_reason(config),
         )
 
