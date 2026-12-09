@@ -516,19 +516,21 @@ class MiraCompleter(Completer):
         if self._file_cache is not None:
             return [p for p, _ in self._file_cache]
         entries: list[tuple[str, Path]] = []
-        for f in self.workspace.rglob("*"):
-            if not f.is_file() or f.name.startswith("."):
-                continue
-            rel = f.relative_to(self.workspace)
-            if any(
-                part.startswith(".") or part in _COMPLETER_IGNORE_DIRS
-                for part in rel.parts
-            ):
-                continue
-            # Emit POSIX-style separators so completions are consistent across
-            # platforms (Windows ``str(rel)`` would yield backslashes, breaking
-            # "@dir/file" matching and downstream "/"-style path references).
-            entries.append((rel.as_posix(), f))
+        for root_str, dirnames, filenames in os.walk(self.workspace):
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(".") and d not in _COMPLETER_IGNORE_DIRS
+            ]
+            root_path = Path(root_str)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                f = root_path / fname
+                rel = f.relative_to(self.workspace)
+                # Emit POSIX-style separators so completions are consistent across
+                # platforms (Windows ``str(rel)`` would yield backslashes, breaking
+                # "@dir/file" matching and downstream "/"-style path references).
+                entries.append((rel.as_posix(), f))
         entries.sort(key=lambda e: e[0])
         self._file_cache = entries
         return [p for p, _ in entries]

@@ -84,12 +84,6 @@ def _make_provider(
     ``agents.defaults.provider`` (used by ``team`` roles for cross-provider
     setups). Pass ``"auto"`` to force auto-detection.
     """
-    from mira_engine.providers.azure_openai_provider import AzureOpenAIProvider
-    from mira_engine.providers.github_copilot_provider import GitHubCopilotProvider
-    from mira_engine.providers.litellm_provider import LiteLLMProvider
-    from mira_engine.providers.nvidia_provider import NvidiaProvider
-    from mira_engine.providers.openai_codex_provider import OpenAICodexProvider
-    from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
     from mira_engine.providers.registry import find_by_name
 
     resolved_model = primary_model_candidate(model, config.agents.defaults.primary_model)
@@ -197,6 +191,8 @@ def _make_provider(
             extra_headers=provider_config.extra_headers if provider_config else None,
             spec=deepseek_spec,
         )
+
+    from mira_engine.providers.litellm_provider import LiteLLMProvider
 
     return LiteLLMProvider(
         api_key=provider_config.api_key if provider_config else None,

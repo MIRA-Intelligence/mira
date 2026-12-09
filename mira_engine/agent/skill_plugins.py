@@ -29,6 +29,17 @@ _BUILTIN_PLUGIN_NAME = "Built-in Skills"
 BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills" / "builtin_skills"
 _BUILTIN_MANIFEST_UNCACHED = object()
 _PLUGINS_CACHE_TTL_S = 5.0
+# Shared module-level cache keyed by resolved builtin_skills_dir path so each
+# new SkillPluginManager instance does not re-walk BUILTIN_SKILLS_DIR.
+_MODULE_BUILTIN_MANIFEST_CACHE: dict[Path, dict[str, Any] | None] = {}
+
+
+def _invalidate_loader_caches() -> None:
+    try:
+        from mira_engine.agent.skills import invalidate_skill_caches
+        invalidate_skill_caches()
+    except Exception:
+        pass
 # Directories skipped when scanning built-in skills (keeps startup/interrupt responsive).
 _BUILTIN_SCAN_SKIP_DIRS = frozenset({
     ".git",
@@ -163,6 +174,7 @@ class SkillPluginManager:
     def _write_state(self, path: Path, state: dict[str, Any]) -> None:
         self._write_json(path, state)
         self._plugins_cache = None
+        _invalidate_loader_caches()
 
     def _plugins_fingerprint(self) -> tuple[Any, ...]:
         signature: list[Any] = []
@@ -190,6 +202,15 @@ class SkillPluginManager:
             return self._builtin_manifest_cache
 
         root = self.builtin_skills_dir
+        try:
+            cache_key = root.resolve()
+        except OSError:
+            cache_key = root
+        if cache_key in _MODULE_BUILTIN_MANIFEST_CACHE:
+            cached = _MODULE_BUILTIN_MANIFEST_CACHE[cache_key]
+            self._builtin_manifest_cache = cached if cached is not None else _BUILTIN_MANIFEST_UNCACHED
+            return cached
+
         if not root.is_dir():
             self._builtin_manifest_cache = _BUILTIN_MANIFEST_UNCACHED
             return None
@@ -248,6 +269,7 @@ class SkillPluginManager:
             "skills": skills,
         }
         self._builtin_manifest_cache = manifest
+        _MODULE_BUILTIN_MANIFEST_CACHE[cache_key] = manifest
         return manifest
 
     def _iter_plugin_records(self) -> list[tuple[dict[str, Any], Path, dict[str, str]]]:
@@ -685,6 +707,7 @@ class SkillPluginManager:
             shutil.rmtree(destination)
         staging.rename(destination)
         self._plugins_cache = None
+        _invalidate_loader_caches()
         self._write_plugin_source(destination, source_type=source_type, source_path=source_path)
 
         installed_manifest = self._load_manifest(destination)
@@ -745,6 +768,7 @@ class SkillPluginManager:
             raise SkillPluginError(f"Plugin not installed: {plugin_id}")
         shutil.rmtree(plugin_dir)
         self._plugins_cache = None
+        _invalidate_loader_caches()
         for state_path in (self.global_state_path, self.project_overrides_path):
             state = self._read_state(state_path)
             plugins = state.get("plugins", {})
@@ -807,15 +831,18 @@ class SkillPluginManager:
 
         self._write_state(state_path, state)
 
-    def list_plugins(self) -> list[dict[str, Any]]:
+    def _list_plugins_readonly(self) -> list[dict[str, Any]]:
         now = time.monotonic()
         fingerprint = self._plugins_fingerprint()
         cached = self._plugins_cache
         if cached is not None and now - cached[0] < _PLUGINS_CACHE_TTL_S and cached[1] == fingerprint:
-            return copy.deepcopy(cached[2])
+            return cached[2]
         plugins = self._list_plugins_uncached()
-        self._plugins_cache = (now, fingerprint, copy.deepcopy(plugins))
+        self._plugins_cache = (now, fingerprint, plugins)
         return plugins
+
+    def list_plugins(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._list_plugins_readonly())
 
     def _list_plugins_uncached(self) -> list[dict[str, Any]]:
         global_state = self._read_state(self.global_state_path).get("plugins", {})
@@ -928,7 +955,7 @@ class SkillPluginManager:
     def list_enabled_skills(self) -> list[dict[str, str]]:
         discovered: list[dict[str, str]] = []
         seen: set[str] = set()
-        for plugin in self.list_plugins():
+        for plugin in self._list_plugins_readonly():
             for skill in plugin.get("skills", []):
                 if not skill.get("enabled", {}).get("effective"):
                     continue
@@ -949,7 +976,7 @@ class SkillPluginManager:
 
     def get_managed_skill_names(self) -> set[str]:
         managed: set[str] = set()
-        for plugin in self.list_plugins():
+        for plugin in self._list_plugins_readonly():
             for skill in plugin.get("skills", []):
                 skill_id = skill.get("id")
                 if isinstance(skill_id, str):

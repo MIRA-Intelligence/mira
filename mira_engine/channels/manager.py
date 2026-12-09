@@ -111,15 +111,18 @@ class ChannelManager:
         return sections
 
     def _init_channels(self) -> None:
-        from mira_engine.channels.registry import discover_all
+        from mira_engine.channels.registry import discover_enabled
 
-        providers = discover_all()
+        sections = self._iter_channel_sections()
+        enabled_sections = {
+            name: section
+            for name, section in sections.items()
+            if section is not None and bool(self._config_value(section, "enabled", False))
+        }
+        providers = discover_enabled(set(enabled_sections))
         for name, cls in providers.items():
-            section = self._iter_channel_sections().get(name)
+            section = enabled_sections.get(name)
             if section is None:
-                continue
-            enabled = bool(self._config_value(section, "enabled", False))
-            if not enabled:
                 continue
             try:
                 kwargs: dict[str, Any] = {}

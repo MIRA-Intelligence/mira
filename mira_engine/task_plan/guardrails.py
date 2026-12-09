@@ -536,7 +536,12 @@ def _iter_project_json_paths(project_dir: Path) -> list[Path]:
     return json_paths
 
 
-def _iter_experiment_json_candidates(project_dir: Path, exp_id: str) -> list[Path]:
+def _iter_experiment_json_candidates(
+    project_dir: Path,
+    exp_id: str,
+    *,
+    project_json_paths: list[Path] | None = None,
+) -> list[Path]:
     exp_dirname = _experiment_dirname(exp_id)
     ordered: list[Path] = []
     seen: set[Path] = set()
@@ -558,7 +563,8 @@ def _iter_experiment_json_candidates(project_dir: Path, exp_id: str) -> list[Pat
             _add(path)
 
     exp_tokens = {exp_id.strip().lower(), exp_dirname.lower()}
-    for path in _iter_project_json_paths(project_dir):
+    all_json = project_json_paths if project_json_paths is not None else _iter_project_json_paths(project_dir)
+    for path in all_json:
         rel_path = path.relative_to(project_dir).as_posix().lower()
         if any(token and token in rel_path for token in exp_tokens):
             _add(path)
@@ -584,8 +590,9 @@ def _recover_from_git_commit(project_dir: Path, exp_id: str) -> tuple[str | None
             check=False,
             capture_output=True,
             text=True,
+            timeout=5,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None, []
     line = (log.stdout or "").strip()
     if not line:
@@ -610,8 +617,9 @@ def _recover_from_git_commit(project_dir: Path, exp_id: str) -> tuple[str | None
             check=False,
             capture_output=True,
             text=True,
+            timeout=5,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return subject or None, []
 
     artifacts: list[str] = []
@@ -650,12 +658,21 @@ def _collect_artifacts(project_dir: Path, exp_id: str) -> list[str]:
     return sorted(rel_paths)
 
 
-def _recover_results(project_dir: Path, exp_id: str) -> dict[str, Any]:
+def _recover_results(
+    project_dir: Path,
+    exp_id: str,
+    *,
+    project_json_paths: list[Path] | None = None,
+) -> dict[str, Any]:
     recovered: dict[str, Any] = {}
     exp_dirname = _experiment_dirname(exp_id)
     inferred_artifacts: set[str] = set()
 
-    for json_path in _iter_experiment_json_candidates(project_dir, exp_id):
+    for json_path in _iter_experiment_json_candidates(
+        project_dir,
+        exp_id,
+        project_json_paths=project_json_paths,
+    ):
         payload = _load_json(json_path)
         if not _looks_like_experiment_metrics(payload):
             continue
@@ -965,6 +982,7 @@ def reconcile_task_plan_data(data: dict[str, Any], project_dir: Path) -> tuple[d
     updated_experiments: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     max_numeric_id = 0
+    project_json_paths = _iter_project_json_paths(project_dir)
     for idx, exp in enumerate(experiments, start=1):
         item = dict(exp) if _is_mapping(exp) else {}
         if not _is_mapping(exp):
@@ -1001,7 +1019,11 @@ def reconcile_task_plan_data(data: dict[str, Any], project_dir: Path) -> tuple[d
                 changed = True
             running_seen = True
 
-        recovered = _recover_results(project_dir, exp_id)
+        recovered = _recover_results(
+            project_dir,
+            exp_id,
+            project_json_paths=project_json_paths,
+        )
         has_recoverable_evidence = recovered.get("metrics") is not None or bool(
             recovered.get("artifacts")
         )
@@ -1155,15 +1177,24 @@ def guard_task_plan_file(
         )
 
     fixed = False
+    needs_write = False
     if auto_fix:
         normalized, changed = reconcile_task_plan_data(data, project_dir)
         if changed:
+            data = normalized
+            needs_write = True
+
+    issues = lint_task_plan_data(data, project_dir=project_dir, profile=profile)
+    if auto_fix:
+        minor_issues = [i for i in issues if not _is_severe_blocking_issue(i)]
+        if _apply_guard_warnings(data, minor_issues):
+            needs_write = True
+        if needs_write:
             try:
                 plan_path.write_text(
-                    json.dumps(normalized, ensure_ascii=False, indent=2) + "\n",
+                    json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
-                data = normalized
                 fixed = True
             except OSError as exc:
                 return _build_guard_result(
@@ -1173,19 +1204,6 @@ def guard_task_plan_file(
                     issues=[f"failed to write normalized task_plan.json: {exc}"],
                     contract_version=_load_project_contract_version(project_dir),
                 )
-
-    issues = lint_task_plan_data(data, project_dir=project_dir, profile=profile)
-    if auto_fix:
-        minor_issues = [i for i in issues if not _is_severe_blocking_issue(i)]
-        if _apply_guard_warnings(data, minor_issues):
-            try:
-                plan_path.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                fixed = True
-            except OSError:
-                pass
     return _build_guard_result(
         exists=True,
         fixed=fixed,

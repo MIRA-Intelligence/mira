@@ -365,8 +365,8 @@ async def install_bundle(
 
     root = bundle_root(staged_dir(plan.token))
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(root), str(dest))
-    discard(plan.token)
+    await asyncio.to_thread(shutil.move, str(root), str(dest))
+    await asyncio.to_thread(discard, plan.token)
     try:
         uv_env = _uv_env(python_cfg)
         if plan.python:
@@ -383,7 +383,7 @@ async def install_bundle(
             await _run([str(uv.path), "pip", "install", "--compile-bytecode", "--python", str(python),
                         "-r", plan.requirements], cwd=dest, env=uv_env, log=log)
     except BaseException:
-        shutil.rmtree(dest, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, dest, True)
         raise
     return MCPServerConfig(
         command=str(python),

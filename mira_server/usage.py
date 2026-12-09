@@ -182,7 +182,7 @@ class UsageMeter:
         return TokenCounts(input_tokens, output_tokens, fields.get("cached_tokens", 0), total)
 
 
-def request_model(body: bytes | None, tail: str) -> str:
+def request_model(body: bytes | bytearray | None, tail: str) -> str:
     """The model a provider request asks for: the JSON body's ``model``, or Gemini's path."""
     if body:
         try:

@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -297,11 +298,19 @@ class SessionManager:
     Sessions are stored as JSONL files in the sessions directory.
     """
 
+    _CACHE_MAX = 64
+
     def __init__(self, workspace: Path):
         self.workspace = workspace
         self.sessions_dir = ensure_dir(get_mira_dir(self.workspace) / "sessions")
         self.legacy_sessions_dir = get_legacy_sessions_dir()
-        self._cache: dict[str, Session] = {}
+        self._cache: OrderedDict[str, Session] = OrderedDict()
+
+    def _cache_put(self, key: str, session: Session) -> None:
+        self._cache[key] = session
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._CACHE_MAX:
+            self._cache.popitem(last=False)
 
     def _get_session_path(self, key: str) -> Path:
         """Get the file path for a session."""
@@ -369,13 +378,14 @@ class SessionManager:
             The session.
         """
         if key in self._cache:
+            self._cache.move_to_end(key)
             return self._cache[key]
 
         session = self._load(key)
         if session is None:
             session = Session(key=key)
 
-        self._cache[key] = session
+        self._cache_put(key, session)
         return session
 
     def _load(self, key: str) -> Session | None:
@@ -519,7 +529,7 @@ class SessionManager:
                 session._reset_pending = False
                 session._persisted_messages = len(session.messages)
                 session._persisted_ui_events = len(session.ui_events)
-                self._cache[session.key] = session
+                self._cache_put(session.key, session)
                 return
 
             pending_events: list[dict[str, Any]] = []
@@ -546,7 +556,7 @@ class SessionManager:
                 for ev in pending_events:
                     f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
-        self._cache[session.key] = session
+        self._cache_put(session.key, session)
 
     def append_ui_event(
         self,

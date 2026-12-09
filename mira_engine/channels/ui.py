@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -135,15 +135,16 @@ def host_policy_payload() -> dict[str, Any]:
         return {"source": None, "groups": [], "locked": [], "plugin_install": False, "error": str(exc)}
 
 
-def sandbox_status_payload() -> dict[str, Any]:
-    try:
-        exec_config = config_loader.load_config().tools.exec
-    except Exception as exc:  # noqa: BLE001 - status must not fail
-        return {"mode": None, "available": False, "reason": str(exc)}
+def sandbox_status_payload(exec_config: Any | None = None) -> dict[str, Any]:
+    if exec_config is None:
+        try:
+            exec_config = config_loader.load_config().tools.exec
+        except Exception as exc:  # noqa: BLE001 - status must not fail
+            return {"mode": None, "available": False, "reason": str(exc)}
     return sandbox_status(exec_config.sandbox, network=exec_config.sandbox_network)
 
 
-def vault_protection_payload() -> dict[str, Any]:
+def vault_protection_payload(sandbox_mode: str | None = None) -> dict[str, Any]:
     """Whether private sessions' commands run in a sandbox without network here.
 
     Where they cannot (Windows, or no working sandbox), every command in a
@@ -1204,9 +1205,13 @@ class UiChannel(BaseChannel):
         self._interaction_sockets: set[web.WebSocketResponse] = set()
         self._turn_event_sockets: set[web.WebSocketResponse] = set()
         self._client_project_dirs: dict[str, Path | None] = {}
-        # Accumulates streamed assistant text per session so the final turn can
-        # be persisted to the UI history log on stream end.
-        self._stream_buffers: dict[str, str] = {}
+        # Accumulates streamed assistant text chunks per session (list avoids
+        # O(N^2) string copying per token) so the final turn can be persisted
+        # to the UI history log on stream end.
+        self._stream_buffers: dict[str, list[str]] = {}
+        # Bounded cache of SessionManager instances per root to avoid repeated
+        # directory creation overhead on every UI event append.
+        self._session_managers: OrderedDict[Path, SessionManager] = OrderedDict()
         # Turns the agent has started and not yet finished, per session and
         # workflow run, so a reconnecting client can drop a stale "thinking".
         self._active_turns: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1692,7 +1697,7 @@ class UiChannel(BaseChannel):
                 "seconds": AUTO_DECIDE_SECONDS,
             },
         }
-        SessionManager(project_dir).append_ui_event(
+        self._get_session_manager(project_dir).append_ui_event(
             key=session_key,
             role="user",
             content=content,
@@ -1929,9 +1934,7 @@ class UiChannel(BaseChannel):
         # are never written to the history log individually.
         if metadata.get("_stream_delta"):
             if msg.chat_id and msg.content:
-                self._stream_buffers[msg.chat_id] = (
-                    self._stream_buffers.get(msg.chat_id, "") + msg.content
-                )
+                self._stream_buffers.setdefault(msg.chat_id, []).append(msg.content)
                 ws = self._clients.get(msg.chat_id)
                 if ws is not None and not ws.closed:
                     try:
@@ -1946,11 +1949,12 @@ class UiChannel(BaseChannel):
             return
 
         if metadata.get("_stream_end"):
-            joined = self._stream_buffers.pop(msg.chat_id, "") if msg.chat_id else ""
+            chunks = self._stream_buffers.pop(msg.chat_id, None) if msg.chat_id else None
+            joined = "".join(chunks) if chunks else ""
             if joined and msg.chat_id:
                 history_dir = self._stream_history_dir(msg.chat_id, metadata)
                 if history_dir is not None:
-                    SessionManager(history_dir).append_ui_event(
+                    self._get_session_manager(history_dir).append_ui_event(
                         key=self._ui_history_key(msg.chat_id, metadata),
                         role="assistant",
                         content=joined,
@@ -2004,7 +2008,7 @@ class UiChannel(BaseChannel):
             # workspace-level session log so the chat history reloads.
             history_dir = self.workspace
         if history_dir is not None and not is_activity_ping and not is_stop_ack:
-            SessionManager(history_dir).append_ui_event(
+            self._get_session_manager(history_dir).append_ui_event(
                 key=self._ui_history_key(msg.chat_id, metadata),
                 role="assistant",
                 content=msg.content,
@@ -2737,7 +2741,7 @@ class UiChannel(BaseChannel):
                         },
                     )
                     if project_dir_path:
-                        SessionManager(project_dir_path).append_ui_event(
+                        self._get_session_manager(project_dir_path).append_ui_event(
                             key=(
                                 f"ui:{session_id}:run:{workflow_run_id}"
                                 if workflow_run is not None
@@ -2751,7 +2755,7 @@ class UiChannel(BaseChannel):
                     elif loop_mode == "normal" and self.workspace is not None:
                         # Quick-chat sessions have no project dir; persist the user
                         # turn under the workspace-level session log so history loads.
-                        SessionManager(self.workspace).append_ui_event(
+                        self._get_session_manager(self.workspace).append_ui_event(
                             key=f"ui:{session_id}",
                             role="user",
                             content=content,
@@ -3104,7 +3108,26 @@ class UiChannel(BaseChannel):
             "feedback_config_sha256": _feedback_sidecar_sha256(),
         })
 
+    def _get_session_manager(self, root: Path) -> SessionManager:
+        resolved = root.resolve()
+        mgr = self._session_managers.get(resolved)
+        if mgr is not None:
+            self._session_managers.move_to_end(resolved)
+            return mgr
+        mgr = SessionManager(resolved)
+        self._session_managers[resolved] = mgr
+        while len(self._session_managers) > 64:
+            self._session_managers.popitem(last=False)
+        return mgr
+
     async def _handle_status(self, _request: web.Request) -> web.Response:
+        exec_config = None
+        sandbox_mode: str | None = None
+        try:
+            exec_config = config_loader.load_config().tools.exec
+            sandbox_mode = exec_config.sandbox
+        except Exception:  # noqa: BLE001 - status must not fail
+            exec_config = None
         return web.json_response({
             "channel": self.name,
             "running": self._running,
@@ -4674,7 +4697,8 @@ class UiChannel(BaseChannel):
                 session_id=session_id,
                 project_dir=project_dir,
             )
-            shutil.rmtree(project_dir)
+            await asyncio.to_thread(shutil.rmtree, project_dir)
+            self._session_managers.pop(project_dir.resolve(), None)
             self._drop_project_dir_registration(session_id)
             try:
                 self.organization_store.remove_project(session_id)

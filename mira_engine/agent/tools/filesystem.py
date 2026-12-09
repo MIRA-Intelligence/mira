@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import mimetypes
+import os
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -725,11 +726,24 @@ class ListDirTool(_FsTool):
 
             entries: list[str] = []
             if recursive:
-                for item in sorted(dir_path.rglob("*")):
-                    rel = item.relative_to(dir_path)
-                    if any(part in self._IGNORE_DIRS for part in rel.parts) or _is_private_data(item.resolve()):
-                        continue
-                    entries.append(str(rel))
+                for root_str, dirnames, filenames in os.walk(dir_path):
+                    root_path = Path(root_str)
+                    pruned_dirs: list[str] = []
+                    for d in sorted(dirnames):
+                        if d in self._IGNORE_DIRS:
+                            continue
+                        sub = root_path / d
+                        if _is_private_data(sub.resolve()):
+                            continue
+                        pruned_dirs.append(d)
+                        entries.append(str(sub.relative_to(dir_path)))
+                    dirnames[:] = pruned_dirs
+                    for fname in sorted(filenames):
+                        file_path = root_path / fname
+                        if _is_private_data(file_path.resolve()):
+                            continue
+                        entries.append(str(file_path.relative_to(dir_path)))
+                entries.sort()
             else:
                 for item in sorted(dir_path.iterdir()):
                     if item.name in self._IGNORE_DIRS or _is_private_data(item.resolve()):

@@ -139,6 +139,106 @@ def turn_error_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     return metadata
 
 
+class _IncrementalThinkStripper:
+    """O(N) streaming filter that strips ``<think>...</think>`` blocks and
+    normalizes native citation markup across arbitrary chunk boundaries."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+    _MAX_ENTITY_HOLD = 512
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._pending = ""
+        self._started_output = False
+        self._chunks: list[str] = []
+
+    def reset(self) -> None:
+        self._in_think = False
+        self._pending = ""
+        self._started_output = False
+        self._chunks.clear()
+
+    @staticmethod
+    def _prefix_overlap(text: str, tag: str) -> int:
+        max_len = min(len(text), len(tag) - 1)
+        for length in range(max_len, 0, -1):
+            if text.endswith(tag[:length]):
+                return length
+        return 0
+
+    def _emit_visible(self, text: str) -> str:
+        if not text:
+            return ""
+        if "\ue200" in text or "\ue201" in text or "\ue202" in text:
+            text = normalize_citations(text)
+        if not self._started_output:
+            text = text.lstrip()
+            if not text:
+                return ""
+            self._started_output = True
+        self._chunks.append(text)
+        return text
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._pending += delta
+        out_parts: list[str] = []
+
+        while self._pending:
+            if self._in_think:
+                close_idx = self._pending.find(self._CLOSE_TAG)
+                if close_idx != -1:
+                    self._in_think = False
+                    self._pending = self._pending[close_idx + len(self._CLOSE_TAG):]
+                    continue
+                keep = len(self._CLOSE_TAG) - 1
+                if len(self._pending) > keep:
+                    self._pending = self._pending[-keep:]
+                break
+
+            open_idx = self._pending.find(self._OPEN_TAG)
+            if open_idx != -1:
+                before = self._pending[:open_idx]
+                emitted = self._emit_visible(before)
+                if emitted:
+                    out_parts.append(emitted)
+                self._in_think = True
+                self._pending = self._pending[open_idx + len(self._OPEN_TAG):]
+                continue
+
+            entity_idx = self._pending.rfind("\ue200")
+            if entity_idx != -1 and "\ue201" not in self._pending[entity_idx:]:
+                if len(self._pending) - entity_idx <= self._MAX_ENTITY_HOLD:
+                    before = self._pending[:entity_idx]
+                    emitted = self._emit_visible(before)
+                    if emitted:
+                        out_parts.append(emitted)
+                    self._pending = self._pending[entity_idx:]
+                    break
+
+            overlap = self._prefix_overlap(self._pending, self._OPEN_TAG)
+            safe_end = len(self._pending) - overlap
+            if safe_end > 0:
+                emitted = self._emit_visible(self._pending[:safe_end])
+                if emitted:
+                    out_parts.append(emitted)
+                self._pending = self._pending[safe_end:]
+            break
+
+        return "".join(out_parts)
+
+    def finalize(self) -> tuple[str, str | None]:
+        """Flush any trailing non-tag text and return ``(trailing_delta, full_clean)``."""
+        trailing = ""
+        if not self._in_think and self._pending:
+            trailing = self._emit_visible(self._pending)
+            self._pending = ""
+        full = "".join(self._chunks).strip() or None
+        return trailing, full
+
+
 class BaseAgentLoop:
     """General-purpose agent loop.
 
@@ -1236,43 +1336,32 @@ class BaseAgentLoop:
             iteration += 1
             iteration_streamed = False
 
+            def _make_stream_callbacks():
+                stripper = _IncrementalThinkStripper()
+
+                async def _stream_delta(delta: str) -> None:
+                    out = stripper.feed(delta)
+                    if out and on_stream:
+                        await on_stream(out)
+
+                async def _stream_reset() -> None:
+                    # A provider retry/fallback restarts generation; drop
+                    # the partial text so it is not duplicated.
+                    stripper.reset()
+                    if on_stream_end:
+                        try:
+                            await on_stream_end(resuming=False, reset=True)
+                        except TypeError:
+                            pass
+
+                return stripper, _stream_delta, _stream_reset
+
             use_routed_runtime = model_runtime is not None and (
                 self.provider_factory is not None or self.role_provider_factory is not None
             )
             if not use_routed_runtime:
                 if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
-                    streamed_raw = ""
-                    streamed_clean = ""
-
-                    async def _stream_delta(delta: str) -> None:
-                        nonlocal streamed_raw, streamed_clean
-                        if not delta:
-                            return
-                        streamed_raw += delta
-                        new_clean = self._strip_think(streamed_raw) or ""
-                        if not new_clean:
-                            streamed_clean = ""
-                            return
-                        if new_clean.startswith(streamed_clean):
-                            out = new_clean[len(streamed_clean):]
-                        else:
-                            out = new_clean
-                        streamed_clean = new_clean
-                        if out and on_stream:
-                            await on_stream(out)
-
-                    async def _stream_reset() -> None:
-                        # A provider retry/fallback restarts generation; drop
-                        # the partial text so it is not duplicated.
-                        nonlocal streamed_raw, streamed_clean
-                        streamed_raw = ""
-                        streamed_clean = ""
-                        if on_stream_end:
-                            try:
-                                await on_stream_end(resuming=False, reset=True)
-                            except TypeError:
-                                pass
-
+                    stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response = await self.provider.chat_stream_with_retry(
                         model=self.model,
                         messages=messages,

@@ -676,21 +676,26 @@ class MiraServer:
         if where != "?key":
             for key in [k for k in headers if k.lower() == where]:
                 headers[key] = f"{prefix}{upstream.api_key}"
-        data = None
+        data: bytearray | None = None
         if request.body_exists:
-            chunks, size = [], 0
+            buf = bytearray()
             async for chunk in request.content.iter_any():
-                size += len(chunk)
-                if size > _MAX_LLM_BODY:
+                if len(buf) + len(chunk) > _MAX_LLM_BODY:
                     raise ApiError(413, "payload_too_large", "request body is too large")
-                chunks.append(chunk)
-            data = b"".join(chunks)
+                buf.extend(chunk)
+            data = buf
         # Model calls are POSTs; listing models and the like is neither limited nor counted.
         call = request.method == "POST"
         day = local_day(self._wall_clock())
         if call and (refused := self._quota_refusal(identity.name, day)) is not None:
             return refused
-        model = request_model(data, tail) if call else ""
+        if call:
+            if data is not None and len(data) > 65_536:
+                model = await asyncio.to_thread(request_model, data, tail)
+            else:
+                model = request_model(data, tail)
+        else:
+            model = ""
         self.engines.begin_request(engine)
         try:
             try:
@@ -868,8 +873,10 @@ class MiraServer:
                 "Content-Disposition": f'attachment; filename="mira-usage-{since}-{until}.csv"'})
         if group_by == ["user"]:
             quotas = self.quotas
+            by_period = {period: self.store.tokens_used_by_user(period_start(period, day)) for period in PERIODS}
             for row in rows:
-                row["quota"] = quota_status(quotas.for_user(row["user"]), self._period_usage(row["user"], day),
+                user_usage = {period: by_period[period].get(row["user"], 0) for period in PERIODS}
+                row["quota"] = quota_status(quotas.for_user(row["user"]), user_usage,
                                             quotas.warn_percent, day)
         return web.json_response({"from": since, "to": until, "group_by": group_by, "rows": rows,
                                   "totals": _usage_totals(rows)})
@@ -1084,6 +1091,7 @@ class MiraServer:
         if self.http is not None:
             await self.http.close()
         self._nss.shutdown(wait=False)
+        self.store.close()
 
     def build_app(self) -> web.Application:
         app = web.Application(middlewares=[self.middleware])

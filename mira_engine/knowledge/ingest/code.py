@@ -137,7 +137,7 @@ async def git_clone(url: str, dest: Path, ref: str = "") -> str:
     if shutil.which("git") is None:
         raise ValueError("git is not installed on the engine host")
     tmp = dest.with_name(dest.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
+    await asyncio.to_thread(shutil.rmtree, tmp, True)
     tmp.parent.mkdir(parents=True, exist_ok=True)
     args = ["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false",
             "clone", "--depth", "1", "--single-branch", "--no-tags"]
@@ -153,15 +153,22 @@ async def git_clone(url: str, dest: Path, ref: str = "") -> str:
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        shutil.rmtree(tmp, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp, True)
         raise ValueError("git clone timed out") from None
     if proc.returncode != 0:
-        shutil.rmtree(tmp, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp, True)
         message = stderr.decode("utf-8", "replace").strip().splitlines()
         raise ValueError(f"git clone failed: {message[-1] if message else proc.returncode}")
-    shutil.rmtree(dest, ignore_errors=True)
+    await asyncio.to_thread(shutil.rmtree, dest, True)
     tmp.rename(dest)
-    head = subprocess.run(
-        ["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30,
+    rev = await asyncio.create_subprocess_exec(
+        "git", "-C", str(dest), "rev-parse", "HEAD",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
-    return head.stdout.strip()
+    try:
+        head_out, _ = await asyncio.wait_for(rev.communicate(), 30)
+    except asyncio.TimeoutError:
+        rev.kill()
+        await rev.wait()
+        return ""
+    return head_out.decode("utf-8", "replace").strip()

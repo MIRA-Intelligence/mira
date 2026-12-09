@@ -92,10 +92,13 @@ def hold_session(mira_home, pid):
         return
     started = start_time(pid)
     if started is None:
+        os.close(lock)
         return
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(devnull, fd)
+    if devnull > 2:
+        os.close(devnull)
     while start_time(pid) == started:
         time.sleep(5)
 
