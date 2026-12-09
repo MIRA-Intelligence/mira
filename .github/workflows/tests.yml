@@ -40,7 +40,7 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check mira_engine mira_server --select F401,F841
+        run: ruff check mira_engine mira_server --select F401,F841,F821,B006,B007,B011,B015,B018,B023,B039,ASYNC210,ASYNC220,ASYNC221,ASYNC222,ASYNC251
 
       - name: Allow bwrap to create user namespaces (Ubuntu AppArmor)
         run: |

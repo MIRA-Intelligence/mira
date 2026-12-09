@@ -281,4 +281,4 @@
 - **Wave 2（功能 Bug 收敛 — 已完成）**：[x] PR-13 Engine Agent/Memory/Session/Tools ｜ [x] PR-14 Engine CLI/Channels/Server ｜ [x] PR-15 Provider 隔离 & 重试 ｜ [x] PR-16 UI Store/组件/导出路径/ErrorBoundary ｜ [x] PR-17 Mesh 输入与轮询（合入 `lan-mesh-v1` 前）
 - **Wave 3（实测性能优化 — 已完成）**：[x] PR-18 Engine 热路径 & I/O ｜ [x] PR-19 UI 渲染 & PPTX & 主线程诊断
 - **Wave 4（去重 & 补丁 & 契约 — 已完成）**：[x] PR-20 Engine 去重 & Hotfix 清理 ｜ [x] PR-21 UI 去重 & 跨仓契约 & i18n
-- **Wave 5（架构拆分 & CI）**：[ ] 巨型文件拆分 ｜ [ ] CI 门禁升级 ｜ [ ] 根目录 `~/` & `.medpilot/` 溯源清理
+- **Wave 5（架构拆分 & CI）**：[ ] 巨型文件拆分（待 WIP 合并后按单文件独立 PR 渐进推进） ｜ [x] CI 门禁升级 ｜ [x] 根目录 `~/` & `.medpilot/` 溯源清理

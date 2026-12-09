@@ -1322,6 +1322,26 @@ class BaseAgentLoop:
         set_turn_stop_reason(TURN_COMPLETED)
         _turn_error_code.set(None)
 
+        def _make_stream_callbacks():
+            stripper = _IncrementalThinkStripper()
+
+            async def _stream_delta(delta: str) -> None:
+                out = stripper.feed(delta)
+                if out and on_stream:
+                    await on_stream(out)
+
+            async def _stream_reset() -> None:
+                # A provider retry/fallback restarts generation; drop
+                # the partial text so it is not duplicated.
+                stripper.reset()
+                if on_stream_end:
+                    try:
+                        await on_stream_end(resuming=False, reset=True)
+                    except TypeError:
+                        pass
+
+            return stripper, _stream_delta, _stream_reset
+
         while iteration < self.max_iterations:
             if turn_stop_guard is not None:
                 stop_message = await turn_stop_guard()
@@ -1335,26 +1355,6 @@ class BaseAgentLoop:
                 await hook.before_iteration(hook_ctx)
             iteration += 1
             iteration_streamed = False
-
-            def _make_stream_callbacks():
-                stripper = _IncrementalThinkStripper()
-
-                async def _stream_delta(delta: str) -> None:
-                    out = stripper.feed(delta)
-                    if out and on_stream:
-                        await on_stream(out)
-
-                async def _stream_reset() -> None:
-                    # A provider retry/fallback restarts generation; drop
-                    # the partial text so it is not duplicated.
-                    stripper.reset()
-                    if on_stream_end:
-                        try:
-                            await on_stream_end(resuming=False, reset=True)
-                        except TypeError:
-                            pass
-
-                return stripper, _stream_delta, _stream_reset
 
             use_routed_runtime = model_runtime is not None and (
                 self.provider_factory is not None or self.role_provider_factory is not None

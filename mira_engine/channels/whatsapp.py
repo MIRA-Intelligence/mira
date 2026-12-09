@@ -82,8 +82,12 @@ class WhatsAppChannel(BaseChannel):
         env["BRIDGE_TOKEN"] = self._effective_bridge_token()
         env["AUTH_DIR"] = str(_bridge_token_path().parent)
 
+        npm = shutil.which("npm")
+        if not npm:
+            logger.error("npm not found on PATH; cannot start WhatsApp bridge")
+            return False
         try:
-            subprocess.run([shutil.which("npm"), "start"], cwd=bridge_dir, check=True, env=env)
+            await asyncio.to_thread(subprocess.run, [npm, "start"], cwd=bridge_dir, check=True, env=env)
         except subprocess.CalledProcessError:
             return False
         return True
