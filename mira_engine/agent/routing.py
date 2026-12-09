@@ -314,6 +314,12 @@ class RoutedProviderManager:
             "bad request",
             "tool schema",
             "does not support tools",
+            # Out of credits or outside the plan: another model on the same
+            # account fails the same way.
+            "insufficient_quota",
+            "insufficient quota",
+            "mira_insufficient_credits",
+            "mira_model_not_allowed",
         )
         if any(marker in error for marker in non_retryable_markers):
             return False

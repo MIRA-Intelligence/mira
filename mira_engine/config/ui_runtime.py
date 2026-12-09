@@ -87,6 +87,7 @@ def _provider_metadata(provider_name: str) -> dict[str, Any]:
             "is_oauth": False,
             "is_local": False,
             "is_subscription": False,
+            "is_account": False,
         }
 
     spec = find_by_name(provider_name)
@@ -99,6 +100,7 @@ def _provider_metadata(provider_name: str) -> dict[str, Any]:
             "is_oauth": False,
             "is_local": False,
             "is_subscription": False,
+            "is_account": False,
         }
 
     api_key_required = not (spec.is_oauth or spec.is_local or provider_name == "custom")
@@ -113,6 +115,7 @@ def _provider_metadata(provider_name: str) -> dict[str, Any]:
         "is_oauth": bool(spec.is_oauth),
         "is_local": bool(spec.is_local),
         "is_subscription": bool(spec.is_subscription),
+        "is_account": bool(spec.is_account),
     }
 
 
@@ -228,7 +231,37 @@ def _build_provider_payload(config: Config) -> dict[str, dict[str, Any]]:
             # The key is this engine's token for Mira Server's LLM proxy, not a team key.
             providers[provider_name]["api_key_preview"] = None
             providers[provider_name]["managed_by"] = "team"
+        if meta["is_account"]:
+            # Mira AI: configured means signed in (and Mira accounts allowed here).
+            signed_in = _account_signed_in(config)
+            providers[provider_name].update(
+                configured=signed_in,
+                enabled=signed_in if explicit_enabled is None else bool(explicit_enabled),
+                managed_by="account",
+            )
     return providers
+
+
+def _account_signed_in(config: Config) -> bool:
+    from mira_engine.account import store
+
+    return store.account_enabled(config) and store.is_signed_in()
+
+
+def _account_setup_status(config: Config) -> tuple[bool, str | None, str | None, str | None]:
+    from mira_engine.account import store
+
+    label = _provider_display_name("mira_ai")
+    reason = store.disabled_reason(config)
+    if reason is not None:
+        return True, f"{reason} Choose another provider in Settings > Local Runtime Config.", "account_disabled", label
+    return (
+        True,
+        f"{label} needs a Mira account. Sign in from Settings > Providers > {label} "
+        "(or run `mira account login`).",
+        "account_signed_out",
+        label,
+    )
 
 
 def _data_terms(config: Config) -> dict[str, Any] | None:
@@ -269,14 +302,34 @@ def _runtime_setup_status(
             provider_name,
         )
 
+    if provider_name == "auto":
+        # Auto-detection only counts when it finds a provider that can serve the
+        # model; a fresh engine (default model, no keys) must not look set up.
+        resolved = config.get_provider_name(model)
+        if resolved is None:
+            return (
+                True,
+                f"No configured provider serves the runtime model '{model}'. "
+                "Open Settings > Local Runtime Config and choose a provider.",
+                "missing_runtime",
+                None,
+            )
+        resolved_meta = providers_payload.get(resolved) or {}
+        if resolved_meta.get("is_account") and not resolved_meta.get("configured"):
+            return _account_setup_status(config)
+
+    if provider_meta and provider_meta.get("is_account") and not provider_meta.get("configured"):
+        return _account_setup_status(config)
+
     if provider_name == _BUNDLE_SETUP_PROVIDER:
         custom_base = providers_payload.get("custom", {}).get("api_base")
         normalized_base = custom_base.rstrip("/") if isinstance(custom_base, str) else ""
         if model == _BUNDLE_SETUP_MODEL or normalized_base == _BUNDLE_SETUP_API_BASE.rstrip("/"):
+            # The desktop bundle's placeholder runtime: nothing is set up yet.
             return (
                 True,
                 "Local engine is running, but model access is still unconfigured. Open Settings > Local Runtime Config and choose a provider before retrying.",
-                "missing_api_base",
+                "missing_runtime",
                 "Custom",
             )
         if not isinstance(custom_base, str) or not custom_base.strip():
@@ -308,6 +361,11 @@ def _runtime_setup_status(
         )
 
     return False, None, None, None
+
+
+def runtime_setup_required(config: Config) -> bool:
+    """Whether the runtime still needs setup before a model can answer."""
+    return _runtime_setup_status(config, _build_provider_payload(config))[0]
 
 
 def build_ui_runtime_payload(
@@ -700,6 +758,12 @@ def apply_ui_runtime_update(
                 raise ValueError("runtime.provider must be a non-empty string")
             provider = provider.strip()
             if config.agents.defaults.provider != provider:
+                spec = find_by_name(provider)
+                if spec is not None and spec.is_account:
+                    from mira_engine.account import store
+
+                    if (reason := store.disabled_reason(config)) is not None:
+                        raise ValueError(reason)
                 config.agents.defaults.provider = provider
                 changed = True
 

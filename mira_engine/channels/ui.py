@@ -50,6 +50,7 @@ from mira_engine.config.schema import Config, KnowledgeConfig, UiChannelConfig, 
 from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
 from mira_engine.knowledge.api import KnowledgeHttpApi
 from mira_engine.knowledge.service import KnowledgeService
+from mira_engine.account.api import AccountHttpApi
 from mira_engine.mcp_hub.api import McpHttpApi
 from mira_engine.mesh.api import MeshHttpApi
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
@@ -1196,6 +1197,10 @@ class UiChannel(BaseChannel):
             on_config_updated=self._apply_mcp_config,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
+        self._account_api = AccountHttpApi(
+            apply_runtime=self._apply_account_runtime,
+            audit=lambda action, details: self._audit(source="ui", action=action, details=details),
+        )
         self._mesh_api = MeshHttpApi(mesh_runtime)
         self._workflow_executor_id = uuid4().hex
         # Auto-mode experiment forms answer themselves with the recommended choice.
@@ -1546,6 +1551,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_delete("/api/projects/{session_id}/skill-plugins/{plugin_id}", self._handle_skill_plugins_uninstall)
         self._workflow_api.add_routes(self._app)
         self._mcp_api.add_routes(self._app)
+        self._account_api.add_routes(self._app)
         self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
         self._mesh_api.add_routes(self._app)
         if _knowledge_config().enabled:
@@ -3507,6 +3513,22 @@ class UiChannel(BaseChannel):
         if not isinstance(body, dict):
             return web.json_response({"error": "config payload must be an object"}, status=400)
 
+        payload, status = await self._apply_config_update(body)
+        return web.json_response(payload, status=status)
+
+    async def _apply_account_runtime(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """A runtime switch from the account API, answered in the ``GET /api/config`` shape."""
+        payload, status = await self._apply_config_update(body)
+        if status == 200:
+            payload["policy"] = host_policy_payload()
+        return payload, status
+
+    async def _apply_config_update(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Validate, save and apply a ``POST /api/config`` body; returns (payload, HTTP status).
+
+        Every runtime change goes through here (settings saves, switching to
+        Mira AI on sign-in), so host policy and team locks always apply.
+        """
         config_path = config_loader.get_config_path().expanduser().resolve()
         runtime_config = config_loader.load_config(config_path)
         previous_root = self.projects_root.expanduser().resolve()
@@ -3516,10 +3538,7 @@ class UiChannel(BaseChannel):
             isinstance(runtime_body, dict) and "workspace" in runtime_body
         )
         if requests_root_change and not self._custom_project_dirs_allowed():
-            return web.json_response(
-                {"error": "project root is managed by server configuration"},
-                status=400,
-            )
+            return {"error": "project root is managed by server configuration"}, 400
 
         try:
             next_root, changed = apply_ui_runtime_update(
@@ -3528,9 +3547,9 @@ class UiChannel(BaseChannel):
                 current_projects_root=previous_root,
             )
         except PolicyLockedError as exc:
-            return web.json_response({"error": str(exc), "code": exc.code}, status=403)
+            return {"error": str(exc), "code": exc.code}, 403
         except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            return {"error": str(exc)}, 400
 
         if next_root != previous_root:
             await self._close_active_clients()
@@ -3562,28 +3581,22 @@ class UiChannel(BaseChannel):
                     config_path,
                     exc,
                 )
-                return web.json_response(
-                    {
-                        "error": f"failed to persist workspace config: {exc}",
-                        "projects_root": str(self.projects_root),
-                        "config_path": str(config_path),
-                    },
-                    status=500,
-                )
+                return {
+                    "error": f"failed to persist workspace config: {exc}",
+                    "projects_root": str(self.projects_root),
+                    "config_path": str(config_path),
+                }, 500
 
             if self._on_runtime_config_updated is not None:
                 try:
                     await self._on_runtime_config_updated(runtime_config, self.projects_root)
                 except Exception as exc:
                     logger.exception("Failed to apply runtime config update")
-                    return web.json_response(
-                        {
-                            "error": f"failed to apply runtime config: {exc}",
-                            "projects_root": str(self.projects_root),
-                            "config_path": str(config_path),
-                        },
-                        status=500,
-                    )
+                    return {
+                        "error": f"failed to apply runtime config: {exc}",
+                        "projects_root": str(self.projects_root),
+                        "config_path": str(config_path),
+                    }, 500
 
         payload = build_ui_runtime_payload(
             runtime_config,
@@ -3592,7 +3605,7 @@ class UiChannel(BaseChannel):
             persisted=persisted,
         )
         payload["project_location"] = self._project_location_payload()
-        return web.json_response(payload)
+        return payload, 200
 
     async def _handle_interaction_answer(self, request: web.Request) -> web.Response:
         """Resolve one pending ask_user / MCP form / confirmation."""
@@ -3652,6 +3665,8 @@ class UiChannel(BaseChannel):
             "models": [model.config_model for model in cache.models],
             "model_details": [
                 {
+                    # Provider extras first (Mira AI: family, tier, allowed, recommended, pricing).
+                    **model.metadata,
                     "id": model.id,
                     "config_model": model.config_model,
                     "display_name": model.display_name,

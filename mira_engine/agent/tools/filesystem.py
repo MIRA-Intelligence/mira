@@ -56,11 +56,12 @@ def _is_engine_owned(path: Path) -> bool:
         if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
             return True
     # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers;
-    # private/ records which sessions are private (a private chat's own folder is its to write).
+    # private/ records which sessions are private (a private chat's own folder is its to write);
+    # auth/ holds the Mira Account token; mesh/ holds LAN Mesh credentials and Hub state.
     if (own := outbound.own_private_chat_dir()) is not None and _is_under(path, own):
         return False
     owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin",
-             home / "private", home / "mesh")
+             home / "private", home / "auth", home / "mesh")
     return any(_is_under(path, directory) for directory in owned)
 
 

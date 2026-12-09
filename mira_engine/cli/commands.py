@@ -156,6 +156,7 @@ _PROVIDER_MODEL_EXAMPLES: dict[str, tuple[str, ...]] = {
     "ovms": ("meta-llama/Llama-3.1-8B-Instruct",),
     "github_copilot": ("gpt-4o", "gpt-5"),
     "openai_codex": ("gpt-5-codex", "gpt-5.1-codex"),
+    "mira_ai": ("deepseek-v3.2",),
 }
 
 
@@ -223,6 +224,16 @@ def _model_matches_provider(model: str, provider_name: str) -> bool:
 def _coerce_model_for_provider(model: str, provider_name: str) -> str:
     """Coerce obviously mismatched models to a safe provider-specific default."""
     value = model.strip()
+
+    if provider_name != "auto":
+        from mira_engine.providers.registry import find_by_name
+
+        spec = find_by_name(provider_name)
+        if spec and spec.is_account:
+            # Gateway ids may contain "/" themselves; config always stores mira_ai/<id>.
+            from mira_engine.providers.model_fetch import config_model_for_provider
+
+            return config_model_for_provider(value, provider_name)
 
     # Prepend provider prefix if missing
     if "/" not in value and provider_name != "auto":
@@ -3066,6 +3077,146 @@ def runtime_project_gc(
 
 
 # ============================================================================
+# Mira Account Commands
+# ============================================================================
+
+
+account_app = typer.Typer(help="Sign in to your Mira account to use Mira AI")
+app.add_typer(account_app, name="account")
+
+
+def _account_label(me: dict | None) -> str | None:
+    user = me.get("user") if isinstance(me, dict) else None
+    if not isinstance(user, dict):
+        return None
+    return user.get("email") or user.get("display_name") or None
+
+
+def _format_credits(units: object) -> str:
+    """Balance units as 积分 (1 credit = 10,000 units), as the contract displays them."""
+    if not isinstance(units, int):
+        return "?"
+    credits = units / 10000
+    if units and abs(credits) < 0.01:
+        return "<0.01"
+    return f"{credits:,.2f}"
+
+
+def _login_mira_ai(open_browser: bool = True) -> None:
+    from mira_engine.account import client as account_client
+    from mira_engine.account import device_flow, store
+    from mira_engine.config.loader import load_config
+    from mira_engine.providers.factory import resolve_provider_proxy
+
+    config = load_config()
+    if (reason := store.disabled_reason(config)) is not None:
+        console.print(f"[red]{reason}[/red]")
+        raise typer.Exit(1)
+    base = store.account_base(config)
+    console.print("[cyan]Signing in to your Mira account...[/cyan]\n")
+    try:
+        result = device_flow.login(base, proxy=resolve_provider_proxy(config),
+                                   print_fn=lambda s: console.print(s), open_browser=open_browser)
+    except device_flow.DeviceFlowError as exc:
+        console.print(f"[red]Sign-in failed: {exc}[/red]")
+        raise typer.Exit(1)
+    if result.status != device_flow.AUTHORIZED or not result.access_token:
+        message = "The sign-in was denied." if result.status == device_flow.DENIED else (
+            "The code expired. Run `mira account login` again.")
+        console.print(f"[red]✗ {message}[/red]")
+        raise typer.Exit(1)
+    store.save_token(result.access_token, account_base=base, account=result.account)
+    account_client.forget_me()
+    account_client.clear_model_cache()
+    label = _account_label(result.account)
+    console.print(f"[green]✓ Signed in to Mira[/green]{f'  [dim]{label}[/dim]' if label else ''}")
+
+
+@account_app.command("login")
+def account_login(
+    no_browser: bool = typer.Option(False, "--no-browser", help="Only print the sign-in URL"),
+):
+    """Sign in: approve the shown code in a browser."""
+    _login_mira_ai(open_browser=not no_browser)
+
+
+@account_app.command("logout")
+def account_logout():
+    """Sign out: revoke this device's token and delete it."""
+    from mira_engine.account import client as account_client
+    from mira_engine.account import store
+    from mira_engine.config.loader import load_config
+
+    token = store.load_token()
+    if token is None:
+        console.print("[dim]Not signed in.[/dim]")
+        return
+    try:
+        asyncio.run(account_client.client_for(load_config(), token.access_token).revoke(timeout=5.0))
+    except account_client.AccountApiError as exc:
+        console.print(f"[yellow]! Could not revoke the token remotely ({exc.message}); deleting it here.[/yellow]")
+    account_client.signed_out_locally()
+    console.print("[green]✓ Signed out of Mira[/green]")
+
+
+@account_app.command("status")
+def account_status():
+    """Show the signed-in account, its plan and balance."""
+    from mira_engine.account import client as account_client
+    from mira_engine.config.loader import load_config
+
+    state = asyncio.run(account_client.account_state(load_config(), refresh=True))
+    if not state["enabled"]:
+        console.print("[yellow]Mira accounts are disabled on this engine.[/yellow]")
+        return
+    if not state["signed_in"]:
+        console.print("[dim]Not signed in. Run `mira account login`.[/dim]")
+        if state["error"]:
+            console.print(f"[yellow]{state['error']}[/yellow]")
+        return
+    me = state["me"] or {}
+    plan = me.get("plan") if isinstance(me.get("plan"), dict) else {}
+    balance = me.get("balance") if isinstance(me.get("balance"), dict) else {}
+    console.print(f"Account: [green]{_account_label(me) or 'signed in'}[/green]  [dim]{state['account_base']}[/dim]")
+    if plan:
+        console.print(f"Plan: {plan.get('name') or plan.get('id')}")
+    if balance:
+        console.print(f"Balance: {_format_credits(balance.get('units'))} credits")
+    if me.get("recommended_model"):
+        console.print(f"Recommended model: mira_ai/{me['recommended_model']}")
+    if state["stale"]:
+        console.print(f"[yellow]! Offline, showing the last known details ({state['error']})[/yellow]")
+
+
+@account_app.command("redeem")
+def account_redeem(code: str = typer.Argument(..., help="Redemption code, e.g. MIRA-XXXX-XXXX-XXXX-XXXX")):
+    """Redeem a code for credits or plan time."""
+    from mira_engine.account import client as account_client
+    from mira_engine.account import store
+    from mira_engine.config.loader import load_config
+
+    token = store.load_token()
+    if token is None:
+        console.print("[red]Not signed in. Run `mira account login` first.[/red]")
+        raise typer.Exit(1)
+    try:
+        result = asyncio.run(account_client.client_for(load_config(), token.access_token).redeem(code.strip()))
+    except account_client.AccountApiError as exc:
+        console.print(f"[red]✗ Could not redeem the code: {exc.message}[/red]")
+        raise typer.Exit(1)
+    account_client.forget_me()
+    account_client.clear_model_cache()
+    if result.get("kind") == "plan_days" and isinstance(result.get("plan"), dict):
+        plan = result["plan"]
+        console.print(f"[green]✓ Plan {plan.get('name') or plan.get('id')} until {plan.get('period_end')}[/green]")
+    else:
+        console.print(f"[green]✓ Added {_format_credits(result.get('credits_units'))} credits[/green]")
+    balance = result.get("balance")
+    if isinstance(balance, dict):
+        console.print(f"Balance: {_format_credits(balance.get('units'))} credits")
+
+
+# ============================================================================
 # Channel Commands
 # ============================================================================
 
@@ -3224,6 +3375,11 @@ def _oauth_login_status(provider_name: str) -> tuple[bool, str | None]:
             from mira_engine.providers.github_copilot_provider import get_github_copilot_login_status
 
             token = get_github_copilot_login_status()
+        elif provider_name == "mira_ai":
+            from mira_engine.account import store
+
+            stored = store.load_token()
+            return (True, _account_label(stored.account)) if stored else (False, None)
         else:
             return False, None
     except Exception:
@@ -3344,6 +3500,7 @@ def _login_github_copilot() -> None:
 _LOGIN_HANDLERS: dict[str, callable] = {
     "openai_codex": _login_openai_codex,
     "github_copilot": _login_github_copilot,
+    "mira_ai": _login_mira_ai,
 }
 
 

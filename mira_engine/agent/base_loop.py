@@ -85,6 +85,7 @@ from mira_engine.security.outbound_confirm import broker
 from mira_engine.providers.base import LLMProvider
 from mira_engine.session.manager import Session, SessionManager
 from mira_engine.utils.helpers import normalize_citations
+from mira_engine.utils.runtime import llm_error_code
 
 if TYPE_CHECKING:
     from mira_engine.config.schema import (
@@ -116,6 +117,9 @@ TURN_BUDGET_EXCEEDED = "budget_exceeded"
 TURN_STOPPED = "stopped"
 TURN_ERROR = "error"
 _turn_stop_reason: ContextVar[str] = ContextVar("mira_turn_stop_reason", default=TURN_COMPLETED)
+# The UI error code (utils/runtime.py) of a model refusal that ended the turn,
+# e.g. "credits_exhausted" for Mira AI, so the client can offer the fix.
+_turn_error_code: ContextVar[str | None] = ContextVar("mira_turn_error_code", default=None)
 
 
 # reconfigure_runtime: leave this setting as it is.
@@ -125,6 +129,14 @@ _KEEP: Any = object()
 def set_turn_stop_reason(reason: str) -> None:
     """Record why the turn running in this task ended (last writer wins)."""
     _turn_stop_reason.set(reason)
+
+
+def turn_error_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Mark the turn's reply as an error with its code when a known model refusal ended it."""
+    code = _turn_error_code.get()
+    if code:
+        metadata.update({"_error": True, "error_code": code})
+    return metadata
 
 
 class BaseAgentLoop:
@@ -1141,6 +1153,7 @@ class BaseAgentLoop:
         hook = getattr(self, "_hook", None)
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
+        _turn_error_code.set(None)
 
         while iteration < self.max_iterations:
             if turn_stop_guard is not None:
@@ -1426,6 +1439,7 @@ class BaseAgentLoop:
                         messages, "(error — see previous log)"
                     )
                     set_turn_stop_reason(TURN_ERROR)
+                    _turn_error_code.set(llm_error_code(response.error_code))
                     hook_ctx.final_content = final_content
                     hook_ctx.stop_reason = "error"
                     if hook:
@@ -2197,7 +2211,7 @@ class BaseAgentLoop:
             return None
 
         logger.info("Response on {} (content length={})", msg.channel, len(final_content))
-        outbound_meta = dict(msg.metadata or {})
+        outbound_meta = turn_error_metadata(dict(msg.metadata or {}))
         fallback_prefix = "MIRA_SKILL_FALLBACK_REQUIRED:"
         if selected_skills and final_content.lstrip().startswith(fallback_prefix):
             final_content = final_content.lstrip()[len(fallback_prefix):].lstrip()

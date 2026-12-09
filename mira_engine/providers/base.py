@@ -510,6 +510,10 @@ class LLMProvider(ABC):
                 return True
             if status_code >= 500:
                 return True
+            # Any other 4xx (402 out of credits, 403 not allowed, ...) fails the
+            # same way again, whatever its body says (a "500" in a balance).
+            if 400 <= status_code < 500:
+                return False
 
         if response.error_kind and response.error_kind.lower() in cls._TRANSIENT_ERROR_KINDS:
             return True

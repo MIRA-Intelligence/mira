@@ -1,5 +1,7 @@
 from typing import Any
 
+import pytest
+
 from mira_engine.agent.routing import RoutedModel, RoutedProviderManager
 from mira_engine.config.schema import Config
 from mira_engine.providers.base import LLMProvider, LLMResponse
@@ -230,3 +232,32 @@ async def test_chat_reports_error_when_all_candidate_models_fail() -> None:
     assert response.finish_reason == "error"
     assert "All candidate models failed for this turn" in (response.content or "")
     assert resolved_route.model == "openai/gpt-4.1-nano"
+
+
+@pytest.mark.parametrize("text", [
+    "Error: {'type': 'insufficient_quota', 'code': 'mira_insufficient_credits', "
+    "'message': 'Not enough credits, top up and try again'}",
+    "Error: {'type': 'permission_error', 'code': 'mira_model_not_allowed', 'message': 'Service unavailable on Free'}",
+    "Error code: 429 - insufficient_quota: you exceeded your current quota, please try again",
+])
+async def test_chat_does_not_fallback_when_the_account_cannot_pay(text: str) -> None:
+    manager = RoutedProviderManager(
+        default_provider=_FakeProvider(),
+        default_model="anthropic/claude-opus-4-5",
+        provider_factory=lambda model: _RetryableErrorProvider(text)
+        if model == "mira_ai/deepseek-v3.2"
+        else _FakeProvider(),
+    )
+
+    response, resolved_route = await manager.chat(
+        route=RoutedModel(
+            tier="default",
+            model="mira_ai/deepseek-v3.2",
+            candidates=("mira_ai/deepseek-v3.2", "mira_ai/qwen3-max"),
+            source="test",
+        ),
+        messages=[{"role": "user", "content": "hello"}],
+    )
+
+    assert response.finish_reason == "error"
+    assert resolved_route.model == "mira_ai/deepseek-v3.2"

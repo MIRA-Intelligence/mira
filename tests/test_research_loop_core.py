@@ -1120,3 +1120,20 @@ async def test_session_reset_drops_research_state(tmp_path: Path) -> None:
     # turn keeps using the same UI selection unless the user toggles it.
     assert loop._session_run_modes.get("ui:PRJ-X") == "auto"
     assert loop._session_agent_profiles.get("ui:PRJ-X") == "research"
+
+
+async def test_research_turn_refused_for_credits_carries_the_error_code(tmp_path: Path) -> None:
+    class _OutOfCredits(_NoopProvider):
+        async def chat(self, **kwargs: Any) -> LLMResponse:
+            return LLMResponse(content="Error: not enough credits", finish_reason="error",
+                               error_status_code=402, error_code="mira_insufficient_credits")
+
+    loop = _make_real_loop(tmp_path)
+    loop.provider = _OutOfCredits()
+
+    out = await loop._process_message(InboundMessage(channel="ui", sender_id="u", chat_id="PRJ-1", content="hi"))
+
+    assert out is not None
+    assert out.content == "Error: not enough credits"
+    assert out.metadata["error_code"] == "credits_exhausted"
+    assert out.metadata["_error"] is True
