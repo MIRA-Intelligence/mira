@@ -27,7 +27,7 @@ from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
 from mira_engine.channels import ui as ui_channel_mod
 from mira_engine.config.loader import get_home_dir
-from mira_engine.config.paths import get_mind_dir, get_runtime_dir, get_workspace_path
+from mira_engine.config.paths import get_mind_dir, get_workspace_path
 from mira_engine.providers.base import ToolCallRequest
 from mira_engine.security import host_policy, outbound
 from mira_engine.security.outbound import OutboundRequest, TurnScope
@@ -43,6 +43,13 @@ def _clean_scope():
     token = outbound.current_turn.set(None)
     yield
     outbound.current_turn.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def _linux_sandbox(monkeypatch):
+    # A private turn without a configured sandbox uses the platform's; these
+    # tests describe bwrap (Seatbelt is covered in tests/tools/test_seatbelt.py).
+    monkeypatch.setattr(shell_mod, "_PLATFORM_SANDBOX", "bwrap")
     broker.set_sender(None)
     broker.cancel_all()
 
@@ -167,15 +174,14 @@ async def test_broken_host_policy_spares_normal_sessions_and_closes_private_ones
 
 
 @posix_only
-def test_audit_is_private_and_rotates(monkeypatch) -> None:
-    monkeypatch.setattr(outbound, "AUDIT_MAX_BYTES", 200)
+def test_audit_goes_to_the_private_send_log() -> None:
+    from mira_engine.security import send_log
+
     req = OutboundRequest(tool="web_fetch", kind="network", target="example.com")
-    for _ in range(5):
-        outbound.audit(req, TurnScope(session_key="ui:a"), outbound.Decision("allow", "normal session"))
-    path = get_runtime_dir() / "outbound-audit.jsonl"
+    outbound.audit(req, TurnScope(session_key="ui:a"), outbound.Decision("allow", "normal session"))
+    [path] = list(send_log.log_dir().glob("*.jsonl"))
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert path.with_suffix(".jsonl.1").exists()
-    assert path.stat().st_size <= 600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 # ── offline sandbox ─────────────────────────────────────────────────
@@ -195,13 +201,51 @@ def test_private_sandbox_has_its_own_home_readonly_uv_and_no_resolver(tmp_path: 
     assert "/run/systemd/resolve" not in argv
     uv = str(home / ".cache" / "uv")
     assert argv[argv.index(uv) - 1] == "--ro-bind"
-    assert "home-private" in argv[argv.index(str(home)) - 1]
+    private_home = Path(argv[argv.index("HOME") + 1])
+    assert private_home.is_dir() and private_home.parent.parent.name == "sandbox"
+    assert private_home.parent.parent.parent.name == "private"
     # Engine state inside the folder is read-only, mounted after the folder itself.
     workspace_at = max(i for i, a in enumerate(argv) if a == str(root.resolve()) and argv[i - 1] == "--bind")
     protect_at = argv.index(str(root / ".mira"))
     assert argv[protect_at - 1] == "--ro-bind-try" and protect_at > workspace_at
     normal = bwrap_argv(SandboxSpec(workspace=root.resolve(), network=True))
-    assert "/run/systemd/resolve" in normal and "home-private" not in " ".join(normal)
+    assert "/run/systemd/resolve" in normal and str(private_home) not in normal
+
+
+@posix_only
+@pytest.mark.parametrize("dirname", ["home-private", "tmp-private"])
+async def test_upgrade_keeps_legacy_sandbox_state_private(dirname):
+    from mira_engine.agent.tools.filesystem import ListDirTool, ReadFileTool, WriteFileTool
+    from mira_engine.agent.tools.sandbox import seatbelt_profile
+    from mira_engine.agent.tools.search import GlobTool, GrepTool
+    from mira_engine.config.loader import get_home_dir
+
+    parent = get_home_dir().resolve() / "sandbox"
+    old = parent / dirname
+    old.mkdir(parents=True)
+    saved = old / "cache.txt"
+    saved.write_text("legacy fixture")
+    public = parent / "example.txt"
+    public.write_text("public fixture")
+
+    assert "Error" in await ReadFileTool(workspace=parent).execute(path=str(saved))
+    assert "Error" in await WriteFileTool(workspace=parent).execute(path=str(saved), content="changed")
+    assert dirname not in await ListDirTool(workspace=parent).execute(path=".")
+    assert "cache.txt" not in await GlobTool(workspace=parent).execute(pattern="*.txt", path=".")
+    grep = await GrepTool(workspace=parent).execute(pattern="fixture", path=".", output_mode="content")
+    assert "public fixture" in grep and "legacy fixture" not in grep
+
+    with pytest.raises(ValueError, match="private sandbox state"):
+        SandboxSpec.build(old)
+    with pytest.raises(ValueError, match="private"):
+        SandboxSpec.build(parent, read_only_paths=[str(old)])
+    spec = SandboxSpec.build(parent, extra_read_only=[old])
+    assert old not in spec.extra_read_only
+    args = bwrap_argv(spec)
+    assert ["--tmpfs", str(old)] in [args[i:i+2] for i in range(len(args)-1)]
+    rules = seatbelt_profile(spec).splitlines()
+    assert next(r for r in reversed(rules) if f'(subpath "{old}")' in r).startswith("(deny file-read* file-write*")
+    assert saved.read_text() == "legacy fixture"
 
 
 @posix_only
@@ -214,9 +258,18 @@ def test_private_exec_sandbox_is_the_session_folder(tmp_path: Path, monkeypatch)
     outbound.set_turn(_private(chat))
     spec = tool._sandbox_spec(offline=True)
     assert spec.workspace == chat.resolve() and spec.private and spec.network is False
+    from mira_engine.config.paths import get_media_dir
+
+    media = str(get_media_dir().resolve())
+    argv = bwrap_argv(spec)
+    assert ["--tmpfs", media] in [argv[i:i + 2] for i in range(len(argv) - 1)]
+    first_home = argv[argv.index("HOME") + 1]
     assert (chat / ".mira").is_dir() and spec.protect == (chat / ".mira",)
     outbound.set_turn(_private(workspace))
-    protect = tool._sandbox_spec(offline=True).protect
+    other = tool._sandbox_spec(offline=True)
+    other_argv = bwrap_argv(other)
+    assert other_argv[other_argv.index("HOME") + 1] != first_home
+    protect = other.protect
     assert {p.name for p in protect} == {".mira", "cron", "HEARTBEAT.md"}
     assert all(p.exists() for p in protect)
 

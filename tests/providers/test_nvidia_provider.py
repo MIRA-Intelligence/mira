@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 import mira_engine.providers.nvidia_provider as nvidia_module
 from mira_engine.providers.nvidia_provider import NvidiaProvider
@@ -73,9 +74,55 @@ async def test_nvidia_provider_posts_direct_chat_completion_payload(monkeypatch)
         "messages": [{"role": "user", "content": "hello"}],
         "stream": False,
         "max_tokens": 128,
+        "temperature": 0.2,
         "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
         "tool_choice": "auto",
     }
+
+
+_SONNET = "aws/anthropic/bedrock-claude-sonnet-5-5"
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+async def test_nvidia_chat_forwards_verified_effort(monkeypatch, effort) -> None:
+    provider = NvidiaProvider(api_key="test", default_model=_SONNET)
+
+    def verify_request(endpoint, payload):
+        assert endpoint == "https://inference-api.nvidia.com/v1/chat/completions"
+        assert payload["reasoning_effort"] == effort
+        assert "temperature" not in payload
+        return 200, {}, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(provider, "_post_json", verify_request)
+    reply = await provider.chat(messages=[{"role": "user", "content": "hello"}], reasoning_effort=effort)
+    assert reply.content == "ok"
+
+
+@pytest.mark.parametrize(("base", "model", "effort", "expected"), [
+    ("https://inference-api.nvidia.com", _SONNET, "xhigh", "xhigh"),
+    ("https://inference-api.nvidia.com/v1/chat/completions", _SONNET, "high", "high"),
+    (None, _SONNET, None, None),
+    (None, _SONNET, "adaptive", None),
+    (None, "azure/anthropic/claude-sonnet-5-5", "xhigh", "xhigh"),
+    (None, "us/azure/openai/gpt-5.5", "xhigh", "xhigh"),
+    (None, "azure/openai/gpt-4o", "xhigh", None),
+    ("https://proxy.example/v1", _SONNET, "xhigh", None),
+])
+async def test_nvidia_stream_uses_actual_route(base, model, effort, expected) -> None:
+    transport, captured = _sse_transport([
+        json.dumps({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}), "[DONE]",
+    ])
+    provider = NvidiaProvider(api_base=base, api_key="test", default_model=_SONNET)
+    _install_transport(provider, transport)
+    reply = await provider.chat_stream(messages=[{"role": "user", "content": "hello"}],
+                                       model=model, reasoning_effort=effort, temperature=0.2)
+    assert reply.content == "ok"
+    payload = captured["payload"]
+    if expected:
+        assert payload["reasoning_effort"] == expected
+        assert "temperature" not in payload
+    else:
+        assert "reasoning_effort" not in payload
 
 
 async def test_nvidia_provider_parses_tool_calls(monkeypatch) -> None:

@@ -1388,30 +1388,25 @@ async def test_submit_feedback_sends_single_text_message(
     assert "Show workspace files as a tree." in posted[0]["content"]["text"]
 
 
-async def test_post_feishu_webhook_retries_ssl_verification_failure(
+async def test_post_feishu_webhook_never_retries_without_certificate_checks(
     ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     relay = ui_channel_mod._FeedbackRelayConfig(
         feishu_webhook_url="https://open.feishu.cn/webhook/test",
         feishu_secret="super-secret",
     )
-    calls: list[bool | None] = []
+    calls = 0
 
-    async def _fake_post_once(
-        _relay: ui_channel_mod._FeedbackRelayConfig,
-        _body: dict[str, Any],
-        *,
-        ssl: bool | None = None,
-    ) -> None:
-        calls.append(ssl)
-        if ssl is None:
-            raise ui_channel_mod.ClientError("CERTIFICATE_VERIFY_FAILED")
+    async def _fake_post_once(_relay: ui_channel_mod._FeedbackRelayConfig, _body: dict[str, Any]) -> None:
+        nonlocal calls
+        calls += 1
+        raise ui_channel_mod.ClientError("CERTIFICATE_VERIFY_FAILED")
 
     monkeypatch.setattr(ui_channel, "_post_feishu_webhook_once", _fake_post_once)
 
-    await ui_channel._post_feishu_webhook(relay, {"msg_type": "text", "content": {"text": "hello"}})
-
-    assert calls == [None, False]
+    with pytest.raises(RuntimeError, match="CERTIFICATE_VERIFY_FAILED"):
+        await ui_channel._post_feishu_webhook(relay, {"msg_type": "text", "content": {"text": "hello"}})
+    assert calls == 1
 
 
 async def test_post_feishu_webhook_wraps_non_certificate_network_error(
@@ -1422,12 +1417,7 @@ async def test_post_feishu_webhook_wraps_non_certificate_network_error(
         feishu_secret="super-secret",
     )
 
-    async def _fake_post_once(
-        _relay: ui_channel_mod._FeedbackRelayConfig,
-        _body: dict[str, Any],
-        *,
-        ssl: bool | None = None,
-    ) -> None:
+    async def _fake_post_once(_relay: ui_channel_mod._FeedbackRelayConfig, _body: dict[str, Any]) -> None:
         raise ui_channel_mod.ClientError("connection refused")
 
     monkeypatch.setattr(ui_channel, "_post_feishu_webhook_once", _fake_post_once)
@@ -1936,7 +1926,7 @@ async def test_cors_allows_patch_method(ui_channel: UiChannel) -> None:
 
     resp = await ui_channel._cors_middleware(req, AsyncMock())
     assert resp.status == 204
-    assert resp.headers["Access-Control-Allow-Methods"] == "GET, POST, PATCH, DELETE, OPTIONS"
+    assert resp.headers["Access-Control-Allow-Methods"] == "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     assert resp.headers["Access-Control-Allow-Origin"] == "http://localhost:5173"
 
 

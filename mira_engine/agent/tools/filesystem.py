@@ -18,17 +18,16 @@ from mira_engine.agent.tools.schema import (
     tool_parameters_schema,
 )
 from mira_engine.config.loader import get_config_path, get_home_dir
-from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir
-from mira_engine.security import outbound
+from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir, legacy_private_sandbox_dirs
+from mira_engine.security import outbound, vault
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
 
 def _is_under(path: Path, directory: Path) -> bool:
     directory = directory.resolve()
-    if sys.platform == "darwin":
-        # APFS is case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
-        inner, outer = str(path).casefold(), str(directory).casefold()
-        return inner == outer or inner.startswith(outer.rstrip("/") + "/")
+    if sys.platform in ("darwin", "win32"):
+        # APFS and NTFS are case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
+        return vault.inside(path, directory)
     try:
         path.relative_to(directory)
         return True
@@ -57,10 +56,38 @@ def _is_engine_owned(path: Path) -> bool:
         if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
             return True
     # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers;
-    # private/ records which sessions are private; auth/ holds the Mira Account token.
+    # private/ records which sessions are private (a private chat's own folder is its to write);
+    # auth/ holds the Mira Account token; mesh/ holds LAN Mesh credentials and Hub state.
+    if (own := outbound.own_private_chat_dir()) is not None and _is_under(path, own):
+        return False
     owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin",
-             home / "private", home / "auth")
+             home / "private", home / "auth", home / "mesh")
     return any(_is_under(path, directory) for directory in owned)
+
+
+def _is_private_data(path: Path) -> bool:
+    """``MIRA_HOME/private`` (private chats, their history, the send log with full
+    payloads), ``MIRA_HOME/mesh`` (mesh credentials and Hub node ledger),
+    a vault folder, or a private conversation's log.
+
+    No file tool reads them: a normal session could otherwise pass them on.
+    Vault files are read only through the audited ``vault`` tool; a private turn
+    reads its own folder and the private mind.
+    """
+    home = get_home_dir().expanduser().resolve()
+    if _is_under(path, home / "mesh"):
+        return True
+    if any(vault.inside(path, old) for old in legacy_private_sandbox_dirs(home)):
+        return True
+    if _is_under(path, home / "private"):
+        return not outbound.private_readable(path)
+    return vault.is_vault(path) or outbound.is_private_record(path)
+
+
+def _private_data_error(path: Path) -> str:
+    if vault.is_vault(path):
+        return f"{path} is in the vault; file tools cannot open it. Use the vault tool to read vault files."
+    return f"{path} holds Mira's private records; agents may not open it."
 
 
 def _resolve_path(
@@ -100,10 +127,13 @@ class _FsTool(Tool):
         supports_vision: bool = True,
         read_paths: tuple[Path, ...] = (),
         protect_mind: bool = True,
+        private_root: Path | None = None,
     ):
         self._workspace = workspace
         # Only Dream may change the long-term mind; agents get a refusal.
         self._protect_mind = protect_mind
+        # The private Dream's tools work in the private mind, inside MIRA_HOME/private.
+        self._private_root = private_root.resolve() if private_root is not None else None
         self._allowed_dir = allowed_dir
         self._extra_allowed_dirs = extra_allowed_dirs
         self._read_paths: ContextVar[tuple[Path, ...]] = ContextVar(
@@ -168,12 +198,31 @@ class _FsTool(Tool):
         # must not silently expand the original grant.
         if self.name in {"read_file", "list_dir", "grep", "glob"} and (allowed_dir or self._allowed_dir):
             extra_allowed_dirs.extend(p for p in self._read_paths.get() if p.resolve() == p)
-        return _resolve_path(
+        resolved = _resolve_path(
             path,
             workspace=workspace,
             allowed_dir=allowed_dir if allowed_dir is not None else self._allowed_dir,
             extra_allowed_dirs=extra_allowed_dirs,
         )
+        if _is_private_data(resolved) and not self._in_private_root(resolved):
+            raise PermissionError(_private_data_error(resolved))
+        return resolved
+
+    def _in_private_root(self, path: Path) -> bool:
+        return self._private_root is not None and _is_under(path, self._private_root)
+
+    def _write_down_request(self, path: Any, content: Any) -> outbound.OutboundRequest | None:
+        """A private turn writing outside its own folder asks the user first (once per file)."""
+        if not isinstance(path, str) or not path or not outbound.get_turn().sensitive:
+            return None
+        try:
+            target = self._resolve(path)
+        except (OSError, PermissionError, RuntimeError, ValueError):
+            return None  # execute() reports why
+        if not outbound.needs_write_down(target):
+            return None
+        return outbound.OutboundRequest(tool=self.name, kind="write", target=str(target),
+                                        summary=str(content or ""))
 
     def _resolve_writable(self, path: str) -> Path:
         fp = self._resolve(path)
@@ -182,7 +231,7 @@ class _FsTool(Tool):
                 f"{fp} is long-term memory maintained by Dream; do not edit it. "
                 "Project facts belong in the project's memory/MEMORY.md."
             )
-        if _is_engine_owned(fp):
+        if _is_engine_owned(fp) and not self._in_private_root(fp):
             raise PermissionError(
                 f"{fp} is Mira's own configuration or runtime state; agents may not change it. "
                 "Ask the user to change settings in Mira."
@@ -335,6 +384,9 @@ class WriteFileTool(_FsTool):
     def description(self) -> str:
         return "Write content to a file. Creates parent directories as needed."
 
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        return self._write_down_request(params.get("path"), params.get("content"))
+
     async def execute(
         self,
         path: str | None = None,
@@ -399,6 +451,9 @@ class EditFileTool(_FsTool):
             "Edit a file by replacing old_text with new_text. "
             "Tolerates minor whitespace/indentation differences."
         )
+
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        return self._write_down_request(params.get("path"), params.get("new_text"))
 
     async def execute(
         self,
@@ -545,12 +600,12 @@ class ListDirTool(_FsTool):
             if recursive:
                 for item in sorted(dir_path.rglob("*")):
                     rel = item.relative_to(dir_path)
-                    if any(part in self._IGNORE_DIRS for part in rel.parts):
+                    if any(part in self._IGNORE_DIRS for part in rel.parts) or _is_private_data(item.resolve()):
                         continue
                     entries.append(str(rel))
             else:
                 for item in sorted(dir_path.iterdir()):
-                    if item.name in self._IGNORE_DIRS:
+                    if item.name in self._IGNORE_DIRS or _is_private_data(item.resolve()):
                         continue
                     entries.append(f"{'📁' if item.is_dir() else '📄'} {item.name}")
 

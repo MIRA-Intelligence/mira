@@ -510,26 +510,30 @@ class MiraServer:
     async def _team_provider_models(self, request: web.Request, name: str) -> web.Response:
         from mira_engine.providers.model_fetch import (
             ModelFetchError,
+            cache_matches_route,
             fetch_models_to_cache,
-            is_cache_stale,
             read_model_cache,
         )
         from mira_engine.providers.registry import find_by_name
 
         spec = find_by_name(name) if name else None
-        if spec is None:
+        config = self.team.engine_config()
+        provider_name = spec.name if spec else name
+        record = config.providers.entry(provider_name)
+        if record is None:
             return web.json_response({"error": f"unknown provider: {name}"}, status=400)
         if request.query.get("refresh", "").lower() not in ("1", "true", "yes"):
-            cache = read_model_cache(spec.name, self.team.path)
-            if cache is not None and not is_cache_stale(cache):
+            cache = read_model_cache(provider_name, self.team.path)
+            if cache_matches_route(cache, provider_name, record.api_base):
                 return web.json_response(_models_payload(cache, cached=True))
         try:
-            cache, _ = await fetch_models_to_cache(self.team.engine_config(), spec.name, self.team.path)
+            cache, _ = await fetch_models_to_cache(config, provider_name, self.team.path)
         except ModelFetchError as exc:
             return web.json_response({"error": str(exc)}, status=502)
         except Exception as exc:  # noqa: BLE001 - surface as actionable error
-            log.warning("team model fetch for %s failed: %s", spec.name, type(exc).__name__)
+            log.warning("team model fetch for %s failed: %s", provider_name, type(exc).__name__)
             return web.json_response({"error": f"model fetch failed: {exc}"}, status=502)
+        self.engines.background(self.push_team_layer_all())
         return web.json_response(_models_payload(cache, cached=False))
 
     async def _team_provider_test(self, request: web.Request, name: str) -> web.Response:

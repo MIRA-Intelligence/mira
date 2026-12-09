@@ -18,18 +18,17 @@ HEARTBEAT.md): a file a later normal or scheduled turn acts on would carry the
 data out past the gate. Which sessions and projects are private is kept in
 ``MIRA_HOME/private/marks.json``, which no agent can write.
 
-The LLM request itself is not an outbound tool call: it is the provider layer's
-concern (de-identification, provider terms).
+The LLM request itself is not an outbound tool call: each one a provider sends
+is recorded in the send log (``send_log``), as is every decision made here.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import os
 import threading
-import time
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
@@ -41,14 +40,15 @@ if TYPE_CHECKING:
     from mira_engine.config.schema import OutboundConfig
 
 Sensitivity = Literal["normal", "sensitive"]
-OutboundKind = Literal["network", "message", "mcp", "install"]
+# "write": a private turn writing outside its own folder ("writing down").
+# "unsandboxed": re-running a command outside the offline sandbox it failed in.
+OutboundKind = Literal["network", "message", "mcp", "install", "write", "unsandboxed"]
 Action = Literal["allow", "confirm", "deny"]
 
 SENSITIVE: Sensitivity = "sensitive"
 # What the user is shown must be what is sent; only very long payloads are cut,
 # keeping both ends and saying so.
 SUMMARY_LIMIT = 8000
-AUDIT_MAX_BYTES = 5 * 1024 * 1024
 
 
 def normalize_sensitivity(value: Any) -> Sensitivity:
@@ -66,6 +66,7 @@ class TurnScope:
     attended: bool = True
     # The only folder a private turn may write to (its project, or the chat's folder).
     write_root: str = ""
+    project_dir: str = ""
 
     @property
     def sensitive(self) -> bool:
@@ -81,8 +82,64 @@ def set_turn(scope: TurnScope) -> Token:
     return current_turn.set(scope)
 
 
+# Sessions that became private during a turn (by reading the vault), with their
+# new folder. Tool calls and subagents run in their own tasks, so the turn's
+# context variable cannot carry this; later turns start private (marks.json).
+_upgraded: dict[str, str] = {}
+_private_projects: set[str] = set()
+_upgrade_lock = threading.Lock()
+
+
 def get_turn() -> TurnScope:
-    return current_turn.get() or TurnScope()
+    scope = current_turn.get() or TurnScope()
+    if scope.sensitive or not scope.session_key:
+        return scope
+    with _upgrade_lock:
+        if scope.project_dir and _project_identity(scope.project_dir) in _private_projects:
+            write_root = scope.project_dir
+        else:
+            write_root = _upgraded.get(scope.session_key)
+    if write_root is None and scope.project_dir:
+        # A concurrent CLI or gateway process may mark the same project while
+        # this turn is running. Keep checking until that one-way change occurs.
+        if is_marked(project_dir=scope.project_dir):
+            write_root = scope.project_dir
+            with _upgrade_lock:
+                _private_projects.add(_project_identity(write_root))
+    if write_root is None:
+        return scope
+    return replace(scope, sensitivity=SENSITIVE, write_root=write_root)
+
+
+def private_write_root(scope: TurnScope) -> str:
+    """Choose the private destination before a chat can access Vault content."""
+    if scope.project_dir:
+        return scope.project_dir
+    from mira_engine.chats import ensure_private_channel_workdir, ensure_private_chat_workdir
+
+    try:
+        if scope.channel == "ui":
+            return str(ensure_private_chat_workdir(scope.chat_id))
+        return str(ensure_private_channel_workdir(scope.session_key))
+    except (OSError, ValueError) as exc:
+        raise PermissionError("Cannot open the private session folder; Vault access is blocked.") from exc
+
+
+def upgrade_turn(reason: str) -> TurnScope:
+    """Make the current session private for good, from this moment on.
+
+    Used when a normal session reads the vault: the rest of the turn is gated
+    like a private one, and a chat moves its work to its private folder.
+    """
+    scope = get_turn()
+    if scope.sensitive or not scope.session_key:
+        return scope
+    write_root = private_write_root(scope)
+    mark_private(session_key=scope.session_key, project_dir=scope.project_dir or None)
+    with _upgrade_lock:
+        _upgraded[scope.session_key] = write_root
+    logger.info("Session {} is now private: {}", scope.session_key, reason)
+    return get_turn()
 
 
 @dataclass(frozen=True)
@@ -125,6 +182,9 @@ _configured = OutboundPolicy()
 def configure(config: "OutboundConfig | None") -> None:
     """Apply the user's ``tools.outbound`` settings (gateway start and reload)."""
     global _configured
+    from mira_engine.security import send_log
+
+    send_log.configure(config.send_log_retention_days if config else None)
     if config is None:
         _configured = OutboundPolicy()
         return
@@ -188,6 +248,15 @@ def _private_attachment(paths: tuple[str, ...]) -> str | None:
 def decide(req: OutboundRequest, turn: TurnScope, policy: OutboundPolicy) -> Decision:
     if blocked := _private_attachment(req.attachments):
         return Decision("deny", f"{blocked} is private data (the long-term memory) and is never sent")
+    if req.kind == "unsandboxed":
+        # Leaving the sandbox is the user's call in every session, made in Mira.
+        if not turn.attended:
+            return Decision("deny", "nobody is there to confirm running it outside the sandbox")
+        if turn.channel != "ui":
+            return Decision("deny", "running a command outside the sandbox is only asked in the Mira window")
+        if policy.mode == "strict":
+            return Decision("deny", "strict mode: commands never run outside the sandbox")
+        return Decision("confirm", "the sandbox stopped this command")
     if not turn.sensitive:
         return Decision("allow", "normal session")
     if not turn.attended:
@@ -200,8 +269,6 @@ def decide(req: OutboundRequest, turn: TurnScope, policy: OutboundPolicy) -> Dec
 
 
 # ── which sessions and projects are private ──────────────────────────
-
-_marks_lock = threading.Lock()
 
 
 def _private_dir() -> Path:
@@ -221,41 +288,149 @@ def _marks_path() -> Path:
     return _private_dir() / "marks.json"
 
 
+_MARK_KEYS = ("sessions", "projects", "vault_projects")
+
+
 def _read_marks() -> dict[str, list[str]]:
+    path = _marks_path()
     try:
-        data = json.loads(_marks_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"sessions": [], "projects": []}
-    return {key: [str(v) for v in data.get(key, []) if isinstance(v, str)] for key in ("sessions", "projects")}
+        if path.is_symlink() or path.parent.is_symlink():
+            raise PermissionError("Unexpected link in private session records")
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {key: [] for key in _MARK_KEYS}
+    except (OSError, ValueError) as exc:
+        raise PermissionError("Cannot read private session records; access is blocked.") from exc
+    if not isinstance(data, dict) or not {"sessions", "projects"}.intersection(data):
+        raise PermissionError("Invalid private session records; access is blocked.")
+    # Early versions omitted vault_projects. Preserve all original entries and
+    # refuse malformed fields instead of discarding a privacy mark upon save.
+    for key in _MARK_KEYS:
+        values = data.setdefault(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+            raise PermissionError("Invalid private session records; access is blocked.")
+    return data
 
 
 def _project_key(project_dir: str | Path) -> str:
     return str(Path(project_dir).expanduser().resolve(strict=False))
 
 
+def _project_identity(resolved: str) -> str:
+    from mira_engine.security.vault import _key
+
+    return _key(Path(resolved))
+
+
+def project_scope_key(project_dir: str | Path) -> str:
+    return hashlib.sha256(_project_key(project_dir).encode("utf-8")).hexdigest()[:16]
+
+
+def _project_marked(project_dir: str | Path, marks: dict[str, list[str]]) -> bool:
+    identity = _project_identity(_project_key(project_dir))
+    if any(_project_identity(project) == identity for project in marks["projects"]):
+        return True
+    # Before Vault upgrades marked the entire project, only a scoped session
+    # key was saved. Recognize those records before opening any sibling chat.
+    prefix = f"project:{project_scope_key(project_dir)}:"
+    return any(key.startswith(prefix) for key in marks["sessions"])
+
+
 def is_marked(*, session_key: str | None = None, project_dir: str | Path | None = None) -> bool:
     marks = _read_marks()
     return bool((session_key and session_key in marks["sessions"])
-                or (project_dir and _project_key(project_dir) in marks["projects"]))
+                or (project_dir and _project_marked(project_dir, marks)))
 
 
 def mark_private(*, session_key: str | None = None, project_dir: str | Path | None = None) -> None:
     """Remember a session or project as private for good."""
-    from mira_engine.utils.locks import atomic_write_text
+    _add_marks(session_key=session_key, project_dir=project_dir)
 
-    with _marks_lock:
+
+def _add_marks(*, session_key: str | None = None, project_dir: str | Path | None = None,
+               vault_project: bool = False) -> None:
+    from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+    from mira_engine.utils.private_dirs import open_private_directory
+
+    path = _marks_path()
+    project = _project_key(project_dir) if project_dir else None
+    with open_private_directory(path.parent), interprocess_lock(path):
         marks = _read_marks()
         changed = False
-        if session_key and session_key not in marks["sessions"]:
-            marks["sessions"].append(session_key)
-            changed = True
-        if project_dir and (key := _project_key(project_dir)) not in marks["projects"]:
-            marks["projects"].append(key)
-            changed = True
+        for field, value in (("sessions", session_key), ("projects", project),
+                             ("vault_projects", project if vault_project else None)):
+            if value and value not in marks[field]:
+                marks[field].append(value)
+                changed = True
         if changed:
-            path = _marks_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(path, json.dumps(marks, ensure_ascii=False, indent=1))
+        if project:
+            with _upgrade_lock:
+                _private_projects.add(_project_identity(project))
+
+
+def own_private_chat_dir() -> Path | None:
+    """This private turn's own folder in ``MIRA_HOME/private/chats``, if it has one.
+
+    It is the only place in the private compartment a turn's tools may write.
+    """
+    turn = get_turn()
+    if not turn.sensitive or not turn.write_root:
+        return None
+    root = Path(turn.write_root).resolve(strict=False)
+    private = _private_dir().resolve(strict=False)
+    return root if root.parent in (private / "chats", private / "channels") else None
+
+
+def private_readable(path: Path) -> bool:
+    """Whether this turn's file tools may read ``path`` inside ``MIRA_HOME/private``:
+    a private turn reads its own folder and the private mind, nothing else."""
+    from mira_engine.agent.tools.sandbox import _inside
+
+    if (own := own_private_chat_dir()) is not None and _inside(path, own):
+        return True
+    return get_turn().sensitive and _inside(path, (_private_dir() / "mind").resolve(strict=False))
+
+
+def is_private_record(path: Path) -> bool:
+    """A private conversation's log (``.mira/sessions/<key>.jsonl``) or a private
+    project's history, wherever its workspace is. No agent reads these: they hold
+    the whole conversation, and a normal session could pass it on."""
+    from mira_engine.utils.helpers import safe_filename
+
+    if path.suffix != ".jsonl":
+        return False
+    if path.parent.name == "sessions" and path.parent.parent.name == ".mira":
+        owner = path.parent.parent.parent
+    elif path.name == "history.jsonl" and path.parent.name == "memory":
+        owner = path.parent.parent
+    else:
+        return False
+    marks = _read_marks()
+    if _project_marked(owner, marks):
+        return True
+    return path.parent.name == "sessions" and path.stem in {
+        safe_filename(key.replace(":", "_")) for key in marks["sessions"]
+    }
+
+
+def private_records_in(root: Path) -> list[Path]:
+    """Private conversation logs and the project history within this workspace."""
+    sessions = root / ".mira" / "sessions"
+    candidates = sorted(sessions.glob("*.jsonl"))
+    history = root / "memory" / "history.jsonl"
+    if history.is_file():
+        candidates.append(history)
+    return [p for p in candidates if is_private_record(p)]
+
+
+def grant_vault_project(project_dir: str | Path) -> None:
+    """The user agreed to work on this vault folder as a (private) project."""
+    _add_marks(project_dir=project_dir, vault_project=True)
+
+
+def vault_projects() -> list[str]:
+    return _read_marks()["vault_projects"]
 
 
 def engine_state_in(root: Path) -> tuple[Path, ...]:
@@ -268,6 +443,39 @@ def engine_state_in(root: Path) -> tuple[Path, ...]:
     return tuple(paths)
 
 
+# Files outside its folder a private session's user allowed it to write, per session.
+_write_grants: dict[str, set[str]] = {}
+
+
+def _engine_state(path: Path) -> bool:
+    """Engine state anywhere: a ``.mira`` folder, or the main workspace's cron
+    jobs and HEARTBEAT.md. A later normal or scheduled turn acts on these."""
+    from mira_engine.agent.tools.sandbox import _inside
+    from mira_engine.config.paths import get_workspace_path
+
+    if ".mira" in path.parts:
+        return True
+    workspace = get_workspace_path(None).resolve(strict=False)
+    return any(_inside(path, state.resolve(strict=False)) for state in engine_state_in(workspace))
+
+
+def needs_write_down(path: Path) -> bool:
+    """Whether a private turn writing ``path`` must ask the user first: outside
+    its own folder, not engine state (always refused), not already allowed."""
+    from mira_engine.agent.tools.sandbox import _inside
+
+    turn = get_turn()
+    if not turn.sensitive or not turn.write_root:
+        return False
+    if _inside(path, Path(turn.write_root).resolve(strict=False)) or _engine_state(path):
+        return False  # its own folder, or refused outright by private_write_error
+    return str(path) not in _write_grants.get(turn.session_key, set())
+
+
+def grant_write_down(session_key: str, path: str) -> None:
+    _write_grants.setdefault(session_key, set()).add(path)
+
+
 def private_write_error(path: Path) -> str | None:
     """Why a private turn may not write ``path``, or None."""
     from mira_engine.agent.tools.sandbox import _inside
@@ -276,48 +484,67 @@ def private_write_error(path: Path) -> str | None:
     if not turn.sensitive or not turn.write_root:
         return None
     root = Path(turn.write_root).resolve(strict=False)
-    if not _inside(path, root):
-        return (f"{path} is outside this private session's folder ({root}); "
-                "a private session only writes inside its own folder")
-    if any(_inside(path, state.resolve(strict=False)) for state in engine_state_in(root)):
+    if any(_inside(path, state.resolve(strict=False)) for state in engine_state_in(root)) or (
+            not _inside(path, root) and _engine_state(path)):
         return f"{path} is Mira's own state; a private session may not change it"
+    if not _inside(path, root):
+        if str(path) in _write_grants.get(turn.session_key, set()):
+            return None
+        return (f"{path} is outside this private session's folder ({root}); "
+                "writing there needs the user's confirmation, which was not given")
     return None
 
 
 # ── audit ────────────────────────────────────────────────────────────
 
 
-def _audit_path() -> Path:
-    from mira_engine.config.paths import get_runtime_dir
-
-    return get_runtime_dir() / "outbound-audit.jsonl"
-
-
 def audit(req: OutboundRequest, turn: TurnScope, decision: Decision) -> None:
-    """One line per decision. The payload itself (query, message) is never recorded."""
+    """One send-log record per decision. The payload (query, message) is kept for
+    private sessions only, like their LLM requests."""
+    from mira_engine.security import send_log
+
+    project = turn.session_key.split(":", 2)[1] if turn.session_key.startswith("project:") else ""
     record = {
-        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "kind": "tool",
         "session": turn.session_key,
+        "chat_id": turn.chat_id,
+        "channel": turn.channel,
+        "project": project,
         "sensitivity": turn.sensitivity,
         "attended": turn.attended,
         "tool": req.tool,
-        "kind": req.kind,
+        "outbound_kind": req.kind,
         "target": req.target,
         "attachments": len(req.attachments),
         "decision": decision.action,
         "reason": decision.reason,
     }
-    try:
-        path = _audit_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > AUDIT_MAX_BYTES:
-            path.replace(path.with_suffix(".jsonl.1"))  # keep one older file
-        # It names the sites and chats a user talked to: readable by them only.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        logger.warning("Cannot write the outbound audit record: {}", exc)
+    if turn.sensitive:
+        record["payload"] = {"summary": req.summary, "attachments": list(req.attachments)}
+    send_log.append(record)
+
+
+async def request(req: OutboundRequest, *, confirmed: str = "confirmed by the user") -> Decision:
+    """Decide on ``req``, asking the user when needed, and audit the outcome.
+
+    ``confirmed`` is the reason recorded when the user allows it.
+    """
+    turn = get_turn()
+    # Normal sessions never depend on the host policy file being readable,
+    # except to leave the sandbox, where an unreadable policy means strict.
+    policy = effective_policy() if turn.sensitive or req.kind == "unsandboxed" else _configured
+    decision = decide(req, turn, policy)
+    if decision.action == "confirm":
+        from mira_engine.security.outbound_confirm import broker
+
+        if await broker.ask(turn, req, policy.confirm_timeout):
+            decision = Decision("allow", confirmed)
+            if req.kind == "write":
+                grant_write_down(turn.session_key, req.target)
+        else:
+            decision = Decision("deny", "the user did not allow it")
+    audit(req, turn, decision)
+    return decision
 
 
 async def check(tool: "Tool", params: dict[str, Any]) -> str | None:
@@ -329,18 +556,7 @@ async def check(tool: "Tool", params: dict[str, Any]) -> str | None:
         req = OutboundRequest(tool=tool.name, kind="network", target="unknown")
     if req is None:
         return None
-    turn = get_turn()
-    # Normal sessions never depend on the host policy file being readable.
-    policy = effective_policy() if turn.sensitive else _configured
-    decision = decide(req, turn, policy)
-    if decision.action == "confirm":
-        from mira_engine.security.outbound_confirm import broker
-
-        if await broker.ask(turn, req, policy.confirm_timeout):
-            decision = Decision("allow", "confirmed by the user")
-        else:
-            decision = Decision("deny", "the user did not allow it")
-    audit(req, turn, decision)
+    decision = await request(req)
     if decision.action == "allow":
         return None
     return (f"Error: blocked by Mira's outbound gate ({decision.reason}). Nothing was sent. "

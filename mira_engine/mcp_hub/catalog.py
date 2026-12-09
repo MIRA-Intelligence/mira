@@ -23,6 +23,27 @@ def _text(en: str, zh: str) -> dict[str, str]:
 
 CATALOG: list[dict[str, Any]] = [
     {
+        "id": "TotalSegmentator",
+        "name": "TotalSegmentator",
+        "author": "TotalSegmentator",
+        "category": "research",
+        "icon": "🩻",
+        "homepage": "https://github.com/wasserth/TotalSegmentator/blob/v2.18.0/totalsegmentator_mcp/README.md",
+        "description": _text(
+            "Segment CT and MR images with the official local MCP server. The first run installs imaging libraries on the engine machine. The first segmentation may download model weights.",
+            "通过官方本地 MCP 服务分割 CT 和 MR 图像。首次启动会在引擎所在机器上安装影像处理依赖，首次分割可能需要下载模型权重。",
+        ),
+        "requires": ["uv"],
+        "installed_command": "totseg_mcp",
+        "installed_args": ["--transport", "stdio"],
+        "startup_timeout": 900,
+        "server": {
+            "command": "uv",
+            "args": ["run", "--no-project", "--isolated", "--python", "3.11", "--with", "TotalSegmentator[mcp]==2.18.0", "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio"],
+            "tool_timeout": 3600,
+        },
+    },
+    {
         "id": "arxiv",
         "name": "arXiv",
         "author": "blazickjp",
@@ -229,8 +250,15 @@ def catalog_entry(catalog_id: str) -> dict[str, Any] | None:
     return _BY_ID.get(catalog_id)
 
 
+def startup_timeout(cfg: MCPServerConfig, default: float) -> float:
+    entry = catalog_entry(cfg.catalog_id)
+    return float(entry.get("startup_timeout", default)) if entry else default
+
+
 def missing_requirements(entry: dict[str, Any]) -> list[str]:
     """Launchers the entry needs that are not on PATH (e.g. ``npx`` without Node.js)."""
+    if entry.get("installed_command") and shutil.which(entry["installed_command"]):
+        return []
     return [cmd for cmd in entry.get("requires", []) if shutil.which(cmd) is None]
 
 
@@ -269,10 +297,11 @@ def build_server_config(entry: dict[str, Any], inputs: dict[str, str]) -> MCPSer
         if item.get("required") and not values.get(item["key"]):
             raise ValueError(f"missing required input: {item['key']}")
     server = entry["server"]
+    installed = shutil.which(entry["installed_command"]) if entry.get("installed_command") else None
     return MCPServerConfig(
         catalog_id=entry["id"],
-        command=server.get("command", ""),
-        args=[_fill(arg, values) for arg in server.get("args", [])],
+        command=installed or server.get("command", ""),
+        args=list(entry["installed_args"]) if installed else [_fill(arg, values) for arg in server.get("args", [])],
         env={k: _fill(v, values) for k, v in server.get("env", {}).items()},
         url=_fill(server.get("url", ""), values),
         headers={k: _fill(v, values) for k, v in server.get("headers", {}).items()},

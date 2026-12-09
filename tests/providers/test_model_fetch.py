@@ -76,7 +76,10 @@ async def test_fetch_openai_compatible_custom_models_without_api_key(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypatch) -> None:
+async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from mira_engine.providers.reasoning import reasoning_capability
     config = Config.model_validate(
         {
             "agents": {
@@ -110,6 +113,7 @@ async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypat
                     "supported_endpoints": ["/chat/completions"],
                     "capabilities": {
                         "type": "chat",
+                        "supports": {"reasoning_effort": ["low", "high"]},
                         "limits": {"max_context_window_tokens": 128000},
                     },
                 },
@@ -141,7 +145,7 @@ async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypat
     )
     monkeypatch.setattr(
         "mira_engine.providers.github_copilot_provider.get_github_copilot_login_status",
-        lambda: None,
+        lambda: SimpleNamespace(account_id="octocat"),
     )
     monkeypatch.setattr(model_fetch, "_get_json", fake_get_json)
 
@@ -151,6 +155,25 @@ async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypat
         "github_copilot/gemini-3.1-pro-preview"
     ]
     assert cache.models[0].context_window_tokens == 128000
+    config_path = tmp_path / "config.json"
+    write_model_cache(cache, config_path)
+    model = cache.models[0].config_model
+    assert reasoning_capability("github_copilot", model, config_path=config_path) == (("low", "high"), "provider")
+    assert not model_fetch.cache_matches_route(cache, "github_copilot", "https://another.example")
+    monkeypatch.setattr("mira_engine.providers.github_copilot_provider.get_github_copilot_login_status",
+                        lambda: SimpleNamespace(account_id="different-account"))
+    assert reasoning_capability("github_copilot", model, config_path=config_path).levels == ()
+
+
+async def test_model_fetch_with_custom_api_key_header_disables_redirects(monkeypatch) -> None:
+    import httpx
+
+    async def respond(client, url, *, headers):
+        assert not client.follow_redirects
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"data": []})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", respond)
+    assert await model_fetch._get_json("https://catalog.example/v1/models", {"x-api-key": "test"}, None) == {"data": []}
 
 
 @pytest.mark.asyncio

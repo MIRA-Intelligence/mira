@@ -472,6 +472,8 @@ starting.
 | `tools.plugin_install = false` | Skill plugins cannot be installed or removed (403). |
 | `sandbox.mode = "bwrap"` | Every shell command, background job and project venv setup (`uv sync`) runs in bubblewrap. If bwrap does not work, commands are refused, never run unsandboxed. |
 | `sandbox.network = "none"` | Sandboxed commands get a private network namespace (no network at all). |
+| `sandbox.network = "proxy"` | Sandboxed commands have no network of their own; HTTP(S) goes through the engine's egress proxy, which allows only the research preset (PyPI, GitHub, Hugging Face, PubMed, arXiv, CRAN, conda, Crossref) plus `sandbox.allowed_hosts` and users' `tools.exec.sandboxAllowedHosts`. Model provider hosts are always refused. Every connection is written to the user's send log. Replaces `full`, never `none`. Users add their own hosts in Settings → Sandbox, where the administrator's hosts are shown read-only. |
+| `sandbox.allowed_hosts` | Extra hosts for `network = "proxy"` (e.g. an internal package mirror). |
 | `sandbox.read_only_paths`, `read_write_paths` | Extra host paths visible in the sandbox (datasets, software, scratch). |
 | `[[groups]]` with `name = "<group>"` | Overrides for members of a Unix group, applied in file order; can relax the base policy. |
 

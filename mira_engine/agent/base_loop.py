@@ -14,7 +14,6 @@ from a clean baseline.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import json
 import re
@@ -23,6 +22,7 @@ import uuid
 import weakref
 from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
@@ -34,7 +34,7 @@ from mira_engine.observability import correlation_id, diagnostic_context, emit_e
 from mira_engine.agent.context import ContextBuilder
 from mira_engine.agent.token_usage import record_token_usage, track_token_usage
 from mira_engine.agent.hook import AgentHook, AgentHookContext, CompositeHook
-from mira_engine.agent.memory import Consolidator, Dream, MemoryStore
+from mira_engine.agent.memory import Consolidator, Dream, MemoryStore, PrivateMemoryStore
 from mira_engine.agent.python_runtime_hint import build_python_runtime_hint
 from mira_engine.agent.routing import RoutedProviderManager
 from mira_engine.agent.runner import AgentRunner
@@ -59,11 +59,13 @@ from mira_engine.agent.tools.filesystem import (
 )
 from mira_engine.agent.tools.message import MessageTool
 from mira_engine.agent.tools.plan import SetPlanTool
+from mira_engine.agent.tools.interactions import AskUserTool, PresentMcpFormTool
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
+from mira_engine.agent.tools.vault import VaultTool, search_progress
 from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
@@ -95,6 +97,10 @@ if TYPE_CHECKING:
     from mira_engine.cron.service import CronService
 
 UNIFIED_SESSION_KEY = "unified:default"
+
+# Tools that block on a user response. A single assistant batch may invoke at
+# most one of them: the next question must be decided after seeing the answer.
+_INTERACTIVE_TOOL_NAMES = frozenset({"ask_user", "present_mcp_form"})
 
 # Whether the last _run_agent_loop in this task ended on text the model streamed.
 # Synthesized endings (iteration limit, stop guards, errors) are never streamed,
@@ -184,10 +190,12 @@ class BaseAgentLoop:
         context_window_tokens: int | None = None,
         hooks: list[AgentHook] | None = None,
         unified_session: bool = False,
+        mesh_runtime: Any = None,
     ):
         from mira_engine.config.schema import ExecToolConfig, KnowledgeConfig
         self.bus = bus
         self.channels_config = channels_config
+        self.mesh_runtime = mesh_runtime
         self.provider_factory = provider_factory
         self.role_provider_factory = role_provider_factory
         self.provider = provider
@@ -212,7 +220,11 @@ class BaseAgentLoop:
         self._start_time = time.time()
         self._last_usage: dict[str, int] = {}
 
-        self.context = ContextBuilder(workspace, project=False)
+        self.context = ContextBuilder(
+            workspace,
+            project=False,
+            mesh_summary_provider=self._mesh_peers_summary,
+        )
         self.sessions = session_manager or SessionManager(workspace)
         self._project_sessions: dict[str, SessionManager] = {}
         self._project_contexts: dict[str, ContextBuilder] = {}
@@ -235,6 +247,7 @@ class BaseAgentLoop:
             role_provider_factory=role_provider_factory,
             max_iterations=self.max_iterations,
         )
+        self.subagents.shared_tools = self.tools
         self._session_model_runtimes: dict[str, RoutedProviderManager] = {}
         self._hook = CompositeHook(list(hooks)) if hooks else None
 
@@ -292,6 +305,19 @@ class BaseAgentLoop:
             max_batch_size=dream_config.max_batch_size,
             max_iterations=dream_config.max_iterations,
         )
+        # Private chats' history goes to MIRA_HOME/private/mind and is folded there.
+        self.private_dream = Dream(
+            store=PrivateMemoryStore(),
+            provider=self.provider,
+            model=dream_config.model_override or self.model,
+            max_batch_size=dream_config.max_batch_size,
+            max_iterations=dream_config.max_iterations,
+        )
+
+    async def run_dreams(self) -> bool:
+        """The shared Dream, then the private one; True if either did work."""
+        did_work = await self.dream.run()
+        return await self.private_dream.run() or did_work
 
     def configure_dream(self, config: DreamConfig) -> None:
         """Apply the configured Dream batch size, tool budget and model override."""
@@ -457,7 +483,11 @@ class BaseAgentLoop:
             self.context_window_tokens = context_window_tokens
 
         if workspace_changed:
-            self.context = ContextBuilder(next_workspace, project=False)
+            self.context = ContextBuilder(
+                next_workspace,
+                project=False,
+                mesh_summary_provider=self._mesh_peers_summary,
+            )
             self.sessions = SessionManager(next_workspace)
             self._project_sessions.clear()
 
@@ -481,6 +511,13 @@ class BaseAgentLoop:
         self._rebuild_memory_helpers()
 
         logger.info("Agent runtime reconfigured: model={}, workspace={}", self.model, self.workspace)
+
+    async def _show_vault_matches(self, turn: outbound.TurnScope, matches: dict[str, str]) -> None:
+        await self.bus.publish_outbound(OutboundMessage(
+            channel="ui", chat_id=turn.chat_id, content="",
+            metadata={"_vault_matches": matches, "project_dir": turn.project_dir,
+                      "sensitivity": outbound.SENSITIVE},
+        ))
 
     def _register_default_tools(self) -> None:
         """Register the default set of tools."""
@@ -506,6 +543,10 @@ class BaseAgentLoop:
                 extra_allowed_dirs=skill_access_dirs,
             )
         )
+        from mira_engine.agent.tools import mcp_offline
+
+        # Private sessions call bundle MCP servers in the same sandbox as their commands.
+        mcp_offline.configure(self.exec_config.sandbox)
         if self.exec_config.enable:
             self.tools.register(ExecTool(
                 working_dir=str(self.workspace),
@@ -515,6 +556,7 @@ class BaseAgentLoop:
                 sandbox=self.exec_config.sandbox or None,
                 sandbox_network=self.exec_config.sandbox_network,
                 sandbox_read_only_paths=self.exec_config.sandbox_read_only_paths,
+                sandbox_ask_outside=self.exec_config.sandbox_ask_outside,
                 sandbox_extra_dirs=skill_access_dirs,
                 background_registry=self._bg_registry,
                 enable_background=True,
@@ -531,8 +573,11 @@ class BaseAgentLoop:
         if self._knowledge_scope is not None:
             self.tools.register(KnowledgeSearchTool(self._knowledge_scope))
             self.tools.register(KnowledgeReadTool(self._knowledge_scope))
+        self.tools.register(VaultTool(self._show_vault_matches))
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SetPlanTool())
+        self.tools.register(AskUserTool(send_callback=self.bus.publish_outbound))
+        self.tools.register(PresentMcpFormTool(self.tools, send_callback=self.bus.publish_outbound))
         self.tools.register(WorkflowInteractionTool())
         self.tools.register(InitiationResearchResultTool())
         self.tools.register(WorkflowArtifactTool())
@@ -545,6 +590,34 @@ class BaseAgentLoop:
             cron_tool = CronTool(self.cron_service)
             setattr(cron_tool, "_default_timezone", self.timezone)
             self.tools.register(cron_tool)
+        if self.mesh_runtime is not None:
+            from mira_engine.agent.tools.mesh import (
+                MeshCallTool,
+                MeshPeersTool,
+                MeshTransferTool,
+            )
+
+            self.tools.register(MeshPeersTool(self.mesh_runtime))
+            self.tools.register(MeshCallTool(self.mesh_runtime))
+            max_transfer_mb = getattr(
+                getattr(getattr(self.mesh_runtime, "_config", None), "mesh", None),
+                "max_transfer_mb",
+                20,
+            )
+            self.tools.register(
+                MeshTransferTool(
+                    self.mesh_runtime,
+                    workspace=self.workspace,
+                    allowed_dir=allowed_dir,
+                    max_transfer_mb=int(max_transfer_mb),
+                )
+            )
+
+    def _mesh_peers_summary(self) -> str:
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
+            return ""
+        return mesh_runtime.prompt_peers_summary()
 
     def _skill_access_dirs_for_workspace(self, workspace: Path) -> list[Path]:
         if not (self.restrict_to_workspace or self.exec_config.sandbox):
@@ -597,7 +670,7 @@ class BaseAgentLoop:
             try:
                 async with AsyncExitStack() as stack:
                     try:
-                        await connect_mcp_servers(servers, tools, stack)
+                        await connect_mcp_servers(servers, tools, stack, send_callback=self.bus.publish_outbound)
                     except Exception as exc:
                         ready.set_exception(exc)
                         return
@@ -627,6 +700,9 @@ class BaseAgentLoop:
         self._mcp_connected = False
         if not keep_connecting:
             self._mcp_connecting = False
+        from mira_engine.agent.tools import mcp_offline
+
+        await mcp_offline.pool.close_all()
         if holder is None:
             return
         task, release = holder
@@ -660,8 +736,7 @@ class BaseAgentLoop:
 
     @staticmethod
     def _project_scope_key(project_ref: ProjectRef) -> str:
-        project_dir = project_ref.project_dir.expanduser().resolve(strict=False)
-        return hashlib.sha256(str(project_dir).encode("utf-8")).hexdigest()[:16]
+        return outbound.project_scope_key(project_ref.project_dir)
 
     @classmethod
     def _scoped_session_key(cls, project_ref: ProjectRef | None, session_key: str) -> str:
@@ -690,7 +765,11 @@ class BaseAgentLoop:
         cache_key = self._project_scope_key(project_ref)
         ctx = self._project_contexts.get(cache_key)
         if ctx is None or ctx.workspace.resolve(strict=False) != project_ref.project_dir.resolve(strict=False):
-            ctx = ContextBuilder(project_ref.project_dir, project=True)
+            ctx = ContextBuilder(
+                project_ref.project_dir,
+                project=True,
+                mesh_summary_provider=self._mesh_peers_summary,
+            )
             self._project_contexts[cache_key] = ctx
         return ctx
 
@@ -743,6 +822,11 @@ class BaseAgentLoop:
             hidden = set(self._MODULE_RUN_ONLY_TOOLS)
             if not meta.get("_plan_event"):
                 hidden |= self._PLAN_EVENT_ONLY_TOOLS
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
+            from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
+
+            hidden |= MESH_TOOL_NAMES
         self.tools.hide_for_turn(hidden)
 
     def _set_tool_context(
@@ -756,6 +840,12 @@ class BaseAgentLoop:
         chat_dir: Path | None = None,
     ) -> None:
         """Update context for all tools that need routing info."""
+        from mira_engine.agent.interactions import interaction_workflow_run
+        from mira_engine.agent.tools.mcp import set_mcp_turn_context
+
+        interaction_workflow_run.set(workflow_run_id)
+
+        set_mcp_turn_context(channel, chat_id)
         if project_ref is not None:
             allowed_dir = project_ref.project_dir if self.restrict_to_workspace else None
             extra_allowed_dirs = self._skill_access_dirs_for_workspace(project_ref.project_dir)
@@ -780,7 +870,14 @@ class BaseAgentLoop:
                 if hasattr(exec_tool, "set_default_cwd"):
                     exec_tool.set_default_cwd(chat_dir)
 
-        for name in ("message", "spawn", "wait_subagents", "cron"):
+        for name in (
+            "message",
+            "spawn",
+            "wait_subagents",
+            "cron",
+            "ask_user",
+            "present_mcp_form",
+        ):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
                     tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
@@ -819,13 +916,6 @@ class BaseAgentLoop:
             or session.metadata.get("sensitivity") == outbound.SENSITIVE
             or (project_ref is not None and self._project_is_sensitive(project_ref))
         )
-        if sensitive:
-            # A private message in a project makes the whole project private:
-            # its other chats, workflow runs and scheduled jobs share its files.
-            outbound.mark_private(session_key=key, project_dir=project_dir if flagged else None)
-            if session.metadata.get("sensitivity") != outbound.SENSITIVE:
-                session.metadata["sensitivity"] = outbound.SENSITIVE
-                sessions_mgr.save(session)
         # Nobody can confirm in scheduled runs, heartbeats or a background
         # subagent's report-back turn.
         attended = not (
@@ -841,7 +931,15 @@ class BaseAgentLoop:
             sensitivity=outbound.SENSITIVE if sensitive else "normal",
             attended=attended,
             write_root=str(project_dir or chat_dir or self.workspace),
+            project_dir=str(project_dir) if project_dir else "",
         )
+        if sensitive:
+            scope = replace(scope, write_root=outbound.private_write_root(scope))
+            # Other chats and workflows share the project's files and history.
+            outbound.mark_private(session_key=key, project_dir=project_dir)
+            if session.metadata.get("sensitivity") != outbound.SENSITIVE:
+                session.metadata["sensitivity"] = outbound.SENSITIVE
+                sessions_mgr.save(session)
         outbound.set_turn(scope)
         return scope
 
@@ -1236,9 +1334,34 @@ class BaseAgentLoop:
                 if hook:
                     await hook.before_execute_tools(hook_ctx)
 
+                interactive_used: str | None = None
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
                     logger.info("Tool call: {} (arguments omitted)", tool_call.name)
+                    if tool_call.name in _INTERACTIVE_TOOL_NAMES and interactive_used is not None:
+                        result = (
+                            f"Error: '{tool_call.name}' was not executed because "
+                            f"'{interactive_used}' already ran in this batch. Only one "
+                            "interactive tool call is allowed per assistant turn. Wait for "
+                            "the user's answer, then ask the next question in a new turn."
+                        )
+                        logger.warning(
+                            "Blocked second interactive tool call in one batch: {}",
+                            tool_call.name,
+                        )
+                        emit_event(
+                            "tool.blocked",
+                            tool=tool_call.name,
+                            reason="interactive_batch",
+                        )
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                        hook_ctx.tool_results.append(result)
+                        hook_ctx.tool_events.append(
+                            {"name": tool_call.name, "status": "blocked", "detail": result}
+                        )
+                        continue
                     tool_started = time.monotonic()
                     emit_event("tool.started", tool=tool_call.name)
                     if audit_hook:
@@ -1255,7 +1378,16 @@ class BaseAgentLoop:
                         manager = getattr(self, "subagents", None)
                         scope = manager.skill_audit_scope(audit_hook) if manager is not None else nullcontext()
                         with scope:
-                            result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            if tool_call.name == "vault":
+                                token = search_progress.set(on_progress)
+                                try:
+                                    result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                                finally:
+                                    search_progress.reset(token)
+                            else:
+                                result = await self.tools.execute(tool_call.name, tool_call.arguments)
+                            if tool_call.name in _INTERACTIVE_TOOL_NAMES:
+                                interactive_used = tool_call.name
                     except asyncio.CancelledError:
                         # /stop and shutdown cancel tools; they are not tool failures.
                         emit_event("tool.cancelled", tool=tool_call.name)
@@ -1592,8 +1724,8 @@ class BaseAgentLoop:
     ) -> None:
         metadata = dict(msg.metadata or {})
         metadata.update({"_turn_event": event, "turn_id": turn_id})
-        if (scope := outbound.current_turn.get()) is not None:
-            metadata["sensitivity"] = scope.sensitivity  # lets the UI show a private session as such
+        if outbound.current_turn.get() is not None:
+            metadata["sensitivity"] = outbound.get_turn().sensitivity  # lets the UI show a private session as such
         if stop_reason is not None:
             metadata["stop_reason"] = stop_reason
         await self.bus.publish_outbound(OutboundMessage(

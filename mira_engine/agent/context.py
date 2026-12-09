@@ -12,6 +12,7 @@ from mira_engine.agent.bootstrap_history import is_shipped_template
 from mira_engine.agent.memory import MemoryStore
 from mira_engine.agent.skill_turn import invoked_skill_names
 from mira_engine.agent.skills import SkillsLoader
+from mira_engine.security import outbound
 from mira_engine.utils.helpers import detect_image_mime
 from mira_engine.utils.prompt_templates import render_template
 
@@ -30,10 +31,17 @@ class ContextBuilder:
     _REATTACH_SKILL_CHARS = 20_000
     _REATTACH_TOTAL_CHARS = 40_000
 
-    def __init__(self, workspace: Path, *, project: bool | None = None):
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        project: bool | None = None,
+        mesh_summary_provider: Any = None,
+    ):
         self.workspace = workspace
         self.memory = MemoryStore(workspace, project=project)
         self.skills = SkillsLoader(workspace)
+        self._mesh_summary_provider = mesh_summary_provider
 
     def build_system_prompt(
         self,
@@ -100,12 +108,16 @@ class ContextBuilder:
 - Use file tools when they are simpler or more reliable than shell commands.
 """
 
+        history_path = self.memory.history_jsonl_file
+        if outbound.get_turn().sensitive and not self.memory.is_project:
+            # A private chat's story is logged in the private mind, not the shared one.
+            history_path = outbound.private_mind_dir() / "history.jsonl"
         return render_template(
             "agent/identity.md",
             runtime=runtime,
             workspace_path=workspace_path,
             project_memory_path=str(self.memory.memory_file) if self.memory.is_project else "",
-            history_path=str(self.memory.history_jsonl_file),
+            history_path=str(history_path),
             mind_path=str(self.memory.mind_dir),
             platform_policy=platform_policy.strip(),
             channel=channel,
@@ -174,6 +186,7 @@ class ContextBuilder:
         run_mode: str | None = None,
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
+        mesh_peers_summary: str | None = None,
     ) -> str:
         """Build untrusted runtime metadata block for injection before the user message."""
         now = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
@@ -192,6 +205,8 @@ class ContextBuilder:
                 f"Possibly Relevant Skills: {', '.join(relevant_skills)} "
                 "(load one with the skill tool if it applies to this request)"
             )
+        if mesh_peers_summary:
+            lines.append(mesh_peers_summary)
         return ContextBuilder._RUNTIME_CONTEXT_TAG + "\n" + "\n".join(lines)
 
     @staticmethod
@@ -331,11 +346,19 @@ class ContextBuilder:
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
         invoked_skills: list[str] | None = None,
+        mesh_peers_summary: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build the complete message list for an LLM call."""
+        summary = mesh_peers_summary
+        if summary is None and callable(self._mesh_summary_provider):
+            try:
+                summary = self._mesh_summary_provider() or None
+            except Exception:
+                summary = None
         runtime_ctx = self._build_runtime_context(
             channel, chat_id, project_dir, run_mode, working_dir=working_dir,
             relevant_skills=relevant_skills,
+            mesh_peers_summary=summary,
         )
         user_content = self._build_user_content(current_message, media)
 

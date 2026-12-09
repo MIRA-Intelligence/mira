@@ -308,6 +308,26 @@ def test_parse_layer_null_clears() -> None:
     assert team_layer.parse_layer({}).empty
 
 
+def test_only_matching_team_proxy_uses_native_upstream_model_levels(tmp_path: Path) -> None:
+    from mira_engine.providers.reasoning import reasoning_capability
+    from mira_server.team import TeamConfig
+
+    team = TeamConfig(tmp_path / "server" / "team-config.json")
+    team.update({"providers": {"nvidia": {"api_key": "secret"}}})
+    layer = team_layer.parse_layer(team.layer_for(TOKEN, PROXY))
+    team_layer.set_team_layer(layer)
+    model = "azure/openai/gpt-5.5"
+    expected = reasoning_capability("nvidia", model)
+    assert expected.source == "model" and "xhigh" in expected.levels
+    assert reasoning_capability("nvidia", model, f"{PROXY}/nvidia") == expected
+    assert reasoning_capability("nvidia", model, "https://other.example/v1").source == "unknown"
+    # Learning new capabilities should update a pending request without restarting the agent.
+    refreshed = team.layer_for(TOKEN, PROXY)
+    refreshed["reasoning"]["nvidia"].update(levels={model: []}, expires_at=4_000_000_000)
+    assert not team_layer.set_team_layer(team_layer.parse_layer(refreshed))
+    assert reasoning_capability("nvidia", model, f"{PROXY}/nvidia") == ((), "provider")
+
+
 # ── the engine endpoint ──────────────────────────────────────────────
 
 

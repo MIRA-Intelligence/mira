@@ -239,3 +239,17 @@ async def test_probe_times_out(monkeypatch) -> None:
     result = await mcp_api.probe_server(MCPServerConfig(command="slow"), timeout=0.05)
     assert result["ok"] is False
     assert "0.05s" in result["error"]
+
+
+def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    entry = catalog_entry("TotalSegmentator")
+    cfg = build_server_config(entry, {})
+    assert cfg.command == "uv"
+    assert cfg.args == ["run", "--no-project", "--isolated", "--python", "3.11", "--with", "TotalSegmentator[mcp]==2.18.0", "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio"]
+    assert cfg.tool_timeout >= 3600
+    monkeypatch.setattr("shutil.which", lambda name: "/tools/totseg_mcp" if name == "totseg_mcp" else None)
+    installed = build_server_config(entry, {})
+    assert installed.command == "/tools/totseg_mcp"
+    assert installed.args == ["--transport", "stdio"]
+    assert not next(x for x in mcp_api.catalog_payload() if x["id"] == "TotalSegmentator")["missing"]

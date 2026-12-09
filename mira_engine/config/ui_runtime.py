@@ -17,10 +17,10 @@ from mira_engine.config.schema import (
     ProvidersConfig,
     is_custom_provider_id,
 )
+from mira_engine.providers.reasoning import EFFORT_LEVELS, reasoning_capability
 from mira_engine.providers.registry import find_by_name
 from mira_engine.security.host_policy import RESTRICT_PATH, check_runtime_change
 
-_ALLOWED_REASONING_EFFORTS = {"low", "medium", "high", "adaptive"}
 # ``team`` profile roles, each bindable to its own provider + model.
 _TEAM_ROLES = ("supervisor", "student", "critic")
 _BUNDLE_SETUP_PROVIDER = "custom"
@@ -264,6 +264,19 @@ def _account_setup_status(config: Config) -> tuple[bool, str | None, str | None,
     )
 
 
+def _data_terms(config: Config) -> dict[str, Any] | None:
+    """The badge for the primary model's provider: what it does with what Mira sends."""
+    from mira_engine.providers.data_terms import terms_for
+
+    defaults = config.agents.defaults
+    if not defaults.model:
+        return None
+    try:
+        return terms_for(config, defaults.provider, defaults.model).to_dict()
+    except Exception:  # noqa: BLE001 - a badge must never break the settings payload
+        return None
+
+
 def _runtime_setup_status(
     config: Config,
     providers_payload: dict[str, dict[str, Any]],
@@ -368,12 +381,18 @@ def build_ui_runtime_payload(
     resolved_projects_root = projects_root.expanduser().resolve(strict=False)
     raw_workspace = _workspace_payload_value(defaults.workspace, resolved_projects_root)
 
+    capability = reasoning_capability(
+        config.get_provider_name(defaults.primary_model), defaults.primary_model,
+        config.get_api_base(defaults.primary_model), config_path,
+    )
     runtime: dict[str, Any] = {
         "workspace": raw_workspace,
         "workspace_resolved": str(resolved_projects_root),
         "provider": defaults.provider,
         "model": defaults.model,
         "reasoning_effort": defaults.reasoning_effort,
+        "reasoning_effort_options": list(capability.levels),
+        "reasoning_effort_source": capability.source,
         "temperature": defaults.temperature,
         "max_tool_iterations": defaults.max_tool_iterations,
         "auto_max_rounds": defaults.auto_max_rounds,
@@ -382,6 +401,7 @@ def build_ui_runtime_payload(
         "setup_message": setup_message,
         "setup_code": setup_code,
         "setup_subject": setup_subject,
+        "data_terms": _data_terms(config),
     }
     # ``team`` profile per-role bindings. ``*_provider`` is the explicit
     # provider override ("auto" to inherit), ``*_model`` is the raw configured
@@ -700,6 +720,7 @@ def apply_ui_runtime_update(
     payload: dict[str, Any],
     *,
     current_projects_root: Path,
+    config_path: Path | None = None,
 ) -> tuple[Path, bool]:
     changed = False
     projects_root = current_projects_root.expanduser().resolve()
@@ -765,10 +786,13 @@ def apply_ui_runtime_update(
             reasoning_effort = runtime_payload["reasoning_effort"]
             if reasoning_effort is None or reasoning_effort == "":
                 next_effort = None
-            elif isinstance(reasoning_effort, str) and reasoning_effort in _ALLOWED_REASONING_EFFORTS:
-                next_effort = reasoning_effort
             else:
-                raise ValueError("runtime.reasoning_effort must be one of: low, medium, high, adaptive")
+                model = config.agents.defaults.primary_model
+                allowed = reasoning_capability(config.get_provider_name(model), model,
+                                               config.get_api_base(model), config_path).levels
+                if not isinstance(reasoning_effort, str) or reasoning_effort not in (*EFFORT_LEVELS, *allowed):
+                    raise ValueError(f"Unknown runtime.reasoning_effort: {reasoning_effort!r}")
+                next_effort = reasoning_effort
             if config.agents.defaults.reasoning_effort != next_effort:
                 config.agents.defaults.reasoning_effort = next_effort
                 changed = True
