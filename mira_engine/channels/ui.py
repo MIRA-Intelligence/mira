@@ -3135,8 +3135,8 @@ class UiChannel(BaseChannel):
             "uptime_host": f"{self.bind_host}:{self.bind_port}",
             "projects_root": str(self.projects_root),
             "policy": host_policy_payload(),
-            "sandbox": sandbox_status_payload(),
-            "vault_protection": vault_protection_payload(),
+            "sandbox": sandbox_status_payload(exec_config=exec_config),
+            "vault_protection": vault_protection_payload(sandbox_mode=sandbox_mode),
         })
 
     async def _handle_sessions(self, _request: web.Request) -> web.Response:

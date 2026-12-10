@@ -97,3 +97,6 @@ def discover_all() -> dict[str, type[BaseChannel]]:
         logger.warning("Plugin(s) shadowed by built-in channels (ignored): {}", shadowed)
 
     return {**external, **builtin}
+
+
+_DEFAULT_DISCOVER_ALL = discover_all

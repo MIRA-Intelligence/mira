@@ -60,7 +60,7 @@ def test_channel_manager_passes_workspace_restrictions_to_matrix(
 
     import mira_engine.channels.registry as reg
 
-    monkeypatch.setattr(reg, "discover_all", lambda: {"matrix": _FakeMatrix})
+    monkeypatch.setattr(reg, "discover_enabled", lambda _names: {"matrix": _FakeMatrix})
     cfg = Config.model_validate({
         "agents": {"defaults": {"workspace": str(tmp_path)}},
         "tools": {"restrictToWorkspace": True},

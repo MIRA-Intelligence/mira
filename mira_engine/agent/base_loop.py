@@ -1372,7 +1372,9 @@ class BaseAgentLoop:
                         on_content_delta=_stream_delta,
                         on_stream_reset=_stream_reset,
                     )
-                    clean_streamed = self._strip_think(streamed_raw)
+                    trailing, clean_streamed = stripper.finalize()
+                    if trailing and on_stream:
+                        await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
@@ -1392,38 +1394,7 @@ class BaseAgentLoop:
                 if active_provider is None or active_route is None:
                     active_provider, active_route = await model_runtime.resolve(messages, iteration)
                 if on_stream is not None:
-                    streamed_raw = ""
-                    streamed_clean = ""
-
-                    async def _stream_delta(delta: str) -> None:
-                        nonlocal streamed_raw, streamed_clean
-                        if not delta:
-                            return
-                        streamed_raw += delta
-                        new_clean = self._strip_think(streamed_raw) or ""
-                        if not new_clean:
-                            streamed_clean = ""
-                            return
-                        if new_clean.startswith(streamed_clean):
-                            out = new_clean[len(streamed_clean):]
-                        else:
-                            out = new_clean
-                        streamed_clean = new_clean
-                        if out and on_stream:
-                            await on_stream(out)
-
-                    async def _stream_reset() -> None:
-                        # A provider retry/fallback restarts generation; drop
-                        # the partial text so it is not duplicated.
-                        nonlocal streamed_raw, streamed_clean
-                        streamed_raw = ""
-                        streamed_clean = ""
-                        if on_stream_end:
-                            try:
-                                await on_stream_end(resuming=False, reset=True)
-                            except TypeError:
-                                pass
-
+                    stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response, active_route = await model_runtime.chat_stream_with_retry(
                         active_route,
                         messages=messages,
@@ -1434,7 +1405,9 @@ class BaseAgentLoop:
                         on_content_delta=_stream_delta,
                         on_stream_reset=_stream_reset,
                     )
-                    clean_streamed = self._strip_think(streamed_raw)
+                    trailing, clean_streamed = stripper.finalize()
+                    if trailing and on_stream:
+                        await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed

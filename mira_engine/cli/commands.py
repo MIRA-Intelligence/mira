@@ -1558,10 +1558,10 @@ def gateway(
             from mira_engine.utils.evaluator import evaluate_response
 
             should_notify = await evaluate_response(
-                response=response,
-                task_context=reminder_note,
-                provider=provider,
-                model=agent.model,
+                response,
+                reminder_note,
+                provider,
+                agent.model,
             )
         except Exception:
             should_notify = True
