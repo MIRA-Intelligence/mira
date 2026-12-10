@@ -1126,3 +1126,112 @@ def test_save_ui_runtime_update_uses_lock_and_atomic_write(tmp_path, monkeypatch
     assert config_path in locked_paths
     assert config_path in atomic_paths
 
+
+def test_save_ui_runtime_update_persists_mira_ai_with_legacy_top_level_keys(tmp_path) -> None:
+    """Legacy/unknown top-level keys in config.json must not make load_config revert saves."""
+    config_path = tmp_path / "config.json"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path.write_text(
+        json.dumps(
+            {
+                "agents": {
+                    "defaults": {
+                        "workspace": str(workspace),
+                        "provider": "custom",
+                        "model": "custom/mira-ui-bundle-setup",
+                    }
+                },
+                "providers": {"custom": {"apiBase": "http://127.0.0.1:9/v1"}},
+                "channels": {"ui": {"enabled": True, "allowFrom": ["*"]}},
+                "community": {"enabled": True},
+                "profile": {"onboarded": True},
+                "plugins": {"registryUrl": "https://example.invalid"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    assert config.agents.defaults.provider == "custom"
+
+    payload = {
+        "runtime": {"provider": "mira_ai", "model": "mira_ai/deepseek-v3.2"},
+        "providers": {"mira_ai": {"api_base": None, "models": ["mira_ai/deepseek-v3.2"]}},
+    }
+    _, changed = apply_ui_runtime_update(config, payload, current_projects_root=workspace)
+    assert changed is True
+    save_ui_runtime_update(config, payload, current_projects_root=workspace, config_path=config_path)
+
+    reloaded = load_config(config_path)
+    assert reloaded.agents.defaults.provider == "mira_ai"
+    assert reloaded.agents.defaults.model == "mira_ai/deepseek-v3.2"
+    assert reloaded.providers.mira_ai.models == ["mira_ai/deepseek-v3.2"]
+
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    assert raw["community"] == {"enabled": True}
+    assert raw["profile"] == {"onboarded": True}
+    assert raw["plugins"] == {"registryUrl": "https://example.invalid"}
+
+
+def test_save_config_and_resolve_env_vars_preserve_curated_mira_ai_models(tmp_path) -> None:
+    """save_config (MCP/Mesh/CLI) and resolve_config_env_vars must keep curated Mira AI models."""
+    from mira_engine.config.loader import resolve_config_env_vars, save_config
+
+    assert "miraAi" not in Config().model_dump(by_alias=True)["providers"]
+
+    config_path = tmp_path / "config.json"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    cfg = Config()
+    cfg.agents.defaults.workspace = str(workspace)
+    cfg.agents.defaults.provider = "mira_ai"
+    cfg.agents.defaults.model = "mira_ai/Qwen/Qwen3-235B"
+    cfg.providers.mira_ai.models = ["mira_ai/deepseek-v3.2", "mira_ai/Qwen/Qwen3-235B"]
+    cfg.providers.mira_ai.enabled = True
+
+    save_config(cfg, config_path)
+    reloaded = load_config(config_path)
+    assert reloaded.providers.mira_ai.models == ["mira_ai/deepseek-v3.2", "mira_ai/Qwen/Qwen3-235B"]
+    assert reloaded.providers.mira_ai.enabled is True
+
+    resolved = resolve_config_env_vars(reloaded)
+    assert resolved.providers.mira_ai.models == ["mira_ai/deepseek-v3.2", "mira_ai/Qwen/Qwen3-235B"]
+    assert resolved.providers.mira_ai.enabled is True
+
+
+def test_save_ui_runtime_update_recovers_from_invalid_unrelated_field(tmp_path) -> None:
+    """If an existing config.json has an invalid unrelated field, saving still produces a loadable config."""
+    config_path = tmp_path / "config.json"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_path.write_text(
+        json.dumps(
+            {
+                "agents": {
+                    "defaults": {
+                        "workspace": str(workspace),
+                        "provider": "custom",
+                        "model": "custom/mira-ui-bundle-setup",
+                    }
+                },
+                "tools": {"exec": {"sandboxNetwork": "removed_legacy_mode"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+    payload = {
+        "runtime": {"provider": "mira_ai", "model": "mira_ai/deepseek-v3.2"},
+        "providers": {"mira_ai": {"api_base": None, "models": ["mira_ai/deepseek-v3.2"]}},
+    }
+    apply_ui_runtime_update(config, payload, current_projects_root=workspace)
+    save_ui_runtime_update(config, payload, current_projects_root=workspace, config_path=config_path)
+
+    reloaded = load_config(config_path)
+    assert reloaded.agents.defaults.provider == "mira_ai"
+    assert reloaded.agents.defaults.model == "mira_ai/deepseek-v3.2"
+    assert reloaded.providers.mira_ai.models == ["mira_ai/deepseek-v3.2"]
+
+
