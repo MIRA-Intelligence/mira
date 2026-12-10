@@ -9,10 +9,10 @@ environment).
 from __future__ import annotations
 
 import re
-import shutil
 from typing import Any
 
 from mira_engine.config.schema import MCPServerConfig
+from mira_engine.mcp_hub import launchers
 
 _PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
 
@@ -255,15 +255,33 @@ def startup_timeout(cfg: MCPServerConfig, default: float) -> float:
     return float(entry.get("startup_timeout", default)) if entry else default
 
 
-def missing_requirements(entry: dict[str, Any]) -> list[str]:
-    """Launchers the entry needs that are not on PATH (e.g. ``npx`` without Node.js)."""
-    if entry.get("installed_command") and shutil.which(entry["installed_command"]):
+def missing_requirements(
+    entry: dict[str, Any],
+    *,
+    search_path: str | None = None,
+    uv_path: str | None = None,
+    _use_precomputed: bool = False,
+) -> list[str]:
+    """Launchers the entry needs that are unavailable on this host."""
+    effective_path = launchers.augmented_search_path() if search_path is None else search_path
+    if entry.get("installed_command") and launchers.find_launcher(entry["installed_command"], search_path=effective_path):
         return []
-    return [cmd for cmd in entry.get("requires", []) if shutil.which(cmd) is None]
+    requires = entry.get("requires", [])
+    if not requires:
+        return []
+    if _use_precomputed:
+        return [
+            cmd
+            for cmd in requires
+            if not launchers.is_launcher_available(cmd, search_path=effective_path, uv_path=uv_path)
+        ]
+    return [cmd for cmd in requires if not launchers.is_launcher_available(cmd, search_path=effective_path)]
 
 
 def catalog_payload() -> list[dict[str, Any]]:
     """The catalog as the UI sees it, with local availability."""
+    effective_path = launchers.augmented_search_path()
+    uv_path = launchers.detect_uv_path(search_path=effective_path)
     items = []
     for entry in CATALOG:
         server = entry["server"]
@@ -277,7 +295,12 @@ def catalog_payload() -> list[dict[str, Any]]:
             "description": entry["description"],
             "transport": "stdio" if server.get("command") else "http",
             "requires": list(entry.get("requires", [])),
-            "missing": missing_requirements(entry),
+            "missing": missing_requirements(
+                entry,
+                search_path=effective_path,
+                uv_path=uv_path,
+                _use_precomputed=True,
+            ),
             "inputs": [dict(item) for item in entry.get("inputs", [])],
         })
     return items
@@ -297,7 +320,7 @@ def build_server_config(entry: dict[str, Any], inputs: dict[str, str]) -> MCPSer
         if item.get("required") and not values.get(item["key"]):
             raise ValueError(f"missing required input: {item['key']}")
     server = entry["server"]
-    installed = shutil.which(entry["installed_command"]) if entry.get("installed_command") else None
+    installed = launchers.find_launcher(entry["installed_command"]) if entry.get("installed_command") else None
     return MCPServerConfig(
         catalog_id=entry["id"],
         command=installed or server.get("command", ""),
