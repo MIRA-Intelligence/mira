@@ -1271,6 +1271,8 @@ class LaunchdServiceManager(LocalServiceManager):
             if config_path
             else (home_path / ".mira" / "config.json" if home else self.paths.root / "config.json")
         )
+        from mira_engine.mcp_hub.launchers import augmented_search_path
+
         payload = {
             "Label": LAUNCHD_LABEL,
             "ProgramArguments": _gateway_service_args(host, port),
@@ -1283,6 +1285,7 @@ class LaunchdServiceManager(LocalServiceManager):
                 "MIRA_CONFIG_PATH": str(config_file),
                 "MIRA_HOME": str(self.paths.root),
                 "MIRA_SERVICE_MODE": "launchd",
+                "PATH": augmented_search_path(home=home_path),
                 "PYINSTALLER_RESET_ENVIRONMENT": "1",
                 "PYTHONUNBUFFERED": "1",
             },

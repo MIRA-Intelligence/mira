@@ -659,8 +659,11 @@ async def open_mcp_session(cfg, stack: AsyncExitStack):
         raise ValueError("no command or url configured")
 
     if transport_type == "stdio":
+        from mira_engine.mcp_hub.launchers import resolve_stdio_launch
+
+        command, args, env = resolve_stdio_launch(cfg.command, list(cfg.args), cfg.env or None)
         params = StdioServerParameters(
-            command=cfg.command, args=cfg.args, env=cfg.env or None, cwd=cfg.cwd or None
+            command=command, args=args, env=env, cwd=cfg.cwd or None
         )
         read, write = await stack.enter_async_context(stdio_client(params))
     elif transport_type == "sse":
