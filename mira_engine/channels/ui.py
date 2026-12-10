@@ -1542,6 +1542,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_post("/api/config", self._handle_config)
         self._app.router.add_get("/api/providers/{name}/models", self._handle_provider_models)
         self._app.router.add_post("/api/providers/{name}/test", self._handle_provider_test)
+        self._app.router.add_post("/api/chat/quick-ask", self._handle_quick_ask)
         self._app.router.add_put("/api/team/layer", self._handle_team_layer)
         self._app.router.add_get("/api/subscription/usage", self._handle_subscription_usage)
         self._app.router.add_get("/api/feedback/config", self._handle_feedback_config)
@@ -2383,23 +2384,9 @@ class UiChannel(BaseChannel):
             )
         return await handler(request)
 
-    @web.middleware
-    async def _cors_middleware(
-        self,
-        request: web.Request,
-        handler: Any,
-    ) -> web.StreamResponse:
-        if request.method == "OPTIONS":
-            resp = web.Response(status=204)
-        else:
-            try:
-                resp = await handler(request)
-            except web.HTTPException as exc:
-                # aiohttp raises unmatched-route and method errors before a
-                # handler can build a response. Keep CORS headers on those
-                # responses so browser clients can inspect the HTTP status.
-                resp = exc
-
+    def _apply_cors_headers(self, request: web.Request, resp: web.StreamResponse) -> None:
+        if resp.prepared:
+            return
         origin = request.headers.get("Origin", "*")
         allowed = self._allowed_origins()
         if "*" in allowed:
@@ -2410,6 +2397,25 @@ class UiChannel(BaseChannel):
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Mira-Request-Id"
         resp.headers["Access-Control-Expose-Headers"] = "X-Mira-Request-Id"
+
+    @web.middleware
+    async def _cors_middleware(
+        self,
+        request: web.Request,
+        handler: Any,
+    ) -> web.StreamResponse:
+        if request.method == "OPTIONS":
+            resp: web.StreamResponse = web.Response(status=204)
+        else:
+            try:
+                resp = await handler(request)
+            except web.HTTPException as exc:
+                # aiohttp raises unmatched-route and method errors before a
+                # handler can build a response. Keep CORS headers on those
+                # responses so browser clients can inspect the HTTP status.
+                resp = exc
+
+        self._apply_cors_headers(request, resp)
         return resp
 
     # ── WebSocket handler ────────────────────────────────────────────
@@ -3907,6 +3913,165 @@ class UiChannel(BaseChannel):
                 "model_count": len(cache.models),
             }
         )
+
+    async def _handle_quick_ask(self, request: web.Request) -> web.StreamResponse:
+        """Ephemeral side-question chat that never touches session history, memory, or tools."""
+        from mira_engine.providers.factory import make_provider
+        from mira_engine.security import outbound
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+
+        raw_messages = body.get("messages")
+        if not isinstance(raw_messages, list) or not raw_messages:
+            return web.json_response({"error": "messages must be a non-empty list"}, status=400)
+        if len(raw_messages) > 16:
+            return web.json_response({"error": "too many messages (max 16)"}, status=400)
+
+        cleaned_messages: list[dict[str, str]] = []
+        for item in raw_messages:
+            if not isinstance(item, dict):
+                return web.json_response({"error": "each message must be an object"}, status=400)
+            role = item.get("role")
+            content = item.get("content")
+            if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
+                return web.json_response(
+                    {"error": "each message needs role ('user'|'assistant') and non-empty content"},
+                    status=400,
+                )
+            cleaned_messages.append({"role": role, "content": content.strip()[:8000]})
+
+        if cleaned_messages[-1]["role"] != "user":
+            return web.json_response({"error": "last message must be from user"}, status=400)
+
+        lang = "zh" if str(body.get("lang") or "").lower().startswith("zh") else "en"
+        selected_text = str(body.get("selected_text") or "").strip()[:2000]
+        context_excerpt = str(body.get("context_excerpt") or "").strip()[:1500]
+        stream = bool(body.get("stream", True))
+        sensitive = normalize_sensitivity(body.get("sensitivity")) == SENSITIVE
+
+        if lang == "zh":
+            system_lines = [
+                "你是 Mira 的轻量侧边快捷问答助手。",
+                "请直接、清晰、简洁地回答用户对选中片段的疑问（使用中文，除非用户另行指定）。",
+                "本次问答与主会话完全隔离，不会修改任何文件或调用工具。",
+            ]
+            if selected_text:
+                system_lines.append(f"\n用户选中的原文片段：\n\"\"\"\n{selected_text}\n\"\"\"")
+            if context_excerpt and context_excerpt != selected_text:
+                system_lines.append(f"\n所在局部上下文（仅供参考）：\n\"\"\"\n{context_excerpt}\n\"\"\"")
+        else:
+            system_lines = [
+                "You are Mira's lightweight side-question assistant.",
+                "Give a direct, clear, concise answer to the user's question about their selected text.",
+                "This side chat is completely isolated from the main conversation and uses no tools.",
+            ]
+            if selected_text:
+                system_lines.append(f"\nSelected text:\n\"\"\"\n{selected_text}\n\"\"\"")
+            if context_excerpt and context_excerpt != selected_text:
+                system_lines.append(f"\nSurrounding excerpt (for context):\n\"\"\"\n{context_excerpt}\n\"\"\"")
+
+        llm_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "\n".join(system_lines)},
+            *cleaned_messages,
+        ]
+
+        config_path = config_loader.get_config_path().expanduser().resolve()
+        runtime_config = config_loader.load_config(config_path)
+        model = runtime_config.agents.defaults.primary_model
+        try:
+            provider = make_provider(runtime_config, model)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": str(exc)}, status=503)
+
+        turn_token = outbound.set_turn(
+            TurnScope(
+                channel=self.name,
+                chat_id="quick-ask",
+                sensitivity=SENSITIVE if sensitive else "normal",
+            )
+        )
+        try:
+            if not stream:
+                resp = await provider.chat(
+                    messages=llm_messages,
+                    tools=None,
+                    model=model,
+                    max_tokens=1536,
+                    temperature=0.3,
+                )
+                if resp.finish_reason == "error":
+                    return web.json_response({"ok": False, "error": resp.content or "Model request failed"}, status=502)
+                return web.json_response({"ok": True, "content": resp.content or "", "model": model})
+
+            sse = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+            self._apply_cors_headers(request, sse)
+            await sse.prepare(request)
+
+            async def _send_event(payload: dict[str, Any]) -> None:
+                chunk = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                await sse.write(chunk)
+
+            streamed_parts: list[str] = []
+
+            async def _on_delta(delta: str) -> None:
+                if not delta:
+                    return
+                streamed_parts.append(delta)
+                await _send_event({"delta": delta})
+
+            try:
+                if hasattr(provider, "chat_stream"):
+                    resp = await provider.chat_stream(
+                        messages=llm_messages,
+                        tools=None,
+                        model=model,
+                        max_tokens=1536,
+                        temperature=0.3,
+                        on_content_delta=_on_delta,
+                    )
+                else:
+                    resp = await provider.chat(
+                        messages=llm_messages,
+                        tools=None,
+                        model=model,
+                        max_tokens=1536,
+                        temperature=0.3,
+                    )
+                if resp.finish_reason == "error":
+                    await _send_event({"error": resp.content or "Model request failed"})
+                else:
+                    final_text = resp.content or "".join(streamed_parts)
+                    if not streamed_parts and final_text:
+                        await _send_event({"delta": final_text})
+                    await _send_event({"done": True, "content": final_text, "model": model})
+            except (asyncio.CancelledError, ConnectionResetError):
+                pass
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    await _send_event({"error": str(exc)})
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                try:
+                    await sse.write_eof()
+                except Exception:  # noqa: BLE001
+                    pass
+            return sse
+        finally:
+            outbound.current_turn.reset(turn_token)
 
     async def _handle_feedback_config(self, _request: web.Request) -> web.Response:
         relay = _resolve_feedback_config(self.config)
