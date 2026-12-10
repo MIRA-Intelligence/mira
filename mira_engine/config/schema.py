@@ -575,10 +575,21 @@ class ProvidersConfig(Base):
     volcengine_agent_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # VolcEngine Agent Plan
     byteplus: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus (VolcEngine international)
     byteplus_coding_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus Coding Plan
-    openai_codex: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # OpenAI Codex (OAuth)
-    github_copilot: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # Github Copilot (OAuth)
-    mira_ai: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # Mira AI (Mira Account sign-in)
+    openai_codex: ProviderConfig = Field(default_factory=ProviderConfig)  # OpenAI Codex (OAuth)
+    github_copilot: ProviderConfig = Field(default_factory=ProviderConfig)  # Github Copilot (OAuth)
+    mira_ai: ProviderConfig = Field(default_factory=ProviderConfig)  # Mira AI (Mira Account sign-in)
     qianfan: ProviderConfig = Field(default_factory=ProviderConfig)  # Qianfan (百度千帆)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_signin_providers(self, handler: Any) -> dict[str, Any]:
+        """Omit empty sign-in provider stubs, but preserve curated models/settings."""
+        data = handler(self)
+        default_provider = ProviderConfig()
+        for name in ("openai_codex", "github_copilot", "mira_ai"):
+            if getattr(self, name) == default_provider:
+                data.pop(name, None)
+                data.pop(to_camel(name), None)
+        return data
 
     def entry(self, name: str) -> ProviderConfig | None:
         """Return the config for a provider id, including additional custom providers."""
@@ -1013,4 +1024,4 @@ class Config(BaseSettings):
                 return spec.default_api_base
         return None
 
-    model_config = ConfigDict(env_prefix="MIRA_", env_nested_delimiter="__")
+    model_config = ConfigDict(env_prefix="MIRA_", env_nested_delimiter="__", extra="ignore")

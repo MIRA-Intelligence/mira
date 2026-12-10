@@ -85,6 +85,7 @@ def load_config(config_path: Path | None = None) -> Config:
             enforce_host_policy(cfg)
             return cfg
         except (json.JSONDecodeError, ValueError) as e:
+            logger.warning("Failed to load config from {}: {}; using default configuration.", path, e)
             print(f"Warning: Failed to load config from {path}: {e}")
             print("Using default configuration.")
 

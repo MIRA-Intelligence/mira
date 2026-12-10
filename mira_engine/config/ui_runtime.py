@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pydantic.alias_generators import to_camel
 
 from mira_engine.config import team_layer
@@ -689,7 +691,7 @@ def save_ui_runtime_update(
     ``${VAR}`` expressions, legacy/unknown keys, explicit channel sections, and
     concurrent edits from other writers) are preserved verbatim.
     """
-    from mira_engine.config.loader import locked_update_config_data
+    from mira_engine.config.loader import _migrate_config, locked_update_config_data
     from mira_engine.security.host_policy import restore_user_values
 
     def _mutate(existing: dict[str, Any]) -> dict[str, Any]:
@@ -699,7 +701,7 @@ def save_ui_runtime_update(
             for name in config.channels.unchanged_defaults():
                 channels.pop(name, None)
 
-        data = _fill_missing_defaults(base, existing) if existing else base
+        data = _fill_missing_defaults(base, existing) if existing else copy.deepcopy(base)
         apply_ui_runtime_update_to_raw_data(
             data,
             payload,
@@ -707,6 +709,25 @@ def save_ui_runtime_update(
         )
         restore_user_values(config, data)
         team_layer.restore_team_values(config, data)
+        try:
+            Config.model_validate(_migrate_config(copy.deepcopy(data)))
+        except ValueError as exc:
+            # Existing on-disk JSON carried an invalid field that would cause
+            # load_config() to fall back to defaults on reload; rewrite cleanly
+            # from the validated base + update so saved UI settings persist.
+            logger.warning(
+                "Merged config for {} failed schema validation ({}); rewriting from validated base",
+                config_path,
+                exc,
+            )
+            data = copy.deepcopy(base)
+            apply_ui_runtime_update_to_raw_data(
+                data,
+                payload,
+                current_projects_root=current_projects_root,
+            )
+            restore_user_values(config, data)
+            team_layer.restore_team_values(config, data)
         return data
 
     locked_update_config_data(
