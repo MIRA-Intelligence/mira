@@ -634,6 +634,59 @@ def mesh_revoke(
     console.print(f"[green]✓[/green] Revoked mesh node [bold]{node_id}[/bold]")
 
 
+@mesh_app.command("leave")
+def mesh_leave(
+    lan_only: bool = typer.Option(
+        False,
+        "--lan-only",
+        help="Leave only the LAN Hub (keep MIRA Account Relay auto-join setting unchanged)",
+    ),
+    keep_credentials: bool = typer.Option(
+        False,
+        "--keep-credentials",
+        help="Keep stored Hub pairing credentials instead of deleting them",
+    ),
+    gateway_url: str | None = typer.Option(None, "--gateway-url", help="Local gateway URL"),
+    config: str | None = typer.Option(None, "--config", "-c", help="Path to config file"),
+) -> None:
+    """Leave the active LAN Hub / Mesh network and stop any local embedded Hub."""
+    scope = "lan" if lan_only else "all"
+    try:
+        status, data = _gateway_request(
+            "POST",
+            "/api/mesh/leave",
+            config_path=config,
+            gateway_url=gateway_url,
+            json_body={
+                "scope": scope,
+                "forget_credentials": not keep_credentials,
+            },
+        )
+        if status == 200:
+            console.print("[green]✓[/green] Left the Mira Mesh network")
+            return
+        console.print(f"[red]Error ({status}): {data.get('message') or data.get('error')}[/red]")
+        raise typer.Exit(1)
+    except RuntimeError:
+        # Fallback when gateway is not running: update config & credentials offline.
+        cfg_path = Path(config) if config else None
+        cfg = load_config(cfg_path)
+        prev_url = (cfg.mesh.hub_url or "").strip()
+        if not keep_credentials and prev_url:
+            try:
+                MeshCredentialStore().remove(prev_url)
+            except ValueError:
+                pass
+        cfg.mesh.enabled = False
+        cfg.mesh.hub.enabled = False
+        cfg.mesh.hub_url = ""
+        cfg.mesh.token = ""
+        if scope == "all":
+            cfg.mesh.account_auto_join = False
+        save_config(cfg, cfg_path)
+        console.print("[green]✓[/green] Left the Mira Mesh network (updated local config)")
+
+
 @mesh_app.command("exec")
 def mesh_exec(
     node_id: str = typer.Argument(..., help="Target peer node ID or display name"),

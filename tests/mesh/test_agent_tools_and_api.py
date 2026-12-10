@@ -15,6 +15,7 @@ from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
 from mira_engine.bus.queue import MessageBus
 from mira_engine.channels.ui import UiChannel
 from mira_engine.config.schema import Config, MeshConfig, UiChannelConfig
+from mira_engine.mesh.auth import MeshCredentialStore
 from mira_engine.mesh.client import MeshNodeClient
 from mira_engine.mesh.executor import MeshToolExecutor
 from mira_engine.mesh.runtime import MeshRuntime
@@ -370,6 +371,40 @@ async def test_two_gateways_hot_enable_pair_and_call_bidirectionally(
             )
             assert b_to_a.status == 200
             assert (ws_a / "from_b.txt").read_text(encoding="utf-8") == "hi A"
+
+            # 5. B leaves the Mesh network: disconnects, clears hub_url, forgets credentials.
+            bad_leave = await client_b.post("/api/mesh/leave", headers=h_b, json={"scope": "bogus"})
+            assert bad_leave.status == 400
+
+            leave_b = await client_b.post(
+                "/api/mesh/leave",
+                headers=h_b,
+                json={"scope": "all", "forget_credentials": True, "persist": False},
+            )
+            assert leave_b.status == 200
+            leave_b_data = await leave_b.json()
+            assert leave_b_data["ok"] is True
+            assert leave_b_data["credentials_removed"] is True
+            assert leave_b_data["status"]["connected"] is False
+            assert leave_b_data["status"]["enabled"] is False
+            assert leave_b_data["status"]["hub_url"] == ""
+            assert leave_b_data["status"]["state"] == "disabled"
+            assert MeshCredentialStore(home_b).load_all() == {}
+
+            # 6. A (hosting the embedded Hub) leaves the Mesh network: stops embedded Hub & disconnects.
+            leave_a = await client_a.post(
+                "/api/mesh/leave",
+                headers=h_a,
+                json={"scope": "all", "persist": False},
+            )
+            assert leave_a.status == 200
+            leave_a_data = await leave_a.json()
+            assert leave_a_data["ok"] is True
+            assert leave_a_data["stopped_hub"] is True
+            assert leave_a_data["status"]["hub"]["running"] is False
+            assert leave_a_data["status"]["hub"]["enabled"] is False
+            assert leave_a_data["status"]["connected"] is False
+            assert leave_a_data["status"]["state"] == "disabled"
     finally:
         await runtime_b.stop()
         await runtime_a.stop()
