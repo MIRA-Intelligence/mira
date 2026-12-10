@@ -64,7 +64,18 @@ def _ordered_levels(advertised: list[str]) -> tuple[str, ...]:
 
 
 def _model_ids(provider: str, model: str) -> tuple[str, ...]:
-    bare = model.removeprefix(provider.replace("_", "-") + "/") if provider in _MODELS else model
+    from mira_engine.config.schema import is_custom_provider_id
+
+    if provider in _MODELS or is_custom_provider_id(provider):
+        prefix = provider.replace("_", "-") + "/"
+        if model.startswith(prefix):
+            bare = model.removeprefix(prefix)
+        elif model.startswith(provider + "/"):
+            bare = model.removeprefix(provider + "/")
+        else:
+            bare = model
+    else:
+        bare = model
     return (model, bare) if bare != model else (model,)
 
 
