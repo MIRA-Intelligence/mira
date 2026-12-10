@@ -1205,10 +1205,10 @@ class UiChannel(BaseChannel):
         self._interaction_sockets: set[web.WebSocketResponse] = set()
         self._turn_event_sockets: set[web.WebSocketResponse] = set()
         self._client_project_dirs: dict[str, Path | None] = {}
-        # Accumulates streamed assistant text chunks per session (list avoids
-        # O(N^2) string copying per token) so the final turn can be persisted
-        # to the UI history log on stream end.
-        self._stream_buffers: dict[str, list[str]] = {}
+        # Accumulates streamed assistant text chunks per (session, stream_id)
+        # so multi-speaker group chats (supervisor / critic / student) never
+        # collide while persisting each completed turn on stream end.
+        self._stream_buffers: dict[tuple[str, str], list[str]] = {}
         # Bounded cache of SessionManager instances per root to avoid repeated
         # directory creation overhead on every UI event append.
         self._session_managers: OrderedDict[Path, SessionManager] = OrderedDict()
@@ -1911,11 +1911,14 @@ class UiChannel(BaseChannel):
 
         metadata = self._wire_metadata(msg.metadata or {})
 
+        stream_id = str(metadata.get("stream_id") or "main")
+        stream_key = (msg.chat_id, stream_id) if msg.chat_id else None
+
         # A provider retry or model fallback restarted generation: withdraw the
         # partial reply (both the client's live bubble and our pending buffer).
         if metadata.get("_stream_reset"):
-            if msg.chat_id:
-                self._stream_buffers.pop(msg.chat_id, None)
+            if stream_key is not None:
+                self._stream_buffers.pop(stream_key, None)
                 ws = self._clients.get(msg.chat_id)
                 if ws is not None and not ws.closed:
                     try:
@@ -1933,8 +1936,8 @@ class UiChannel(BaseChannel):
         # the completed turn can be persisted on stream end. Deltas/end markers
         # are never written to the history log individually.
         if metadata.get("_stream_delta"):
-            if msg.chat_id and msg.content:
-                self._stream_buffers.setdefault(msg.chat_id, []).append(msg.content)
+            if stream_key is not None and msg.content:
+                self._stream_buffers.setdefault(stream_key, []).append(msg.content)
                 ws = self._clients.get(msg.chat_id)
                 if ws is not None and not ws.closed:
                     try:
@@ -1949,7 +1952,7 @@ class UiChannel(BaseChannel):
             return
 
         if metadata.get("_stream_end"):
-            chunks = self._stream_buffers.pop(msg.chat_id, None) if msg.chat_id else None
+            chunks = self._stream_buffers.pop(stream_key, None) if stream_key is not None else None
             joined = "".join(chunks) if chunks else ""
             if joined and msg.chat_id:
                 history_dir = self._stream_history_dir(msg.chat_id, metadata)
@@ -1994,7 +1997,11 @@ class UiChannel(BaseChannel):
             else "response"
         )
         if is_stop_ack and msg.chat_id:
-            self._stream_buffers.pop(msg.chat_id, None)
+            for key in [
+                k for k in self._stream_buffers
+                if k == msg.chat_id or (isinstance(k, tuple) and k[0] == msg.chat_id)
+            ]:
+                self._stream_buffers.pop(key, None)
         common_details = {
             "type": msg_type,
             "tool_hint": bool(metadata.get("_tool_hint", False)),
@@ -2755,12 +2762,21 @@ class UiChannel(BaseChannel):
                     elif loop_mode == "normal" and self.workspace is not None:
                         # Quick-chat sessions have no project dir; persist the user
                         # turn under the workspace-level session log so history loads.
-                        self._get_session_manager(self.workspace).append_ui_event(
+                        normal_sessions = self._get_session_manager(self.workspace)
+                        user_event_meta: dict[str, Any] = {"_user": True}
+                        if agent_profile == "team":
+                            user_event_meta["speaker"] = "user"
+                        if "agent_profile" in data:
+                            sess = normal_sessions.get_or_create(f"ui:{session_id}")
+                            if sess.metadata.get("agent_profile") != agent_profile:
+                                sess.metadata["agent_profile"] = agent_profile
+                                normal_sessions.save(sess)
+                        normal_sessions.append_ui_event(
                             key=f"ui:{session_id}",
                             role="user",
                             content=content,
                             msg_type="response",
-                            metadata={"_user": True},
+                            metadata=user_event_meta,
                         )
                     metadata: dict[str, Any] = {
                         "source": "ui",
@@ -2774,6 +2790,8 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
+                    if loop_mode == "normal" and agent_profile == "team":
+                        metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True
                     if isinstance(data.get("selected_kb_ids"), list):
@@ -3239,12 +3257,15 @@ class UiChannel(BaseChannel):
             for tool_idx, tool_call in enumerate(msg.get("tool_calls") or []):
                 if not isinstance(tool_call, dict):
                     continue
+                tool_meta: dict[str, Any] = {}
+                if isinstance(msg.get("speaker"), str) and msg.get("speaker"):
+                    tool_meta["speaker"] = msg["speaker"]
                 entry = {
                     "id": f"history-{session_id}-{idx}-tool-{tool_idx}",
                     "timestamp": timestamp,
                     "content": _format_tool_call(tool_call),
                     "type": "tool_call",
-                    "metadata": {},
+                    "metadata": tool_meta,
                 }
                 exact_key = self._history_entry_key(entry)
                 if exact_key in seen_exact:
@@ -3274,12 +3295,16 @@ class UiChannel(BaseChannel):
                     content = _stringify_history_content(msg.get("content"))
                     if not content:
                         continue
+                    assistant_meta: dict[str, Any] = {}
+                    for key in ("speaker", "speaker_model", "message_kind", "task_id", "task_label"):
+                        if key in msg and msg[key] is not None:
+                            assistant_meta[key] = msg[key]
                     entry = {
                         "id": f"history-{session_id}-{idx}-assistant",
                         "timestamp": timestamp,
                         "content": content,
                         "type": "response",
-                        "metadata": {},
+                        "metadata": assistant_meta,
                     }
                 else:
                     continue
@@ -3609,7 +3634,7 @@ class UiChannel(BaseChannel):
                 return web.json_response({"error": str(exc)}, status=404)
             if run.project_id != session_id:
                 return web.json_response({"error": "Run belongs to another Project"}, status=409)
-        response_payload = {
+        response_payload: dict[str, Any] = {
             "session_id": session_id,
             "entries": self._load_history_entries(
                 session_id, workflow_run_id=workflow_run_id
@@ -3617,6 +3642,12 @@ class UiChannel(BaseChannel):
         }
         if workflow_run_id:
             response_payload["workflow_run_id"] = workflow_run_id
+        elif self.workspace is not None and self._resolve_project_dir(session_id) is None:
+            session_meta = self._get_session_manager(self.workspace).get_or_create(
+                f"ui:{session_id}"
+            ).metadata
+            if isinstance(session_meta.get("agent_profile"), str):
+                response_payload["agent_profile"] = session_meta["agent_profile"]
         return web.json_response(response_payload)
 
     async def _handle_chat_context_preview(self, request: web.Request) -> web.Response:

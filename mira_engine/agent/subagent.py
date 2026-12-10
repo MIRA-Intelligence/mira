@@ -30,7 +30,7 @@ from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.config.schema import ExecToolConfig
+from mira_engine.config.schema import ExecToolConfig, WebSearchConfig
 from mira_engine.providers.base import LLMProvider
 from mira_engine.security import outbound
 
@@ -155,6 +155,7 @@ class SubagentManager:
         max_tokens: int = 4096,
         reasoning_effort: str | None = None,
         brave_api_key: str | None = None,
+        web_search_config: "WebSearchConfig | None" = None,
         web_proxy: str | None = None,
         exec_config: "ExecToolConfig | None" = None,
         restrict_to_workspace: bool = False,
@@ -164,7 +165,7 @@ class SubagentManager:
         max_tool_result_chars: int = 16_000,
         max_iterations: int = 500,
     ):
-        from mira_engine.config.schema import ExecToolConfig
+        from mira_engine.config.schema import ExecToolConfig, WebSearchConfig
         self.provider = provider
         self.workspace = workspace
         self.bus = bus
@@ -173,6 +174,11 @@ class SubagentManager:
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
         self.brave_api_key = brave_api_key
+        self.web_search_config = (
+            web_search_config
+            if web_search_config is not None
+            else (WebSearchConfig(provider="brave", api_key=brave_api_key) if brave_api_key else WebSearchConfig())
+        )
         self.web_proxy = web_proxy
         self.exec_config = exec_config or ExecToolConfig()
         self.restrict_to_workspace = restrict_to_workspace
@@ -312,7 +318,7 @@ class SubagentManager:
                 python_runtime=self.exec_config.python,
             ))
         if _permitted("web_search"):
-            tools.register(WebSearchTool(api_key=self.brave_api_key, proxy=self.web_proxy))
+            tools.register(WebSearchTool(config=self.web_search_config, proxy=self.web_proxy))
         if _permitted("web_fetch"):
             tools.register(WebFetchTool(proxy=self.web_proxy))
         if _permitted(SKILL_TOOL_NAME):
