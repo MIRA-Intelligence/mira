@@ -280,43 +280,10 @@ class ContextBuilder:
 
     @staticmethod
     def _sanitize_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Last-resort guard: strip assistant tool_calls that lack matching tool_results.
+        """Last-resort guard: strip assistant tool_calls lacking matching tool_results and drop orphan tools."""
+        from mira_engine.session.manager import sanitize_tool_pairs
 
-        Prevents 400 errors from providers that strictly require every tool_use
-        to be immediately followed by its tool_result.
-        """
-        result: list[dict[str, Any]] = []
-        i = 0
-        while i < len(messages):
-            msg = messages[i]
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                expected = {
-                    tc["id"]
-                    for tc in msg["tool_calls"]
-                    if isinstance(tc, dict) and tc.get("id")
-                }
-                j = i + 1
-                found: set[str] = set()
-                tool_msgs: list[dict[str, Any]] = []
-                while j < len(messages) and messages[j].get("role") == "tool":
-                    tid = messages[j].get("tool_call_id")
-                    if tid in expected:
-                        found.add(tid)
-                        tool_msgs.append(messages[j])
-                    j += 1
-
-                if found == expected and found:
-                    result.append(msg)
-                    result.extend(tool_msgs)
-                else:
-                    fallback = ContextBuilder._assistant_without_tool_calls(msg)
-                    if fallback is not None:
-                        result.append(fallback)
-                i = j if j > i + 1 else i + 1
-            else:
-                result.append(msg)
-                i += 1
-        return result
+        return sanitize_tool_pairs(messages)
 
     @staticmethod
     def _assistant_without_tool_calls(msg: dict[str, Any]) -> dict[str, Any] | None:

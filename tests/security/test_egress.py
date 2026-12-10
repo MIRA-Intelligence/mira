@@ -346,3 +346,128 @@ async def test_settings_api_refuses_bad_input_and_policy_locked_network(ui_chann
     finally:
         host_policy.POLICY_PATH.unlink()
         host_policy.reset_cache()
+
+
+# ── PR-03 security hardening regressions ─────────────────────────────
+
+
+def test_egress_validate_hosts_blocks_ipv4_mapped_and_ignores_ssrf_whitelist() -> None:
+    from mira_engine.security.network import configure_ssrf_whitelist
+
+    configure_ssrf_whitelist(["127.0.0.0/8", "169.254.0.0/16"])
+    try:
+        for bad in ("127.0.0.1", "169.254.169.254", "::", "::ffff:127.0.0.1", "::ffff:169.254.169.254"):
+            with pytest.raises(ValueError, match="private"):
+                egress.validate_hosts([bad])
+    finally:
+        configure_ssrf_whitelist([])
+
+
+@pytest.mark.asyncio
+async def test_egress_resolve_blocks_ipv4_mapped_and_ignores_ssrf_whitelist(monkeypatch) -> None:
+    from mira_engine.security.network import configure_ssrf_whitelist
+
+    loop = asyncio.get_running_loop()
+
+    async def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "mapped.example":
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::ffff:127.0.0.1", port, 0, 0))]
+        if host == "zero.example":
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::", port, 0, 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+    configure_ssrf_whitelist(["127.0.0.0/8"])
+    try:
+        for host in ("local.example", "mapped.example", "zero.example"):
+            address, err = await egress._resolve(host, 443)
+            assert address is None, f"{host} should be refused even when ssrfWhitelist allows 127.0.0.0/8"
+            assert "private address" in err
+    finally:
+        configure_ssrf_whitelist([])
+
+
+@pytest.mark.asyncio
+async def test_plain_http_canonicalizes_host_and_blocks_pipelined_second_request(monkeypatch) -> None:
+    received = bytearray()
+
+    async def upstream(reader, writer):
+        data = await asyncio.wait_for(reader.read(65536), 2)
+        received.extend(data)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        await writer.drain()
+        writer.close()
+
+    server, port = await _upstream(upstream)
+
+    async def resolve(host, _port):
+        return "127.0.0.1", ""
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    endpoint = await egress.proxy().open(outbound.TurnScope())
+    pipelined = (
+        f"GET http://pypi.org:{port}/simple/ HTTP/1.1\r\n"
+        f"Host: evil.internal\r\n"
+        f"Connection: keep-alive\r\n"
+        f"{_auth(endpoint.token)}\r\n"
+        f"GET http://evil.internal/secret HTTP/1.1\r\n"
+        f"Host: evil.internal\r\n\r\n"
+    )
+    response = await _request(endpoint.port, pipelined)
+    server.close()
+
+    assert response.endswith(b"ok")
+    text = received.decode("latin-1")
+    assert f"Host: pypi.org:{port}\r\n" in text
+    assert "Host: evil.internal" not in text
+    assert "Connection: close\r\n" in text
+    assert "/secret" not in text
+
+
+@pytest.mark.asyncio
+async def test_plain_http_post_forwards_exact_content_length_only(monkeypatch) -> None:
+    received = bytearray()
+
+    async def upstream(reader, writer):
+        data = await asyncio.wait_for(reader.read(65536), 2)
+        received.extend(data)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+        await writer.drain()
+        writer.close()
+
+    server, port = await _upstream(upstream)
+
+    async def resolve(host, _port):
+        return "127.0.0.1", ""
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    endpoint = await egress.proxy().open(outbound.TurnScope())
+    req = (
+        f"POST http://pypi.org:{port}/upload HTTP/1.1\r\n"
+        f"Host: pypi.org\r\n"
+        f"Content-Length: 5\r\n"
+        f"{_auth(endpoint.token)}\r\n"
+        f"helloGET http://evil.internal/smuggled HTTP/1.1\r\nHost: evil.internal\r\n\r\n"
+    )
+    response = await _request(endpoint.port, req)
+    server.close()
+
+    assert response.endswith(b"done")
+    text = received.decode("latin-1")
+    assert text.endswith("\r\n\r\nhello")
+    assert "/smuggled" not in text
+
+
+@pytest.mark.asyncio
+async def test_connect_policy_allowed_ports_refuses_disallowed_port(monkeypatch) -> None:
+    monkeypatch.setattr(
+        egress,
+        "_policy",
+        egress.EgressPolicy(allowed_connect_ports=(443,)),
+    )
+    endpoint = await egress.proxy().open(outbound.TurnScope())
+    response = await _request(endpoint.port, f"CONNECT pypi.org:22 HTTP/1.1\r\n{_auth(endpoint.token)}\r\n")
+    assert response.startswith(b"HTTP/1.1 403")
+    assert b"port 22 is not allowed" in response
+
+

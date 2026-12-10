@@ -19,6 +19,7 @@ from mira_engine.security.outbound import OutboundRequest, url_host
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36"
 MAX_REDIRECTS = 5
+MAX_FETCH_BYTES = 10 * 1024 * 1024
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
 _SEARCH_HOSTS = {
     "brave": "api.search.brave.com",
@@ -308,11 +309,15 @@ class WebFetchTool(Tool):
                         blocked, blocked_reason = validate_resolved_url(str(r.url))
                         if not blocked:
                             return json.dumps({"error": f"Redirect blocked: {blocked_reason}", "url": url}, ensure_ascii=False)
-                        content = await r.aread()
                         ctype = r.headers.get("content-type", "")
                         if "image/" in ctype:
                             return json.dumps({"error": "redirect blocked before returning image", "url": url}, ensure_ascii=False)
-                        text = content.decode("utf-8", errors="replace")
+                        buf = bytearray()
+                        async for chunk in r.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > MAX_FETCH_BYTES:
+                                return json.dumps({"error": f"Response exceeds {MAX_FETCH_BYTES} bytes limit", "url": url}, ensure_ascii=False)
+                        text = bytes(buf).decode("utf-8", errors="replace")
                         final_url = str(r.url)
                         status = getattr(r, "status_code", 200)
                 else:

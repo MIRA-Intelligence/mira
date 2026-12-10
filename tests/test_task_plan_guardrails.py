@@ -289,7 +289,7 @@ def test_guard_task_plan_recovers_from_git_commit_when_no_metrics_json(
         encoding="utf-8",
     )
 
-    def fake_run(cmd, check, capture_output, text):  # noqa: ANN001
+    def fake_run(cmd, check, capture_output, text, **_kwargs):  # noqa: ANN001
         if "log" in cmd:
             return SimpleNamespace(stdout="abc123\tExp001: recovered via git", returncode=0)
         if "show" in cmd:

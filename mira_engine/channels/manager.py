@@ -62,10 +62,22 @@ class ChannelManager:
         if d is not None:
             ns_dict: dict[str, Any] = {}
             for k, v in d.items():
-                ns_dict[k] = v
+                if isinstance(v, BaseModel):
+                    converted = ChannelManager._to_ns(v)
+                elif isinstance(v, dict):
+                    if k == "groups":
+                        converted = {
+                            gk: ChannelManager._to_ns(gv) if isinstance(gv, (dict, BaseModel)) else gv
+                            for gk, gv in v.items()
+                        }
+                    else:
+                        converted = ChannelManager._to_ns(v)
+                else:
+                    converted = v
+                ns_dict[k] = converted
                 snake_k = to_snake(k)
                 if snake_k != k:
-                    ns_dict.setdefault(snake_k, v)
+                    ns_dict.setdefault(snake_k, converted)
             return SimpleNamespace(**ns_dict)
 
         return value
@@ -99,20 +111,29 @@ class ChannelManager:
         return sections
 
     def _init_channels(self) -> None:
-        from mira_engine.channels.registry import discover_all
+        import mira_engine.channels.registry as channel_registry
 
-        providers = discover_all()
+        sections = self._iter_channel_sections()
+        enabled_sections = {
+            name: section
+            for name, section in sections.items()
+            if section is not None and bool(self._config_value(section, "enabled", False))
+        }
+        if channel_registry.discover_all is not channel_registry._DEFAULT_DISCOVER_ALL:
+            providers = channel_registry.discover_all()
+        else:
+            providers = channel_registry.discover_enabled(set(enabled_sections))
         for name, cls in providers.items():
-            section = self._iter_channel_sections().get(name)
+            section = enabled_sections.get(name)
             if section is None:
-                continue
-            enabled = bool(self._config_value(section, "enabled", False))
-            if not enabled:
                 continue
             try:
                 kwargs: dict[str, Any] = {}
                 if name in {"telegram", "feishu"}:
                     kwargs["groq_api_key"] = getattr(self.config.providers.groq, "api_key", "")
+                if name == "matrix":
+                    kwargs["workspace"] = self.config.workspace_path
+                    kwargs["restrict_to_workspace"] = self.config.tools.restrict_to_workspace
                 if name == "ui":
                     kwargs["workspace"] = self.config.workspace_path
                     kwargs["bind_host"] = self.config.gateway.host

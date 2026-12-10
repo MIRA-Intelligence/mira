@@ -15,6 +15,7 @@ _BLOCKED_NETWORKS = [
     ipaddress.ip_network("169.254.0.0/16"),   # link-local / cloud metadata
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::/128"),            # unspecified v6
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fc00::/7"),          # unique local
     ipaddress.ip_network("fe80::/10"),         # link-local v6
@@ -37,10 +38,38 @@ def configure_ssrf_whitelist(cidrs: list[str]) -> None:
     _allowed_networks = nets
 
 
+def _normalize_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1 -> 127.0.0.1)."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _parse_ip_address(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse an IP address string, stripping any IPv6 zone identifier (%eth0)."""
+    return ipaddress.ip_address(raw.split("%", 1)[0])
+
+
+def is_always_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if ``addr`` is in a blocked private/internal range, ignoring user whitelists.
+
+    Used by sandbox egress controls where user-configured ``tools.ssrfWhitelist``
+    must never weaken private/loopback isolation.
+    """
+    normalized = _normalize_ip(addr)
+    return any(normalized in net for net in _BLOCKED_NETWORKS)
+
+
 def _is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if _allowed_networks and any(addr in net for net in _allowed_networks):
+    normalized = _normalize_ip(addr)
+    if _allowed_networks and (
+        any(normalized in net for net in _allowed_networks)
+        or (normalized != addr and any(addr in net for net in _allowed_networks))
+    ):
         return False
-    return any(addr in net for net in _BLOCKED_NETWORKS)
+    return any(normalized in net for net in _BLOCKED_NETWORKS)
 
 
 def validate_url_target(url: str) -> tuple[bool, str]:
@@ -68,10 +97,11 @@ def validate_url_target(url: str) -> tuple[bool, str]:
         return False, f"Cannot resolve hostname: {hostname}"
 
     for info in infos:
+        raw_addr = str(info[4][0])
         try:
-            addr = ipaddress.ip_address(info[4][0])
+            addr = _parse_ip_address(raw_addr)
         except ValueError:
-            continue
+            return False, f"Blocked: {hostname} resolved to unparseable address {raw_addr!r}"
         if _is_private(addr):
             return False, f"Blocked: {hostname} resolves to private/internal address {addr}"
 
@@ -90,7 +120,7 @@ def validate_resolved_url(url: str) -> tuple[bool, str]:
         return True, ""
 
     try:
-        addr = ipaddress.ip_address(hostname)
+        addr = _parse_ip_address(hostname)
         if _is_private(addr):
             return False, f"Redirect target is a private address: {addr}"
     except ValueError:
@@ -100,10 +130,11 @@ def validate_resolved_url(url: str) -> tuple[bool, str]:
         except socket.gaierror:
             return True, ""
         for info in infos:
+            raw_addr = str(info[4][0])
             try:
-                addr = ipaddress.ip_address(info[4][0])
+                addr = _parse_ip_address(raw_addr)
             except ValueError:
-                continue
+                return False, f"Redirect target {hostname} resolved to unparseable address {raw_addr!r}"
             if _is_private(addr):
                 return False, f"Redirect target {hostname} resolves to private address {addr}"
 

@@ -19,6 +19,7 @@ class BundleSetupRequiredProvider(LLMProvider):
     """Placeholder provider that keeps the bundle gateway alive until UI setup."""
 
     def __init__(self, default_model: str = _BUNDLE_SETUP_MODEL):
+        super().__init__(api_key=None, api_base=None)
         self.default_model = default_model
 
     async def chat(
@@ -83,12 +84,6 @@ def _make_provider(
     ``agents.defaults.provider`` (used by ``team`` roles for cross-provider
     setups). Pass ``"auto"`` to force auto-detection.
     """
-    from mira_engine.providers.azure_openai_provider import AzureOpenAIProvider
-    from mira_engine.providers.github_copilot_provider import GitHubCopilotProvider
-    from mira_engine.providers.litellm_provider import LiteLLMProvider
-    from mira_engine.providers.nvidia_provider import NvidiaProvider
-    from mira_engine.providers.openai_codex_provider import OpenAICodexProvider
-    from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
     from mira_engine.providers.registry import find_by_name
 
     resolved_model = primary_model_candidate(model, config.agents.defaults.primary_model)
@@ -103,11 +98,15 @@ def _make_provider(
         )
 
     if provider_name == "openai_codex" or resolved_model.startswith("openai-codex/"):
+        from mira_engine.providers.openai_codex_provider import OpenAICodexProvider
+
         return OpenAICodexProvider(
             default_model=resolved_model,
             proxy=resolve_provider_proxy(config),
         )
     if provider_name == "github_copilot" or resolved_model.startswith("github-copilot/"):
+        from mira_engine.providers.github_copilot_provider import GitHubCopilotProvider
+
         return GitHubCopilotProvider(
             default_model=resolved_model,
             api_base=config.get_api_base(resolved_model, provider_override),
@@ -128,6 +127,8 @@ def _make_provider(
         )
 
     if is_custom_provider_id(provider_name):
+        from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
+
         api_base = config.get_api_base(resolved_model, provider_override)
         normalized_base = api_base.rstrip("/") if isinstance(api_base, str) else ""
         if resolved_model == _BUNDLE_SETUP_MODEL or normalized_base == _BUNDLE_SETUP_API_BASE.rstrip("/"):
@@ -151,6 +152,8 @@ def _make_provider(
         )
 
     if provider_name == "azure_openai":
+        from mira_engine.providers.azure_openai_provider import AzureOpenAIProvider
+
         if not provider_config or not provider_config.api_key or not provider_config.api_base:
             raise ValueError(
                 "Azure OpenAI requires providers.azureOpenai.apiKey and providers.azureOpenai.apiBase."
@@ -168,6 +171,8 @@ def _make_provider(
         )
 
     if provider_name == "nvidia":
+        from mira_engine.providers.nvidia_provider import NvidiaProvider
+
         nvidia_spec = spec or find_by_name("nvidia")
         api_base = config.get_api_base(resolved_model, provider_override)
         if not api_base and nvidia_spec:
@@ -185,6 +190,8 @@ def _make_provider(
     # default api_base and model-name stripping so the OpenAI SDK can hit
     # DeepSeek's OpenAI-compatible endpoint directly.
     if provider_name == "deepseek" or resolved_model.startswith("deepseek/"):
+        from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
+
         deepseek_spec = spec or find_by_name("deepseek")
         api_base = config.get_api_base(resolved_model, provider_override)
         if not api_base and deepseek_spec:
@@ -196,6 +203,8 @@ def _make_provider(
             extra_headers=provider_config.extra_headers if provider_config else None,
             spec=deepseek_spec,
         )
+
+    from mira_engine.providers.litellm_provider import LiteLLMProvider
 
     return LiteLLMProvider(
         api_key=provider_config.api_key if provider_config else None,

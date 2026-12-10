@@ -62,17 +62,71 @@ class ResearchAgentLoop(BaseAgentLoop):
         self._session_run_modes: dict[str, str] = {}
         self._session_agent_profiles: dict[str, str] = {}
         self._session_automation_policies: dict[str, dict[str, Any] | None] = {}
-        self._last_task_plan_guard_issues: list[str] = []
-        self._last_task_plan_guard_repairable_issues: list[str] = []
-        self._last_task_plan_guard_fatal_issues: list[str] = []
-        self._last_task_plan_guard_fixed: bool = False
-        self._last_task_plan_guard_blocking: bool = False
+        import contextvars
+
+        self._guard_state_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+            f"mira_task_plan_guard_{id(self)}", default=None
+        )
         # Cumulative tokens consumed by each session, surfaced to UI clients
         # via progress / response metadata so users can monitor usage against
         # their automation token budget. Cleared when the session is reset
         # (e.g. via the /new slash command). Lives in memory only; restoring
         # a session after engine restart starts the counter back at zero.
         self._session_tokens_used: dict[str, int] = {}
+
+    def _guard_state(self) -> dict[str, Any]:
+        var = getattr(self, "_guard_state_var", None)
+        if var is None:
+            state = getattr(self, "_guard_state_fallback", None)
+            if state is None:
+                state = {"issues": [], "repairable": [], "fatal": [], "fixed": False, "blocking": False}
+                self._guard_state_fallback = state
+            return state
+        state = var.get()
+        if state is None:
+            state = {"issues": [], "repairable": [], "fatal": [], "fixed": False, "blocking": False}
+            var.set(state)
+        return state
+
+    @property
+    def _last_task_plan_guard_issues(self) -> list[str]:
+        return self._guard_state()["issues"]
+
+    @_last_task_plan_guard_issues.setter
+    def _last_task_plan_guard_issues(self, value: list[str]) -> None:
+        self._guard_state()["issues"] = value
+
+    @property
+    def _last_task_plan_guard_repairable_issues(self) -> list[str]:
+        return self._guard_state()["repairable"]
+
+    @_last_task_plan_guard_repairable_issues.setter
+    def _last_task_plan_guard_repairable_issues(self, value: list[str]) -> None:
+        self._guard_state()["repairable"] = value
+
+    @property
+    def _last_task_plan_guard_fatal_issues(self) -> list[str]:
+        return self._guard_state()["fatal"]
+
+    @_last_task_plan_guard_fatal_issues.setter
+    def _last_task_plan_guard_fatal_issues(self, value: list[str]) -> None:
+        self._guard_state()["fatal"] = value
+
+    @property
+    def _last_task_plan_guard_fixed(self) -> bool:
+        return bool(self._guard_state()["fixed"])
+
+    @_last_task_plan_guard_fixed.setter
+    def _last_task_plan_guard_fixed(self, value: bool) -> None:
+        self._guard_state()["fixed"] = bool(value)
+
+    @property
+    def _last_task_plan_guard_blocking(self) -> bool:
+        return bool(self._guard_state()["blocking"])
+
+    @_last_task_plan_guard_blocking.setter
+    def _last_task_plan_guard_blocking(self, value: bool) -> None:
+        self._guard_state()["blocking"] = bool(value)
 
     def _apply_runtime_limits(self, *, auto_max_rounds: int | None = None, **limits: Any) -> None:
         super()._apply_runtime_limits(**limits)
@@ -1047,9 +1101,9 @@ class ResearchAgentLoop(BaseAgentLoop):
         if auto_round >= max_rounds:
             logger.warning("Auto mode max rounds ({}) reached", max_rounds)
             return False, f"max rounds reached ({max_rounds})"
-        strict_heuristics = self._strict_heuristics_from_policy(automation_policy)
-        if strict_heuristics and self._looks_like_provider_error(final_content):
+        if self._looks_like_provider_error(final_content):
             return False, "provider error"
+        strict_heuristics = self._strict_heuristics_from_policy(automation_policy)
         if strict_heuristics and self._looks_like_failure_response(final_content):
             return False, "failure heuristic matched"
         if strict_heuristics and self._looks_like_user_input_request(final_content):
@@ -1262,8 +1316,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             return OutboundMessage(channel=channel, chat_id=chat_id,
                                   content=final_content or "Background task completed.")
 
-        preview = msg.content[:80] + "..." if len(msg.content) > 80 else msg.content
-        logger.info("Processing message from {}:{}: {}", msg.channel, msg.sender_id, preview)
+        logger.info("Processing message on {} (content length={})", msg.channel, len(msg.content))
 
         meta = msg.metadata or {}
         workflow_run_id = meta.get("workflow_run_id")
@@ -1413,13 +1466,14 @@ class ResearchAgentLoop(BaseAgentLoop):
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
-            lock = self._consolidation_locks.setdefault(key, asyncio.Lock())
+            lock = project_consolidator.get_lock(session.key)
             _mw = memory_workspace
 
             async def _consolidate_and_unlock():
                 try:
                     async with lock:
-                        await self._consolidate_memory(session, workspace_override=_mw)
+                        if await self._consolidate_memory(session, workspace_override=_mw):
+                            sessions_mgr.save(session)
                 finally:
                     self._consolidating.discard(key)
                     _task = asyncio.current_task()
@@ -1811,8 +1865,7 @@ class ResearchAgentLoop(BaseAgentLoop):
         if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
             return None
 
-        preview = final_content[:120] + "..." if len(final_content) > 120 else final_content
-        logger.info("Response to {}:{}: {}", msg.channel, msg.sender_id, preview)
+        logger.info("Response on {} (content length={})", msg.channel, len(final_content))
         response_metadata = turn_error_metadata(dict(msg.metadata or {}))
         # Internal plan-event routing flags must not leak to the client.
         for _internal_key in ("_plan_event", "_plan_decision", "_plan_feedback"):

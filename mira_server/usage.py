@@ -107,22 +107,33 @@ class UsageMeter:
         self._buffer = bytearray()
         self._fields: dict[str, int] = {}
         self._too_large = False
+        self._discarding_line = False
 
     def feed(self, chunk: bytes) -> None:
         if self._too_large:
             return
-        self._buffer += chunk
         if not self.streamed:
+            self._buffer += chunk
             if len(self._buffer) > _MAX_JSON_RESPONSE:
                 self._too_large = True
                 self._buffer.clear()
             return
+        if self._discarding_line:
+            nl = chunk.find(b"\n")
+            if nl < 0:
+                return
+            self._discarding_line = False
+            chunk = chunk[nl + 1 :]
+            if not chunk:
+                return
+        self._buffer += chunk
         while (end := self._buffer.find(b"\n")) >= 0:
             line = bytes(self._buffer[:end]).strip()
             del self._buffer[:end + 1]
             self._line(line)
         if len(self._buffer) > _MAX_SSE_LINE:
             self._buffer.clear()
+            self._discarding_line = True
 
     def _line(self, line: bytes) -> None:
         if not line.startswith(b"data:"):
@@ -171,7 +182,7 @@ class UsageMeter:
         return TokenCounts(input_tokens, output_tokens, fields.get("cached_tokens", 0), total)
 
 
-def request_model(body: bytes | None, tail: str) -> str:
+def request_model(body: bytes | bytearray | None, tail: str) -> str:
     """The model a provider request asks for: the JSON body's ``model``, or Gemini's path."""
     if body:
         try:

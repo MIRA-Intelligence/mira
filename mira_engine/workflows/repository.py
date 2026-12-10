@@ -80,12 +80,15 @@ class JsonWorkflowRepository:
     def ensure_workflow(self) -> ProjectWorkflow:
         with self.transaction():
             project = _read_json(self.project_path)
-            workflow = ProjectWorkflow.model_validate(project.get("workflow") or {})
+            existing_workflow_raw = project.get("workflow")
+            existing_schema = int(project.get("schema_version") or 1)
+            workflow = ProjectWorkflow.model_validate(existing_workflow_raw or {})
             events = self._all_valid_events()
             known_event_ids = {event.event_id for event in events}
             event_watermark = max((event.project_sequence for event in events), default=0)
             event_revision = max((event.project_revision for event in events), default=0)
-            for run in sorted(self.list_runs(), key=lambda item: item.last_project_sequence):
+            runs = self.list_runs()
+            for run in sorted(runs, key=lambda item: item.last_project_sequence):
                 transition = run.last_transition
                 if (
                     transition is None
@@ -117,9 +120,13 @@ class JsonWorkflowRepository:
                 workflow.last_project_sequence, event_watermark
             )
             workflow.revision = max(workflow.revision, event_revision)
-            workflow.module_index = self._build_index()
-            project["workflow"] = workflow.model_dump(mode="json", by_alias=True)
-            project["schema_version"] = max(int(project.get("schema_version") or 1), 2)
+            workflow.module_index = self._build_index(runs)
+            dumped = workflow.model_dump(mode="json", by_alias=True)
+            next_schema = max(existing_schema, 2)
+            if existing_workflow_raw == dumped and existing_schema == next_schema and self.project_path.is_file():
+                return workflow
+            project["workflow"] = dumped
+            project["schema_version"] = next_schema
             _atomic_json(self.project_path, project)
             return workflow
 
@@ -199,7 +206,8 @@ class JsonWorkflowRepository:
                 runs.append(run)
         return sorted(runs, key=lambda item: (item.created_at, item.run_id))
 
-    def _build_index(self) -> list[ModuleIndexEntry]:
+    def _build_index(self, runs: list[ModuleRun] | None = None) -> list[ModuleIndexEntry]:
+        items = self.list_runs() if runs is None else runs
         return [
             ModuleIndexEntry(
                 run_id=run.run_id,
@@ -209,7 +217,7 @@ class JsonWorkflowRepository:
                 revision=run.revision,
                 updated_at=run.updated_at,
             )
-            for run in self.list_runs()
+            for run in items
         ]
 
     def refresh_index(self, workflow: ProjectWorkflow) -> None:
@@ -241,11 +249,13 @@ class JsonWorkflowRepository:
         return events
 
     def find_command_event(self, command_id: str) -> WorkflowEvent | None:
-        if not self.events_path.is_file():
+        if not command_id or not self.events_path.is_file():
             return None
         found: WorkflowEvent | None = None
         with self.events_path.open("r", encoding="utf-8") as handle:
             for line in handle:
+                if command_id not in line:
+                    continue
                 try:
                     event = WorkflowEvent.model_validate_json(line)
                 except ValueError:

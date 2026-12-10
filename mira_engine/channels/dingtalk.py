@@ -371,10 +371,16 @@ class DingTalkChannel(BaseChannel):
             file_resp = await self._http.get(download_url)
             if file_resp.status_code >= 400:
                 return None
-            media_dir = get_media_dir("dingtalk") / sender_id
-            media_dir.mkdir(parents=True, exist_ok=True)
-            out = media_dir / filename
-            out.write_bytes(file_resp.content)
+            from mira_engine.utils.helpers import save_media_bytes
+
+            out = await asyncio.to_thread(
+                save_media_bytes,
+                get_media_dir("dingtalk"),
+                filename,
+                file_resp.content,
+                subdir=sender_id,
+                default_name="file",
+            )
             return str(out)
         except Exception as e:
             logger.error("Error downloading DingTalk file: {}", e)

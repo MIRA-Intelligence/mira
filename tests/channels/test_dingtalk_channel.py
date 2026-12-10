@@ -298,3 +298,90 @@ async def test_send_media_ref_zips_html_before_upload(tmp_path, monkeypatch) -> 
 
     archive = zipfile.ZipFile(BytesIO(captured["data"]))
     assert archive.namelist() == ["report.html"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "sender_id"),
+    [
+        ("../../escaped.txt", "user1"),
+        ("/etc/passwd", "user1"),
+        (r"..\..\win_escape.txt", "user1"),
+        ("report\x00.pdf", "user1"),
+        ("..", "user1"),
+        ("report.pdf", "../../evil_sender"),
+        ("report.pdf", "/tmp/evil_sender"),
+        ("report.pdf", ".."),
+    ],
+)
+async def test_download_dingtalk_file_blocks_path_traversal(
+    tmp_path, monkeypatch, filename: str, sender_id: str
+) -> None:
+    channel = DingTalkChannel(
+        DingTalkConfig(client_id="app", client_secret="secret", allow_from=["*"]),
+        MessageBus(),
+    )
+
+    async def fake_get_token():
+        return "test-token"
+
+    monkeypatch.setattr(channel, "_get_access_token", fake_get_token)
+    payload = b"untrusted-remote-bytes"
+    channel._http = _FakeHttp(responses=[
+        _FakeResponse(200, {"downloadUrl": "https://example.com/tmpfile"}),
+        _FakeResponse(200),
+    ])
+    channel._http._responses[1].content = payload
+
+    media_root = tmp_path / "media"
+    monkeypatch.setattr(
+        "mira_engine.config.paths.get_media_dir",
+        lambda channel_name=None: (media_root / channel_name if channel_name else media_root),
+    )
+
+    saved = await channel._download_dingtalk_file("code123", filename, sender_id)
+    assert saved is not None
+    saved_path = (tmp_path / saved).resolve()
+    dingtalk_root = (media_root / "dingtalk").resolve()
+    assert saved_path.is_relative_to(dingtalk_root)
+    assert saved_path.parent != dingtalk_root
+    assert saved_path.read_bytes() == payload
+    assert not (tmp_path / "escaped.txt").exists()
+    assert not (media_root / "escaped.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_download_dingtalk_file_does_not_overwrite_duplicate_names(tmp_path, monkeypatch) -> None:
+    channel = DingTalkChannel(
+        DingTalkConfig(client_id="app", client_secret="secret", allow_from=["*"]),
+        MessageBus(),
+    )
+
+    async def fake_get_token():
+        return "test-token"
+
+    monkeypatch.setattr(channel, "_get_access_token", fake_get_token)
+    media_root = tmp_path / "media"
+    monkeypatch.setattr(
+        "mira_engine.config.paths.get_media_dir",
+        lambda channel_name=None: (media_root / channel_name if channel_name else media_root),
+    )
+
+    channel._http = _FakeHttp(responses=[
+        _FakeResponse(200, {"downloadUrl": "https://example.com/1"}),
+        _FakeResponse(200),
+        _FakeResponse(200, {"downloadUrl": "https://example.com/2"}),
+        _FakeResponse(200),
+    ])
+    channel._http._responses[1].content = b"first-version"
+    channel._http._responses[3].content = b"second-version"
+
+    first = await channel._download_dingtalk_file("code1", "report.xlsx", "user1")
+    second = await channel._download_dingtalk_file("code2", "report.xlsx", "user1")
+
+    assert first is not None and second is not None
+    assert first != second
+    assert (tmp_path / first).read_bytes() == b"first-version"
+    assert (tmp_path / second).read_bytes() == b"second-version"
+    assert second.endswith(".xlsx")
+

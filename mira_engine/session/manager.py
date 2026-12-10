@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,45 @@ _EVENT_MESSAGE = "message"
 _EVENT_UI = "ui_event"
 _EVENT_RESET = "session_reset"
 _SESSION_EVENT_SCHEMA_VERSION = 2
+
+
+def sanitize_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only complete assistant tool_call -> tool_result groups and drop orphan tool messages."""
+    result: list[dict[str, Any]] = []
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            expected_ids = {
+                tc.get("id")
+                for tc in msg["tool_calls"]
+                if isinstance(tc, dict) and tc.get("id")
+            }
+            j = i + 1
+            found_ids: set[str] = set()
+            tool_msgs: list[dict[str, Any]] = []
+            while j < len(messages) and messages[j].get("role") == "tool":
+                tid = messages[j].get("tool_call_id")
+                if tid in expected_ids:
+                    found_ids.add(tid)
+                    tool_msgs.append(messages[j])
+                j += 1
+
+            if expected_ids and found_ids == expected_ids:
+                result.append(msg)
+                result.extend(tool_msgs)
+            else:
+                fallback = Session._assistant_without_tool_calls(msg)
+                if fallback is not None:
+                    result.append(fallback)
+            i = j if j > i + 1 else i + 1
+        elif msg.get("role") == "tool":
+            # Drop standalone orphan tool messages that lack a preceding tool_call.
+            i += 1
+        else:
+            result.append(msg)
+            i += 1
+    return result
 
 
 @dataclass
@@ -162,39 +202,7 @@ class Session:
     @staticmethod
     def _strip_incomplete_tool_calls(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Remove tool_calls from assistant messages whose results are incomplete."""
-        result: list[dict[str, Any]] = []
-        i = 0
-        while i < len(messages):
-            msg = messages[i]
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                expected_ids = {
-                    tc.get("id")
-                    for tc in msg["tool_calls"]
-                    if isinstance(tc, dict) and tc.get("id")
-                }
-                # Collect immediately following tool results
-                j = i + 1
-                found_ids: set[str] = set()
-                while j < len(messages) and messages[j].get("role") == "tool":
-                    tid = messages[j].get("tool_call_id")
-                    if tid in expected_ids:
-                        found_ids.add(tid)
-                    j += 1
-
-                if found_ids == expected_ids:
-                    result.append(msg)
-                else:
-                    # Drop tool_calls and keep only text content (if any).
-                    # Also skip the orphaned tool results.
-                    fallback = Session._assistant_without_tool_calls(msg)
-                    if fallback is not None:
-                        result.append(fallback)
-                    i = j  # skip past the orphaned tool results
-                    continue
-            else:
-                result.append(msg)
-            i += 1
-        return result
+        return sanitize_tool_pairs(messages)
 
     @staticmethod
     def _collapse_consecutive_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -285,6 +293,8 @@ class Session:
 
         self.messages = self.messages[start:]
         self.last_consolidated = max(0, self.last_consolidated - start)
+        self._reset_pending = True
+        self._persisted_messages = 0
         self.updated_at = datetime.now()
 
 
@@ -295,11 +305,19 @@ class SessionManager:
     Sessions are stored as JSONL files in the sessions directory.
     """
 
+    _CACHE_MAX = 64
+
     def __init__(self, workspace: Path):
         self.workspace = workspace
         self.sessions_dir = ensure_dir(get_mira_dir(self.workspace) / "sessions")
         self.legacy_sessions_dir = get_legacy_sessions_dir()
-        self._cache: dict[str, Session] = {}
+        self._cache: OrderedDict[str, Session] = OrderedDict()
+
+    def _cache_put(self, key: str, session: Session) -> None:
+        self._cache[key] = session
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._CACHE_MAX:
+            self._cache.popitem(last=False)
 
     def _get_session_path(self, key: str) -> Path:
         """Get the file path for a session."""
@@ -367,13 +385,14 @@ class SessionManager:
             The session.
         """
         if key in self._cache:
+            self._cache.move_to_end(key)
             return self._cache[key]
 
         session = self._load(key)
         if session is None:
             session = Session(key=key)
 
-        self._cache[key] = session
+        self._cache_put(key, session)
         return session
 
     def _load(self, key: str) -> Session | None:
@@ -418,22 +437,41 @@ class SessionManager:
             updated_at = None
             last_consolidated = 0
 
+            corrupt_lines = 0
             with open(path, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
+                for line_no, raw_line in enumerate(f, start=1):
+                    line = raw_line.strip()
                     if not line:
                         continue
-
-                    data = json.loads(line)
+                    try:
+                        data = json.loads(line)
+                    except (json.JSONDecodeError, ValueError) as exc:
+                        corrupt_lines += 1
+                        logger.warning(
+                            "Skipping corrupted JSONL line {} in session {}: {}",
+                            line_no,
+                            key,
+                            exc,
+                        )
+                        continue
+                    if not isinstance(data, dict):
+                        corrupt_lines += 1
+                        continue
                     event_type = data.get("_type")
 
                     # Backward-compatible metadata entries
                     if event_type == _EVENT_METADATA:
                         metadata = data.get("metadata", {})
                         if data.get("created_at"):
-                            created_at = datetime.fromisoformat(data["created_at"])
+                            try:
+                                created_at = datetime.fromisoformat(data["created_at"])
+                            except ValueError:
+                                pass
                         if data.get("updated_at"):
-                            updated_at = datetime.fromisoformat(data["updated_at"])
+                            try:
+                                updated_at = datetime.fromisoformat(data["updated_at"])
+                            except ValueError:
+                                pass
                         last_consolidated = int(data.get("last_consolidated", 0) or 0)
                         continue
 
@@ -458,7 +496,7 @@ class SessionManager:
                         continue
 
                     # Legacy raw message line format
-                    if isinstance(data, dict) and data.get("role"):
+                    if data.get("role"):
                         messages.append(data)
 
             session = Session(
@@ -472,35 +510,60 @@ class SessionManager:
             )
             session._persisted_messages = len(messages)
             session._persisted_ui_events = len(ui_events)
+            session._rewrite_pending = corrupt_lines > 0
             return session
         except Exception as e:
             logger.warning("Failed to load session {}: {}", key, e)
             return None
 
     def save(self, session: Session) -> None:
-        """Persist session changes in append-only event form."""
+        """Persist session changes in append-only event form (or clean atomic rewrite after corruption)."""
+        from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+
         path = self._get_session_path(session.key)
-        if not path.exists():
-            self._append_event(path, self._session_metadata_event(session))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with interprocess_lock(path):
+            if getattr(session, "_rewrite_pending", False):
+                events: list[dict[str, Any]] = [self._session_metadata_event(session)]
+                for msg in session.messages:
+                    events.append(self._message_event(session.key, msg))
+                for event in session.ui_events:
+                    events.append(self._ui_event(session.key, event))
+                events.append(self._session_metadata_event(session))
+                content = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events)
+                atomic_write_text(path, content)
+                session._rewrite_pending = False
+                session._reset_pending = False
+                session._persisted_messages = len(session.messages)
+                session._persisted_ui_events = len(session.ui_events)
+                self._cache_put(session.key, session)
+                return
 
-        if session._reset_pending:
-            self._append_event(path, self._reset_event(session.key, session.updated_at.isoformat()))
-            session._reset_pending = False
-            session._persisted_messages = 0
+            pending_events: list[dict[str, Any]] = []
+            if not path.exists():
+                pending_events.append(self._session_metadata_event(session))
 
-        new_messages = session.messages[session._persisted_messages:]
-        for msg in new_messages:
-            self._append_event(path, self._message_event(session.key, msg))
-        session._persisted_messages = len(session.messages)
+            if session._reset_pending:
+                pending_events.append(self._reset_event(session.key, session.updated_at.isoformat()))
+                session._reset_pending = False
+                session._persisted_messages = 0
 
-        new_ui_events = session.ui_events[session._persisted_ui_events:]
-        for event in new_ui_events:
-            self._append_event(path, self._ui_event(session.key, event))
-        session._persisted_ui_events = len(session.ui_events)
+            new_messages = session.messages[session._persisted_messages:]
+            for msg in new_messages:
+                pending_events.append(self._message_event(session.key, msg))
+            session._persisted_messages = len(session.messages)
 
-        self._append_event(path, self._session_metadata_event(session))
+            new_ui_events = session.ui_events[session._persisted_ui_events:]
+            for event in new_ui_events:
+                pending_events.append(self._ui_event(session.key, event))
+            session._persisted_ui_events = len(session.ui_events)
 
-        self._cache[session.key] = session
+            pending_events.append(self._session_metadata_event(session))
+            with open(path, "a", encoding="utf-8") as f:
+                for ev in pending_events:
+                    f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+        self._cache_put(session.key, session)
 
     def append_ui_event(
         self,
@@ -585,8 +648,11 @@ class SessionManager:
                         line = line.strip()
                         if not line:
                             continue
-                        data = json.loads(line)
-                        if data.get("_type") == _EVENT_METADATA:
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(data, dict) and data.get("_type") == _EVENT_METADATA:
                             latest_meta = data
 
                 if latest_meta:

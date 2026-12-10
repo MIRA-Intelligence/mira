@@ -185,7 +185,9 @@ def _get_field_type_info(field_info) -> FieldTypeInfo:
     origin = get_origin(annotation)
     args = get_args(annotation)
 
-    if origin is types.UnionType:
+    from typing import Union
+
+    if origin is types.UnionType or origin is Union:
         non_none_args = [a for a in args if a is not type(None)]
         if len(non_none_args) == 1:
             annotation = non_none_args[0]
@@ -1230,7 +1232,10 @@ def run_onboard(initial_config: Config | None = None) -> OnboardResult:
             "[A] Agent Settings": lambda: _configure_general_settings(config, "Agent Settings"),
             "[G] Gateway": lambda: _configure_gateway_settings(config),
             "[T] Tools": lambda: _configure_general_settings(config, "Tools"),
-            "[V] View Configuration Summary": lambda: _show_summary(config),
+            "[V] View Configuration Summary": lambda: (
+                _show_summary(config),
+                _get_questionary().press_any_key_to_continue("Press any key to return to the menu...").ask(),
+            ),
         }
 
         if answer == "[S] Save and Exit":

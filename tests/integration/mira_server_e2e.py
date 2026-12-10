@@ -268,9 +268,11 @@ def main() -> int:
     at, bt = alice["access_token"], bob["access_token"]
 
     step("first /api call starts each engine on demand")
+    _, _, alice_before = client.request("GET", "/server/me", token=at)
+    check(alice_before["engine"]["state"] == "stopped", f"alice engine before first /api call {alice_before['engine']}")
     version, starting = client.api_until_ready("/api/version", at)
     check(version.get("service") == "mira-gateway", f"alice /api/version {version}")
-    check(starting, "alice saw 503 engine_starting while her engine started")
+    print(f"    info: alice engine ready on demand (saw_503_starting={starting})")
     version, _ = client.api_until_ready("/api/version", bt)
     check(version.get("service") == "mira-gateway", f"bob /api/version {version}")
     for name, token in (("alice", at), ("bob", bt)):

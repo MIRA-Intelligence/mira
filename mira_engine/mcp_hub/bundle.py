@@ -116,6 +116,7 @@ def stage_archive(archive: Path, token: str) -> int:
             if len(infos) > MAX_FILES:
                 raise BundleError(f"the archive has more than {MAX_FILES} entries")
             total = 0
+            written = 0
             for info in infos:
                 name = PurePosixPath(info.filename.replace("\\", "/"))
                 if name.is_absolute() or ".." in name.parts:
@@ -134,7 +135,11 @@ def stage_archive(archive: Path, token: str) -> int:
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src, target.open("wb") as out:
-                    shutil.copyfileobj(src, out)
+                    while chunk := src.read(65536):
+                        written += len(chunk)
+                        if written > MAX_EXTRACTED_BYTES:
+                            raise BundleError("the archive is larger than 4 GB when extracted")
+                        out.write(chunk)
                 mode = (info.external_attr >> 16) & 0o777
                 if mode & 0o100:
                     target.chmod(0o755)
@@ -360,8 +365,8 @@ async def install_bundle(
 
     root = bundle_root(staged_dir(plan.token))
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(root), str(dest))
-    discard(plan.token)
+    await asyncio.to_thread(shutil.move, str(root), str(dest))
+    await asyncio.to_thread(discard, plan.token)
     try:
         uv_env = _uv_env(python_cfg)
         if plan.python:
@@ -378,7 +383,7 @@ async def install_bundle(
             await _run([str(uv.path), "pip", "install", "--compile-bytecode", "--python", str(python),
                         "-r", plan.requirements], cwd=dest, env=uv_env, log=log)
     except BaseException:
-        shutil.rmtree(dest, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, dest, True)
         raise
     return MCPServerConfig(
         command=str(python),

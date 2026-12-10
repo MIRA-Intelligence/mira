@@ -38,3 +38,19 @@ def test_ensure_oauth_state_dirs_expands_existing_xdg_dirs(monkeypatch, tmp_path
     assert (tmp_path / "xdg-config" / "litellm").is_dir()
     assert (tmp_path / "xdg-data").is_dir()
     assert not (tmp_path / "native-home" / "xdg-config").exists()
+
+
+def test_ensure_oauth_state_dirs_never_creates_literal_tilde_in_cwd(monkeypatch, tmp_path) -> None:
+    _clear_xdg_env(monkeypatch)
+    cwd = tmp_path / "repo"
+    cwd.mkdir()
+    real_home = tmp_path / "home"
+    real_home.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv("XDG_DATA_HOME", "~/.mira/.local/share")
+
+    ensure_oauth_state_dirs_for_runtime()
+
+    assert not (cwd / "~").exists()
+    assert (real_home / ".mira" / ".local" / "share").is_dir()
