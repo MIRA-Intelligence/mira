@@ -258,11 +258,44 @@ def test_known_provider_has_builtin_terms() -> None:
     terms = terms_for(_config("anthropic", "claude-sonnet"), "anthropic", "claude-sonnet")
     assert (terms.training, terms.retention_days, terms.origin) == ("no", 30, "builtin")
     assert terms.source.startswith("https://")
+    assert terms.note and terms.note_zh and terms.verified_at
 
 
-def test_unlisted_provider_is_unknown_not_guessed() -> None:
-    terms = terms_for(_config("deepseek", "deepseek-chat"), "deepseek", "deepseek-chat")
-    assert (terms.training, terms.origin) == ("unknown", "unknown")
+def test_every_builtin_cloud_provider_has_verified_terms() -> None:
+    from mira_engine.providers.registry import PROVIDERS
+
+    for spec in PROVIDERS:
+        if spec.is_local or spec.name == "custom":
+            continue
+        cfg = _config(spec.name, "test-model")
+        terms = terms_for(cfg, spec.name, "test-model")
+        assert terms.origin == "builtin", f"provider {spec.name} missing built-in data terms"
+        assert terms.training in {"no", "yes", "depends"}, f"provider {spec.name} has unexpected training={terms.training}"
+        assert terms.source.startswith("https://"), f"provider {spec.name} missing https source URL"
+        assert terms.note and terms.note_zh, f"provider {spec.name} missing EN/ZH note"
+        assert terms.verified_at, f"provider {spec.name} missing verified_at"
+
+
+def test_custom_endpoint_infers_known_provider_by_host_and_unknown_stays_unknown() -> None:
+    ds_custom = _config("custom", "deepseek-chat", apiBase="https://api.deepseek.com/v1")
+    ds_terms = terms_for(ds_custom, "custom", "deepseek-chat")
+    assert (ds_terms.provider, ds_terms.training, ds_terms.origin) == ("deepseek", "yes", "builtin")
+
+    paratera_custom = _config("custom", "GLM-5.4", apiBase="https://llmapi.paratera.com/v1")
+    pt_terms = terms_for(paratera_custom, "custom", "GLM-5.4")
+    assert (pt_terms.provider, pt_terms.training, pt_terms.origin) == ("paratera", "depends", "builtin")
+
+    unknown_custom = _config("custom", "my-model", apiBase="https://private-proxy.example.org/v1")
+    unknown_terms = terms_for(unknown_custom, "custom", "my-model")
+    assert (unknown_terms.training, unknown_terms.origin) == ("unknown", "unknown")
+
+
+def test_provider_specific_distinctions() -> None:
+    assert terms_for(_config("dashscope", "qwen-max"), "dashscope", "qwen-max").training == "no"
+    assert terms_for(_config("dashscope_token_plan", "qwen-max"), "dashscope_token_plan", "qwen-max").training == "depends"
+    assert terms_for(_config("volcengine", "doubao"), "volcengine", "doubao").retention_days == 0
+    assert terms_for(_config("siliconflow", "deepseek-v3"), "siliconflow", "deepseek-v3").retention_days == 0
+    assert terms_for(_config("mira_ai", "GLM-5.4"), "mira_ai", "GLM-5.4").training == "depends"
 
 
 def test_local_server_is_local() -> None:
