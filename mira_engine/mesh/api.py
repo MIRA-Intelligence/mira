@@ -47,6 +47,7 @@ class MeshHttpApi:
         app.router.add_get("/api/mesh/peers", self._handle_peers)
         app.router.add_post("/api/mesh/pair", self._handle_pair)
         app.router.add_post("/api/mesh/join", self._handle_join)
+        app.router.add_post("/api/mesh/leave", self._handle_leave)
         app.router.add_get("/api/mesh/nodes", self._handle_list_nodes)
         app.router.add_delete("/api/mesh/nodes/{node_id}", self._handle_revoke_node)
         app.router.add_post("/api/mesh/call", self._handle_call)
@@ -237,6 +238,55 @@ class MeshHttpApi:
                     cfg.mesh.allow_inbound_tools = allow_inbound
                 if tls_ca:
                     cfg.mesh.tls_ca = tls_ca
+                config_loader.save_config(cfg)
+            except Exception:
+                pass
+
+        return web.json_response(result)
+
+    async def _handle_leave(self, request: web.Request) -> web.Response:
+        runtime, err = self._require_runtime()
+        if err is not None or runtime is None:
+            return err or _error("mesh_unavailable", "Mesh unavailable", 503)
+        body: dict[str, Any] = {}
+        if request.can_read_body:
+            try:
+                parsed = await request.json()
+                if isinstance(parsed, dict):
+                    body = parsed
+                elif parsed is not None:
+                    return _error("bad_request", "Request body must be a JSON object", 400)
+            except Exception:
+                return _error("bad_request", "Invalid JSON body", 400)
+
+        scope = str(body.get("scope") or "all").strip().lower()
+        if scope not in {"all", "lan"}:
+            return _error("bad_request", "scope must be 'all' or 'lan'", 400)
+        forget_credentials = body.get("forget_credentials", True)
+        if not isinstance(forget_credentials, bool):
+            return _error("bad_request", "forget_credentials must be a boolean", 400)
+        persist = body.get("persist", True)
+        if not isinstance(persist, bool):
+            return _error("bad_request", "persist must be a boolean", 400)
+
+        try:
+            result = await runtime.leave_mesh(
+                scope=scope,
+                forget_credentials=forget_credentials,
+            )
+        except (MeshCallError, ValueError) as exc:
+            err_code = exc.code if isinstance(exc, MeshCallError) else "bad_request"
+            return _error(err_code, str(exc), _status_for_mesh_error(err_code))
+
+        if persist:
+            try:
+                cfg = config_loader.load_config()
+                cfg.mesh.enabled = False
+                cfg.mesh.hub.enabled = False
+                cfg.mesh.hub_url = ""
+                cfg.mesh.token = ""
+                if scope == "all":
+                    cfg.mesh.account_auto_join = False
                 config_loader.save_config(cfg)
             except Exception:
                 pass

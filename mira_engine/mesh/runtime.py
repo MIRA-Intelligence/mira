@@ -501,6 +501,49 @@ class MeshRuntime:
             "connected": connected,
         }
 
+    async def leave_mesh(
+        self,
+        *,
+        scope: str = "all",
+        forget_credentials: bool = True,
+    ) -> dict[str, Any]:
+        """Leave the active LAN Hub and/or entire Mesh network cleanly."""
+        if scope not in {"all", "lan"}:
+            raise ValueError("scope must be 'all' or 'lan'")
+
+        mesh_cfg = self._config.mesh
+        prev_hub_url = (
+            (self._client.hub_url if self._client is not None else "")
+            or (mesh_cfg.hub_url or "").strip()
+        )
+        had_hub = bool(self._hub is not None and self._hub.running) or bool(mesh_cfg.hub.enabled)
+        had_relay = bool(self._relay_client is not None) or bool(mesh_cfg.account_auto_join)
+
+        credentials_removed = False
+        if forget_credentials and prev_hub_url:
+            try:
+                credentials_removed = MeshCredentialStore(self._home).remove(prev_hub_url)
+            except ValueError:
+                credentials_removed = False
+
+        mesh_cfg.enabled = False
+        mesh_cfg.hub.enabled = False
+        mesh_cfg.hub_url = ""
+        mesh_cfg.token = ""
+        if scope == "all":
+            mesh_cfg.account_auto_join = False
+
+        await self.reconfigure(self._config)
+        return {
+            "ok": True,
+            "scope": scope,
+            "left_hub_url": prev_hub_url,
+            "stopped_hub": had_hub,
+            "disconnected_relay": scope == "all" and had_relay,
+            "credentials_removed": credentials_removed,
+            "status": self.status(),
+        }
+
     async def call_tool(
         self,
         *,
