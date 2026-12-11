@@ -93,6 +93,7 @@ if TYPE_CHECKING:
         DreamConfig,
         ExecToolConfig,
         KnowledgeConfig,
+        WebSearchConfig,
     )
     from mira_engine.cron.service import CronService
 
@@ -275,6 +276,7 @@ class BaseAgentLoop:
         memory_window: int = 100,
         reasoning_effort: str | None = None,
         brave_api_key: str | None = None,
+        web_search_config: WebSearchConfig | None = None,
         web_proxy: str | None = None,
         exec_config: ExecToolConfig | None = None,
         knowledge_config: KnowledgeConfig | None = None,
@@ -292,7 +294,7 @@ class BaseAgentLoop:
         unified_session: bool = False,
         mesh_runtime: Any = None,
     ):
-        from mira_engine.config.schema import ExecToolConfig, KnowledgeConfig
+        from mira_engine.config.schema import ExecToolConfig, KnowledgeConfig, WebSearchConfig
         self.bus = bus
         self.channels_config = channels_config
         self.mesh_runtime = mesh_runtime
@@ -309,6 +311,11 @@ class BaseAgentLoop:
         self.context_window_tokens = context_window_tokens or 65_536
         self.reasoning_effort = reasoning_effort
         self.brave_api_key = brave_api_key
+        self.web_search_config = (
+            web_search_config
+            if web_search_config is not None
+            else (WebSearchConfig(provider="brave", api_key=brave_api_key) if brave_api_key else WebSearchConfig())
+        )
         self.web_proxy = web_proxy
         self.exec_config = exec_config or ExecToolConfig()
         self.knowledge_config = knowledge_config or KnowledgeConfig()
@@ -346,6 +353,7 @@ class BaseAgentLoop:
             max_tokens=self.max_tokens,
             reasoning_effort=reasoning_effort,
             brave_api_key=brave_api_key,
+            web_search_config=self.web_search_config,
             web_proxy=web_proxy,
             exec_config=self.exec_config,
             restrict_to_workspace=restrict_to_workspace,
@@ -481,6 +489,7 @@ class BaseAgentLoop:
         reasoning_effort: str | None,
         restrict_to_workspace: bool,
         brave_api_key: str | None = None,
+        web_search_config: WebSearchConfig | None = None,
         web_proxy: str | None = None,
         exec_config: ExecToolConfig | None = None,
         knowledge_config: KnowledgeConfig | None = None,
@@ -517,6 +526,7 @@ class BaseAgentLoop:
                 workspace=workspace,
                 restrict_to_workspace=restrict_to_workspace,
                 brave_api_key=brave_api_key,
+                web_search_config=web_search_config,
                 web_proxy=web_proxy,
                 exec_config=exec_config,
                 knowledge_config=knowledge_config,
@@ -598,7 +608,8 @@ class BaseAgentLoop:
         workspace: Path,
         restrict_to_workspace: bool,
         brave_api_key: str | None,
-        web_proxy: str | None,
+        web_search_config: WebSearchConfig | None = None,
+        web_proxy: str | None = None,
         exec_config: ExecToolConfig | None,
         knowledge_config: KnowledgeConfig | None,
         timezone: str | None,
@@ -625,7 +636,15 @@ class BaseAgentLoop:
         self.model_candidates = list(model_candidates) if model_candidates else None
         self.role_provider_factory = role_provider_factory
         self.workspace = next_workspace
+        from mira_engine.config.schema import WebSearchConfig
+
         self.brave_api_key = brave_api_key
+        if web_search_config is not None:
+            self.web_search_config = web_search_config
+        elif brave_api_key:
+            self.web_search_config = WebSearchConfig(provider="brave", api_key=brave_api_key)
+        else:
+            self.web_search_config = WebSearchConfig()
         self.web_proxy = web_proxy
         if exec_config is not None:
             self.exec_config = exec_config
@@ -655,6 +674,7 @@ class BaseAgentLoop:
         self.subagents.model = self.model
         self.subagents.workspace = next_workspace
         self.subagents.brave_api_key = self.brave_api_key
+        self.subagents.web_search_config = self.web_search_config
         self.subagents.web_proxy = self.web_proxy
         self.subagents.exec_config = self.exec_config
         self.subagents.restrict_to_workspace = self.restrict_to_workspace
@@ -730,7 +750,7 @@ class BaseAgentLoop:
                 python_runtime=self.exec_config.python,
             ))
             self.tools.register(BgTool(registry=self._bg_registry))
-        self.tools.register(WebSearchTool(api_key=self.brave_api_key, proxy=self.web_proxy))
+        self.tools.register(WebSearchTool(config=self.web_search_config, proxy=self.web_proxy))
         self.tools.register(WebFetchTool(proxy=self.web_proxy))
         self.tools.register(SkillTool(workspace=self.workspace))
         self.tools.register(HubSearchTool(proxy=self.web_proxy))
@@ -1772,7 +1792,7 @@ class BaseAgentLoop:
         )
         scoped_key = self._scoped_session_key(project_ref, raw_key)
         cancelled, sub_cancelled, background_cancelled = await self._cancel_session_work(
-            scoped_key
+            scoped_key, chat_id=msg.chat_id
         )
         total = cancelled + sub_cancelled + background_cancelled
         content = f"⏹ Stopped {total} task(s)." if total else "No active task to stop."
@@ -1790,7 +1810,18 @@ class BaseAgentLoop:
         ))
         return total
 
-    async def _cancel_session_work(self, scoped_key: str) -> tuple[int, int, int]:
+    def _get_team_chat(self):
+        orch = getattr(self, "_team_chat", None)
+        if orch is None:
+            from mira_engine.agent.team_chat import TeamChatOrchestrator
+
+            orch = TeamChatOrchestrator(self)
+            self._team_chat = orch
+        return orch
+
+    async def _cancel_session_work(
+        self, scoped_key: str, *, chat_id: str | None = None
+    ) -> tuple[int, int, int]:
         """Cancel agent, subagent and background work owned by a session."""
         tasks = self._active_tasks.pop(scoped_key, [])
         cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
@@ -1801,6 +1832,13 @@ class BaseAgentLoop:
                 pass
         broker.cancel_session(scoped_key)
         sub_cancelled = await self.subagents.cancel_by_session(scoped_key)
+        team_chat = getattr(self, "_team_chat", None)
+        if team_chat is not None:
+            sub_cancelled += await team_chat.cancel_session(scoped_key, chat_id=chat_id)
+        elif chat_id:
+            from mira_engine.agent.interactions import INTERACTIONS
+
+            INTERACTIONS.cancel_session(chat_id)
         registry = getattr(self, "_bg_registry", None)
         background_cancelled = (
             await registry.kill_by_session(scoped_key) if registry is not None else 0
@@ -2178,6 +2216,20 @@ class BaseAgentLoop:
             handled = await self._command_router.dispatch(ctx)
             if handled is not None:
                 return handled
+
+        if (
+            meta.get("team_group_chat") is True
+            and meta.get("loop_mode") == "normal"
+            and project_ref is None
+        ):
+            await self._get_team_chat().handle_turn(
+                msg=msg,
+                session=session,
+                sessions_mgr=sessions_mgr,
+                session_key=key,
+                workspace=chat_dir or self.workspace,
+            )
+            return None
 
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
