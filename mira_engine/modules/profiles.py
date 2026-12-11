@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
 
-AgentProfile = Literal["research", "engineer", "team"]
+from mira_engine.profiles import (
+    is_custom_profile_id,
+    normalize_agent_profile_id,
+    read_custom_profile_agents_md,
+)
 
-_PROFILE_FILES: dict[AgentProfile, str] = {
+AgentProfile = str
+
+_PROFILE_FILES: dict[str, str] = {
     "research": "AGENTS_RS.md",
     "engineer": "AGENTS_EG.md",
     "team": "AGENTS_TM.md",
@@ -24,11 +29,7 @@ _LEGACY_SECTION_PREFIXES = (
 
 
 def normalize_agent_profile(value: object) -> AgentProfile:
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in _PROFILE_FILES:
-            return normalized  # type: ignore[return-value]
-    return "research"
+    return normalize_agent_profile_id(value, default="research")
 
 
 def _without_legacy_sections(markdown: str) -> str:
@@ -43,11 +44,8 @@ def _without_legacy_sections(markdown: str) -> str:
     return "\n".join(kept).strip()
 
 
-@lru_cache(maxsize=3)
-def profile_system_instructions(profile: AgentProfile) -> str:
-    templates_dir = Path(__file__).resolve().parents[1] / "templates"
-    source = (templates_dir / _PROFILE_FILES[profile]).read_text(encoding="utf-8")
-    policy = _without_legacy_sections(source)
+def _wrap_profile_policy(profile: str, raw_markdown: str) -> str:
+    policy = _without_legacy_sections(raw_markdown)
     return (
         f"Active agent profile: {profile}.\n"
         "Apply the following profile as scientific/engineering/team policy inside "
@@ -62,6 +60,23 @@ def profile_system_instructions(profile: AgentProfile) -> str:
         "capabilities and user-approved scope permit them.\n\n"
         f"{policy}"
     )
+
+
+@lru_cache(maxsize=3)
+def _builtin_profile_instructions(profile: str) -> str:
+    templates_dir = Path(__file__).resolve().parents[1] / "templates"
+    source = (templates_dir / _PROFILE_FILES[profile]).read_text(encoding="utf-8")
+    return _wrap_profile_policy(profile, source)
+
+
+def profile_system_instructions(profile: AgentProfile) -> str:
+    normalized = normalize_agent_profile(profile)
+    if is_custom_profile_id(normalized):
+        custom_md = read_custom_profile_agents_md(normalized)
+        if custom_md:
+            return _wrap_profile_policy(normalized, custom_md)
+        return _builtin_profile_instructions("research")
+    return _builtin_profile_instructions(normalized)
 
 
 def profile_allows_team_tools(profile: AgentProfile) -> bool:

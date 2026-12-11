@@ -2270,6 +2270,12 @@ class BaseAgentLoop:
         await project_consolidator.maybe_consolidate_by_tokens(session)
         history = session.get_history(max_messages=self.memory_window)
         profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = resolve_agents_source(
+            profile if isinstance(profile, str) else None,
+            default_filename="AGENTS.md",
+        )
         model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),
@@ -2299,6 +2305,8 @@ class BaseAgentLoop:
             media=msg.media if msg.media else None,
             channel=msg.channel, chat_id=msg.chat_id,
             project_dir=project_dir,
+            agents_filename=agents_filename,
+            agents_override=agents_override,
             extra_system=extra_system,
             working_dir=str(chat_dir) if chat_dir else None,
             relevant_skills=turn_skills.suggested,

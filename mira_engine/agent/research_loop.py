@@ -158,9 +158,11 @@ class ResearchAgentLoop(BaseAgentLoop):
     @staticmethod
     def _parse_agent_profile(value: object) -> str | None:
         """Parse agent profile, returning None when absent/invalid."""
+        from mira_engine.profiles import is_valid_agent_profile
+
         if isinstance(value, str):
             profile = value.strip().lower()
-            if profile in {"engineer", "research", "team"}:
+            if is_valid_agent_profile(profile):
                 return profile
         return None
 
@@ -1372,7 +1374,12 @@ class ResearchAgentLoop(BaseAgentLoop):
             key,
             meta.get("automation_policy"),
         )
-        agents_filename = self._agent_profile_to_agents_filename(agent_profile)
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = resolve_agents_source(
+            agent_profile,
+            default_filename="AGENTS_RS.md",
+        )
 
         # Interactive plan-mode events (from /plan or the UI plan GUI) are
         # delivered as ordinary inbound messages carrying ``_plan_event`` in
@@ -1533,6 +1540,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             project_dir=project_dir,
             run_mode=run_mode,
             agents_filename=agents_filename,
+            agents_override=agents_override,
             extra_system=extra_system,
             relevant_skills=turn_skills.suggested,
             invoked_skills=[
