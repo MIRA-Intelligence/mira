@@ -130,6 +130,8 @@ class WebSearchTool(Tool):
                 return "Error: Brave Search API key not configured"
             return await self._search_duckduckgo(query, n)
         if provider == "tavily":
+            if not self.api_key:
+                return await self._search_duckduckgo(query, n)
             return await self._search_tavily(query, n)
         if provider == "searxng":
             if not self.config.base_url:
@@ -139,6 +141,8 @@ class WebSearchTool(Tool):
                 return "Error: Invalid SearXNG base_url"
             return await self._search_searxng(query, n)
         if provider == "jina":
+            if not self.api_key:
+                return await self._search_duckduckgo(query, n)
             return await self._search_jina(query, n)
         if provider == "duckduckgo":
             return await self._search_duckduckgo(query, n)
@@ -229,7 +233,10 @@ class WebSearchTool(Tool):
                 raise RuntimeError(
                     "DuckDuckGo search requires 'ddgs'. Install dependencies and retry."
                 ) from None
-            client = DDGS()
+            kwargs: dict[str, Any] = {"timeout": max(1, int(self.config.timeout))}
+            if self.proxy:
+                kwargs["proxy"] = self.proxy
+            client = DDGS(**kwargs)
             return list(client.text(query, max_results=count))
 
         try:

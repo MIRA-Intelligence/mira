@@ -113,6 +113,31 @@ class Session:
         self.ui_events.append(event)
         self.updated_at = datetime.now()
 
+    def get_team_transcript(self, max_messages: int = 80) -> list[dict[str, Any]]:
+        """Return recent group-chat turns with speaker attribution for Team chat roles."""
+        unconsolidated = self.messages[self.last_consolidated:]
+        out: list[dict[str, Any]] = []
+        for m in unconsolidated[-max_messages:]:
+            role = m.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            content = m.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            speaker = m.get("speaker")
+            if not isinstance(speaker, str) or not speaker:
+                speaker = "user" if role == "user" else "supervisor"
+            entry: dict[str, Any] = {
+                "speaker": speaker,
+                "content": content,
+                "timestamp": m.get("timestamp", ""),
+            }
+            for key in ("message_kind", "task_id", "task_label"):
+                if m.get(key):
+                    entry[key] = m[key]
+            out.append(entry)
+        return out
+
     def get_history(self, max_messages: int = 500) -> list[dict[str, Any]]:
         """Return unconsolidated messages for LLM input, aligned to a user turn.
 
