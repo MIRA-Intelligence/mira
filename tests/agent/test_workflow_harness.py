@@ -291,8 +291,14 @@ async def test_declarative_harness_helper_tool_delegation_lock_and_audit(tmp_pat
     # 1. Execute workflow-declared helper tool (zero hardcoding in mira_engine).
     extras = harness.extra_tools()
     assert [t.name for t in extras] == ["sample_bootstrap"]
+    assert f"Workspace: `{ws.resolve()}`" in harness.build_iteration_directive()
+    # Out-of-workspace path is rejected cleanly by default workspace containment.
+    escaped = await extras[0].execute(project_dir=str(tmp_path / "outside-dir"), tag="alpha")
+    assert escaped.startswith("Error:") and "must stay inside the active workspace" in escaped
+    assert harness.project_root is None
+
     proj = ws / "demo-proj"
-    out = json.loads(await extras[0].execute(project_dir=str(proj), tag="alpha"))
+    out = json.loads(await extras[0].execute(project_dir="demo-proj", tag="alpha"))
     assert out["status"] == "ok"
     assert harness.project_root == proj.resolve()
     assert harness.current_stage().id == "build"

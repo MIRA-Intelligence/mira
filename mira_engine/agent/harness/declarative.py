@@ -84,6 +84,7 @@ class HelperToolSpec:
     parameters: tuple[HelperParamSpec, ...] = ()
     timeout_seconds: float = 180.0
     sets_project_root_from: str = ""
+    scope_project_root_to_workspace: bool = True
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,7 @@ def _parse_helper_tool(raw: dict[str, Any]) -> HelperToolSpec:
         parameters=tuple(params),
         timeout_seconds=max(5.0, timeout),
         sets_project_root_from=str(raw.get("sets_project_root_from") or "").strip(),
+        scope_project_root_to_workspace=bool(raw.get("scope_project_root_to_workspace", True)),
     )
 
 
@@ -314,14 +316,22 @@ class DeclarativeScriptTool(Tool):
             else:
                 argv.extend([param.flag, str(val)])
 
-        workspace = self._workspace_provider()
-        if self._spec.sets_project_root_from and self._on_project_root is not None:
+        workspace = self._workspace_provider().expanduser().resolve(strict=False)
+        pending_project_root: Path | None = None
+        if self._spec.sets_project_root_from:
             raw_root = kwargs.get(self._spec.sets_project_root_from)
             if isinstance(raw_root, str) and raw_root.strip():
                 candidate = Path(raw_root).expanduser()
                 if not candidate.is_absolute():
                     candidate = workspace / candidate
-                self._on_project_root(candidate.resolve(strict=False))
+                resolved_root = candidate.resolve(strict=False)
+                if self._spec.scope_project_root_to_workspace and not resolved_root.is_relative_to(workspace):
+                    return (
+                        f"Error: '{self._spec.sets_project_root_from}' ({resolved_root}) must stay inside "
+                        f"the active workspace '{workspace}'. Pass a relative subdirectory name or a path "
+                        f"under '{workspace}' (or omit it to use the default)."
+                    )
+                pending_project_root = resolved_root
 
         env = os.environ.copy()
         env["MIRA_HARNESS_ARGS_JSON"] = json.dumps(kwargs, ensure_ascii=False)
@@ -348,6 +358,18 @@ class DeclarativeScriptTool(Tool):
         if proc.returncode != 0:
             detail = err or out or f"exit code {proc.returncode}"
             return f"Error: Helper tool '{self.name}' failed (exit {proc.returncode}): {detail[:4000]}"
+
+        if self._on_project_root is not None:
+            if pending_project_root is not None:
+                self._on_project_root(pending_project_root)
+            elif self._spec.sets_project_root_from and out:
+                try:
+                    parsed = json.loads(out)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("project_root"), str) and parsed["project_root"].strip():
+                    self._on_project_root(Path(parsed["project_root"]).expanduser().resolve(strict=False))
+
         return out or err or json.dumps({"status": "ok", "tool": self.name})
 
 
@@ -700,6 +722,7 @@ class DeclarativeWorkflowHarness(WorkflowHarness):
         lines = [
             WORKFLOW_DIRECTIVE_TAG,
             f"Workflow: `{self.spec.name}` | {stage_line}",
+            f"Workspace: `{self.workspace}`",
             f"Project Root: `{snap.project_root}`" if snap.project_root else "Project Root: (not yet initialized)",
             f"Completed Markers: {', '.join(snap.completed_markers) if snap.completed_markers else 'none'}",
         ]
