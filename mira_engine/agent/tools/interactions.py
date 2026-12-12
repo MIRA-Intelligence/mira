@@ -87,7 +87,10 @@ def _normalize_questions(raw: Any) -> list[dict[str, Any]]:
         if header:
             normalized["header"] = header
         if "default" in item and item["default"] is not None:
-            normalized["default"] = item["default"]
+            default = item["default"]
+            if kind == "multi" and isinstance(default, str):
+                default = [default]
+            normalized["default"] = default
         questions.append(normalized)
     return questions
 
@@ -156,7 +159,9 @@ class AskUserTool(Tool):
             "Ask exactly one question and wait for the user's answer in the UI. "
             "Use it only when the answer materially changes what you do next. Ask one "
             "short question at a time with natural-language wording and options that are "
-            "understandable without seeing the underlying API. After the answer, ask a "
+            "understandable without seeing the underlying API. Use kind='multi' when more "
+            "than one option can apply, such as selecting which parameters to change or "
+            "which organs to include. After the answer, ask a "
             "follow-up only if the next choice still depends on it; never batch unrelated "
             "questions. Do not use it for facts you can find yourself. The user may always "
             "type a custom answer, so keep an escape hatch. Use this for open-ended "
@@ -193,7 +198,11 @@ class AskUserTool(Tool):
                             "kind": {
                                 "type": "string",
                                 "enum": ["single", "multi", "text"],
-                                "description": "single choice, multiple choice, or free text.",
+                                "description": (
+                                    "single choice, multiple choice, or free text. Use "
+                                    "'multi' when the user may select more than one option; "
+                                    "the answer is then an array."
+                                ),
                             },
                             "options": {
                                 "type": "array",

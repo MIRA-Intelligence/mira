@@ -90,6 +90,41 @@ async def test_ask_user_normalizes_strings_and_custom_answers() -> None:
     assert result["answers"]["q1"] == "custom note"
 
 
+async def test_ask_user_normalizes_multi_default_to_a_list() -> None:
+    sent = []
+
+    async def send(message) -> None:
+        sent.append(message)
+
+    tool = AskUserTool(send_callback=send)
+    tool.set_context("ui", "session-1")
+    task = asyncio.create_task(
+        tool.execute(
+            questions=[
+                {
+                    "id": "organs",
+                    "question": "Which organs?",
+                    "kind": "multi",
+                    "options": [
+                        {"label": "Liver", "value": "liver"},
+                        {"label": "Spleen", "value": "spleen"},
+                    ],
+                    "default": "liver",
+                }
+            ]
+        )
+    )
+    frame = await _wait_for_frame(sent)
+    assert frame["questions"][0]["kind"] == "multi"
+    assert frame["questions"][0]["default"] == ["liver"]
+    INTERACTIONS.resolve(
+        frame["interaction_id"], {"answers": {"organs": ["liver", "spleen"]}}
+    )
+
+    result = json.loads(await task)
+    assert result["answers"]["organs"] == ["liver", "spleen"]
+
+
 async def test_ask_user_rejects_batched_questions() -> None:
     sent = []
 
