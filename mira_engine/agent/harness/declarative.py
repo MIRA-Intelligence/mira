@@ -496,6 +496,7 @@ class DeclarativeWorkflowHarness(WorkflowHarness):
             "workflow_root": str(self.spec.workflow_root),
             "skill_root": str(self.spec.workflow_root),
             "project_python": self._project_python(),
+            "runtime_python": sys.executable,
         }
 
     def _is_exempt_exec(self, command: str) -> bool:
