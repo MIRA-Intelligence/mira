@@ -20,7 +20,7 @@ import re
 import time
 import uuid
 import weakref
-from contextlib import AsyncExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
@@ -121,6 +121,37 @@ _turn_stop_reason: ContextVar[str] = ContextVar("mira_turn_stop_reason", default
 # The UI error code (utils/runtime.py) of a model refusal that ended the turn,
 # e.g. "credits_exhausted" for Mira AI, so the client can offer the fix.
 _turn_error_code: ContextVar[str | None] = ContextVar("mira_turn_error_code", default=None)
+_turn_harness_hook: ContextVar[AgentHook | None] = ContextVar("mira_turn_harness_hook", default=None)
+_turn_harness_state_provider: ContextVar[Callable[[], dict[str, Any] | None] | None] = ContextVar(
+    "mira_turn_harness_state_provider", default=None
+)
+_turn_on_tool_result: ContextVar[Callable[[str, dict[str, Any], str], Awaitable[None]] | None] = ContextVar(
+    "mira_turn_on_tool_result", default=None
+)
+_turn_harness_completion_guard: ContextVar[Callable[[str | None], Awaitable[str | None]] | None] = ContextVar(
+    "mira_turn_harness_completion_guard", default=None
+)
+
+
+@contextmanager
+def _harness_run_scope(
+    *,
+    turn_hook: AgentHook | None = None,
+    harness_state_provider: Callable[[], dict[str, Any] | None] | None = None,
+    on_tool_result: Callable[[str, dict[str, Any], str], Awaitable[None]] | None = None,
+    harness_completion_guard: Callable[[str | None], Awaitable[str | None]] | None = None,
+):
+    t1 = _turn_harness_hook.set(turn_hook)
+    t2 = _turn_harness_state_provider.set(harness_state_provider)
+    t3 = _turn_on_tool_result.set(on_tool_result)
+    t4 = _turn_harness_completion_guard.set(harness_completion_guard)
+    try:
+        yield
+    finally:
+        _turn_harness_completion_guard.reset(t4)
+        _turn_on_tool_result.reset(t3)
+        _turn_harness_state_provider.reset(t2)
+        _turn_harness_hook.reset(t1)
 
 
 # reconfigure_runtime: leave this setting as it is.
@@ -1001,7 +1032,7 @@ class BaseAgentLoop:
     })
     _PLAN_EVENT_ONLY_TOOLS = frozenset({"set_plan"})
 
-    def _scope_turn_tools(self, meta: dict[str, Any]) -> None:
+    def _scope_turn_tools(self, meta: dict[str, Any], *, profile: str | None = None) -> None:
         """Hide tools this turn cannot use; a ModuleRun scopes its own tools."""
         if meta.get("workflow_run_id"):
             hidden: set[str] = set()
@@ -1015,6 +1046,10 @@ class BaseAgentLoop:
 
             hidden |= MESH_TOOL_NAMES
         self.tools.hide_for_turn(hidden)
+        effective_profile = (profile if profile is not None else meta.get("agent_profile")) or ""
+        spawn_tool = self.tools.get("spawn")
+        if spawn_tool is not None and hasattr(spawn_tool, "set_team_mode"):
+            spawn_tool.set_team_mode(str(effective_profile).strip().lower() == "team")
 
     def _set_tool_context(
         self,
@@ -1194,6 +1229,14 @@ class BaseAgentLoop:
                 path = args.get("path")
                 if isinstance(path, str) and path:
                     return f"read {path}"
+            if tc.name == "spawn":
+                label = args.get("label") or args.get("task")
+                role = args.get("role")
+                if isinstance(label, str) and label.strip():
+                    short = f"{label[:40]}…" if len(label) > 40 else label
+                    if isinstance(role, str) and role.strip():
+                        return f'spawn("{short}", role="{role.strip()}")'
+                    return f'spawn("{short}")'
             val = next(iter(args.values()), None)
             if not isinstance(val, str):
                 return tc.name
@@ -1337,7 +1380,14 @@ class BaseAgentLoop:
         active_provider: LLMProvider | None = None
         active_route = None
         loop_tokens_used = 0
-        hook = getattr(self, "_hook", None)
+        base_hook = getattr(self, "_hook", None)
+        turn_hook = _turn_harness_hook.get()
+        harness_state_provider = _turn_harness_state_provider.get()
+        on_tool_result = _turn_on_tool_result.get()
+        if base_hook and turn_hook:
+            hook: AgentHook | None = CompositeHook([base_hook, turn_hook])
+        else:
+            hook = turn_hook or base_hook
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
         _turn_error_code.set(None)
@@ -1558,6 +1608,9 @@ class BaseAgentLoop:
                         loaded_event = skill_read_details(tool_call.name, tool_call.arguments, result)
                         if loaded_event:
                             await audit_hook(loaded_event)
+                    if on_tool_result is not None:
+                        tool_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+                        await on_tool_result(tool_call.name, tool_args, str(result or ""))
                     hook_ctx.tool_results.append(result)
                     hook_ctx.tool_events.append(
                         {"name": tool_call.name, "status": "ok", "detail": str(result)}
@@ -1581,6 +1634,19 @@ class BaseAgentLoop:
                     logger.error("LLM returned an error (response content omitted)")
                     emit_event("provider.failed", level="ERROR", reason="error_finish_reason")
                     final_content = clean or "Sorry, I encountered an error calling the AI model."
+                    err_code = llm_error_code(response.error_code)
+                    is_rate_limited = err_code == "rate_limit" or (
+                        isinstance(final_content, str)
+                        and ("429" in final_content or "rate limit" in final_content.lower())
+                    )
+                    if is_rate_limited:
+                        from mira_engine.agent.harness.guards import format_rate_limit_checkpoint
+
+                        final_content = format_rate_limit_checkpoint(
+                            error_text=final_content,
+                            harness_state=harness_state_provider() if harness_state_provider else None,
+                            workspace=self.workspace,
+                        )
                     # Save a neutral placeholder so the session doesn't end
                     # with an orphaned user message (consecutive users cause
                     # permanent 400 loops with strict providers like Anthropic).
@@ -1588,7 +1654,7 @@ class BaseAgentLoop:
                         messages, "(error — see previous log)"
                     )
                     set_turn_stop_reason(TURN_ERROR)
-                    _turn_error_code.set(llm_error_code(response.error_code))
+                    _turn_error_code.set(err_code)
                     hook_ctx.final_content = final_content
                     hook_ctx.stop_reason = "error"
                     if hook:
@@ -1603,8 +1669,14 @@ class BaseAgentLoop:
                 )
                 if hook:
                     clean = hook.finalize_content(hook_ctx, clean)
-                if completion_guard is not None and iteration < self.max_iterations:
-                    continuation = await completion_guard(clean)
+                if iteration < self.max_iterations:
+                    continuation = None
+                    if completion_guard is not None:
+                        continuation = await completion_guard(clean)
+                    if continuation is None:
+                        h_guard = _turn_harness_completion_guard.get()
+                        if h_guard is not None:
+                            continuation = await h_guard(clean)
                     if continuation:
                         messages.append(
                             {
@@ -2262,14 +2334,14 @@ class BaseAgentLoop:
             else None,
             chat_dir=chat_dir,
         )
-        self._scope_turn_tools(meta)
+        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        self._scope_turn_tools(meta, profile=profile)
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()
 
         await project_consolidator.maybe_consolidate_by_tokens(session)
         history = session.get_history(max_messages=self.memory_window)
-        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
         model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),
@@ -2366,6 +2438,103 @@ class BaseAgentLoop:
             await self._audit_turn_skills(
                 audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
             )
+        from mira_engine.agent.harness.base import (
+            SubagentCompletionEvent,
+            WorkflowHarness,
+            WorkflowHarnessHook,
+        )
+        from mira_engine.agent.harness.declarative import (
+            load_workflow_harness,
+            restore_workflow_harness,
+        )
+        from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
+        from mira_engine.agent.tools.skill import skill_loaded_scope
+
+        harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
+        active_harness: list[WorkflowHarness | None] = [None]
+        registered_extra_tools: list[str] = []
+
+        def _unregister_harness_tools() -> None:
+            while registered_extra_tools:
+                self.tools.unregister(registered_extra_tools.pop())
+
+        def _register_harness_tools(h: WorkflowHarness) -> None:
+            _unregister_harness_tools()
+            for extra_tool in h.extra_tools():
+                if not self.tools.has(extra_tool.name):
+                    self.tools.register(extra_tool)
+                    registered_extra_tools.append(extra_tool.name)
+
+        # Restore persisted workflow harness for seamless multi-turn / 429 resume.
+        if isinstance(session.metadata, dict) and isinstance(session.metadata.get("_active_harness"), dict):
+            restored = restore_workflow_harness(
+                session.metadata["_active_harness"],
+                workspace=harness_workspace,
+            )
+            if restored is not None and not restored.status_snapshot().is_complete:
+                active_harness[0] = restored
+                _register_harness_tools(restored)
+
+        # Also activate immediately if a selected skill directory contains harness.yaml.
+        if active_harness[0] is None and selected_skills:
+            for sk_name in selected_skills:
+                sk_meta = next((s for s in ctx.skills.list_skills(filter_unavailable=False) if s["name"] == sk_name), None)
+                if sk_meta and sk_meta.get("path"):
+                    loaded = load_workflow_harness(
+                        Path(sk_meta["path"]).parent,
+                        workspace=harness_workspace,
+                        fallback_name=sk_name,
+                    )
+                    if loaded is not None:
+                        active_harness[0] = loaded
+                        _register_harness_tools(loaded)
+                        break
+
+        def _on_skill_loaded(skill_name: str, skill_dir: Path) -> None:
+            loaded = load_workflow_harness(
+                skill_dir,
+                workspace=harness_workspace,
+                fallback_name=skill_name,
+            )
+            if loaded is None:
+                return
+            if active_harness[0] is not None and active_harness[0].name == loaded.name:
+                return
+            active_harness[0] = loaded
+            _register_harness_tools(loaded)
+
+        global_guard = GlobalAntiDriftGuard(
+            has_read_file=self.tools.has("read_file"),
+            has_bg_tool=self.tools.has("bg"),
+            workspace=harness_workspace,
+        )
+
+        async def _turn_execution_guard(tool_name: str, params: dict[str, Any]) -> str | None:
+            blocked = await global_guard(tool_name, params)
+            if blocked is not None:
+                return blocked
+            h = active_harness[0]
+            if h is not None:
+                return await h.execution_guard(tool_name, params)
+            return None
+
+        async def _turn_on_tool_result(tool_name: str, params: dict[str, Any], result: str) -> None:
+            h = active_harness[0]
+            if h is not None:
+                await h.on_tool_result(tool_name, params, result)
+
+        async def _turn_harness_completion(final_text: str | None) -> str | None:
+            h = active_harness[0]
+            if h is not None:
+                return await h.completion_guard(final_text)
+            return None
+
+        class _DynamicHarnessHook(AgentHook):
+            async def before_iteration(self, context: AgentHookContext) -> None:
+                h = active_harness[0]
+                if h is not None:
+                    await WorkflowHarnessHook(h).before_iteration(context)
+
         run_kwargs: dict[str, Any] = {
             "model_runtime": model_runtime,
             "on_progress": progress_cb,
@@ -2378,8 +2547,55 @@ class BaseAgentLoop:
             run_kwargs["on_stream"] = on_stream
         if on_stream_end is not None:
             run_kwargs["on_stream_end"] = on_stream_end
+
+        async def _on_subagent_finished(record: Any) -> None:
+            h = active_harness[0]
+            if h is None:
+                return
+            await h.on_subagent_finished(
+                SubagentCompletionEvent(
+                    task_id=str(getattr(record, "task_id", "")),
+                    label=str(getattr(record, "label", "")),
+                    role=getattr(record, "role", None),
+                    status=str(getattr(record, "status", "error")),
+                    result=str(getattr(record, "result", "") or ""),
+                    started_at=float(getattr(record, "started_at", time.time())),
+                    finished_at=float(getattr(record, "finished_at", None) or time.time()),
+                )
+            )
+
+        subagent_mgr = getattr(self, "subagents", None)
+        completion_ctx = (
+            subagent_mgr.completion_scope(_on_subagent_finished)
+            if subagent_mgr is not None and hasattr(subagent_mgr, "completion_scope")
+            else nullcontext()
+        )
         await self._emit_activity_ping(progress_cb)
-        final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        try:
+            with (
+                skill_loaded_scope(_on_skill_loaded),
+                self.tools.with_execution_guard(_turn_execution_guard),
+                completion_ctx,
+                _harness_run_scope(
+                    turn_hook=_DynamicHarnessHook(),
+                    harness_state_provider=lambda: (
+                        active_harness[0].to_metadata() if active_harness[0] is not None else None
+                    ),
+                    on_tool_result=_turn_on_tool_result,
+                    harness_completion_guard=_turn_harness_completion,
+                ),
+            ):
+                final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        finally:
+            _unregister_harness_tools()
+
+        if isinstance(session.metadata, dict):
+            h = active_harness[0]
+            if h is not None:
+                if h.should_clear_on_turn_end(final_content):
+                    session.metadata.pop("_active_harness", None)
+                else:
+                    session.metadata["_active_harness"] = h.to_metadata()
 
         if final_content is None:
             final_content = "I've completed processing but have no response to give."
