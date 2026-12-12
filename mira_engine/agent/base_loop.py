@@ -20,7 +20,7 @@ import re
 import time
 import uuid
 import weakref
-from contextlib import AsyncExitStack, nullcontext, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
@@ -121,6 +121,37 @@ _turn_stop_reason: ContextVar[str] = ContextVar("mira_turn_stop_reason", default
 # The UI error code (utils/runtime.py) of a model refusal that ended the turn,
 # e.g. "credits_exhausted" for Mira AI, so the client can offer the fix.
 _turn_error_code: ContextVar[str | None] = ContextVar("mira_turn_error_code", default=None)
+_turn_harness_hook: ContextVar[AgentHook | None] = ContextVar("mira_turn_harness_hook", default=None)
+_turn_harness_state_provider: ContextVar[Callable[[], dict[str, Any] | None] | None] = ContextVar(
+    "mira_turn_harness_state_provider", default=None
+)
+_turn_on_tool_result: ContextVar[Callable[[str, dict[str, Any], str], Awaitable[None]] | None] = ContextVar(
+    "mira_turn_on_tool_result", default=None
+)
+_turn_harness_completion_guard: ContextVar[Callable[[str | None], Awaitable[str | None]] | None] = ContextVar(
+    "mira_turn_harness_completion_guard", default=None
+)
+
+
+@contextmanager
+def _harness_run_scope(
+    *,
+    turn_hook: AgentHook | None = None,
+    harness_state_provider: Callable[[], dict[str, Any] | None] | None = None,
+    on_tool_result: Callable[[str, dict[str, Any], str], Awaitable[None]] | None = None,
+    harness_completion_guard: Callable[[str | None], Awaitable[str | None]] | None = None,
+):
+    t1 = _turn_harness_hook.set(turn_hook)
+    t2 = _turn_harness_state_provider.set(harness_state_provider)
+    t3 = _turn_on_tool_result.set(on_tool_result)
+    t4 = _turn_harness_completion_guard.set(harness_completion_guard)
+    try:
+        yield
+    finally:
+        _turn_harness_completion_guard.reset(t4)
+        _turn_on_tool_result.reset(t3)
+        _turn_harness_state_provider.reset(t2)
+        _turn_harness_hook.reset(t1)
 
 
 # reconfigure_runtime: leave this setting as it is.
@@ -1340,9 +1371,6 @@ class BaseAgentLoop:
         audit_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         completion_guard: Callable[[str | None], Awaitable[str | None]] | None = None,
         turn_stop_guard: Callable[[], Awaitable[str | None]] | None = None,
-        turn_hook: AgentHook | None = None,
-        harness_state_provider: Callable[[], dict[str, Any] | None] | None = None,
-        on_tool_result: Callable[[str, dict[str, Any], str], Awaitable[None]] | None = None,
     ) -> tuple[str | None, list[str], list[dict]]:
         """Run the agent iteration loop. Returns (final_content, tools_used, messages)."""
         messages = initial_messages
@@ -1353,6 +1381,9 @@ class BaseAgentLoop:
         active_route = None
         loop_tokens_used = 0
         base_hook = getattr(self, "_hook", None)
+        turn_hook = _turn_harness_hook.get()
+        harness_state_provider = _turn_harness_state_provider.get()
+        on_tool_result = _turn_on_tool_result.get()
         if base_hook and turn_hook:
             hook: AgentHook | None = CompositeHook([base_hook, turn_hook])
         else:
@@ -1638,8 +1669,14 @@ class BaseAgentLoop:
                 )
                 if hook:
                     clean = hook.finalize_content(hook_ctx, clean)
-                if completion_guard is not None and iteration < self.max_iterations:
-                    continuation = await completion_guard(clean)
+                if iteration < self.max_iterations:
+                    continuation = None
+                    if completion_guard is not None:
+                        continuation = await completion_guard(clean)
+                    if continuation is None:
+                        h_guard = _turn_harness_completion_guard.get()
+                        if h_guard is not None:
+                            continuation = await h_guard(clean)
                     if continuation:
                         messages.append(
                             {
@@ -2486,11 +2523,7 @@ class BaseAgentLoop:
             if h is not None:
                 await h.on_tool_result(tool_name, params, result)
 
-        async def _turn_completion_guard(final_text: str | None) -> str | None:
-            if completion_guard is not None:
-                outer = await completion_guard(final_text)
-                if outer is not None:
-                    return outer
+        async def _turn_harness_completion(final_text: str | None) -> str | None:
             h = active_harness[0]
             if h is not None:
                 return await h.completion_guard(final_text)
@@ -2506,10 +2539,7 @@ class BaseAgentLoop:
             "model_runtime": model_runtime,
             "on_progress": progress_cb,
             "audit_hook": audit_cb,
-            "completion_guard": _turn_completion_guard,
-            "turn_hook": _DynamicHarnessHook(),
-            "harness_state_provider": lambda: active_harness[0].to_metadata() if active_harness[0] is not None else None,
-            "on_tool_result": _turn_on_tool_result,
+            "completion_guard": completion_guard,
         }
         if turn_stop_guard is not None:
             run_kwargs["turn_stop_guard"] = turn_stop_guard
@@ -2546,6 +2576,14 @@ class BaseAgentLoop:
                 skill_loaded_scope(_on_skill_loaded),
                 self.tools.with_execution_guard(_turn_execution_guard),
                 completion_ctx,
+                _harness_run_scope(
+                    turn_hook=_DynamicHarnessHook(),
+                    harness_state_provider=lambda: (
+                        active_harness[0].to_metadata() if active_harness[0] is not None else None
+                    ),
+                    on_tool_result=_turn_on_tool_result,
+                    harness_completion_guard=_turn_harness_completion,
+                ),
             ):
                 final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
         finally:
