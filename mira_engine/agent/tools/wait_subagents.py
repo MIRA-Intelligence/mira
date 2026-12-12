@@ -1,7 +1,9 @@
 """Tool that blocks until spawned subagents finish."""
 
 import json
+import re
 from contextvars import ContextVar
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mira_engine.agent.tools.base import UNSET, Tool, turn_value
@@ -11,6 +13,50 @@ if TYPE_CHECKING:
 
 DEFAULT_TIMEOUT_S = 1800
 MAX_TIMEOUT_S = 4 * 3600
+MAX_INLINE_RESULT_CHARS = 4_000
+_HEAD_CHARS = 2_400
+_TAIL_CHARS = 1_400
+
+
+def _compact_subagent_record(
+    record: dict[str, Any],
+    *,
+    workspace: Path | None,
+    max_chars: int = MAX_INLINE_RESULT_CHARS,
+) -> dict[str, Any]:
+    """Keep coordinator context compact by capping oversized inline subagent results.
+
+    When a subagent's report exceeds ``max_chars``, persist the full output under
+    ``<workspace>/.mira/subagent-results/<id>.txt`` and return head + tail + file path.
+    """
+    item = dict(record)
+    raw = item.get("result")
+    if not isinstance(raw, str) or len(raw) <= max_chars:
+        return item
+
+    full_path: Path | None = None
+    if workspace is not None:
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(item.get("id") or "subagent")).strip("_") or "subagent"
+        out_dir = workspace / ".mira" / "subagent-results"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            full_path = out_dir / f"{safe_id}.txt"
+            full_path.write_text(raw, encoding="utf-8")
+        except OSError:
+            full_path = None
+
+    omitted = len(raw) - (_HEAD_CHARS + _TAIL_CHARS)
+    note = (
+        f"\n\n[... {omitted} chars omitted; full subagent output saved to {full_path} — use read_file if needed ...]\n\n"
+        if full_path is not None
+        else f"\n\n[... {omitted} chars omitted ...]\n\n"
+    )
+    item["result"] = raw[:_HEAD_CHARS] + note + raw[-_TAIL_CHARS:]
+    item["result_truncated"] = True
+    item["full_result_chars"] = len(raw)
+    if full_path is not None:
+        item["full_result_path"] = str(full_path)
+    return item
 
 
 class WaitSubagentsTool(Tool):
@@ -40,7 +86,8 @@ class WaitSubagentsTool(Tool):
         return (
             "Wait until subagents started with spawn finish, then return each one's id, "
             "label, role, status (ok, error, stopped, cancelled, or running if the wait "
-            "timed out), start and finish times, and full result. Use it as a barrier "
+            "timed out), start and finish times, and result summary (oversized results "
+            "are persisted to disk with full_result_path). Use it as a barrier "
             "between phases: spawn several subagents in parallel, then wait for all of "
             "them before the next step. Results returned here are not reported again. "
             "Omit ids to wait for every subagent of this conversation not yet collected."
@@ -80,4 +127,6 @@ class WaitSubagentsTool(Tool):
         )
         if not results:
             return "No subagents to wait for in this conversation."
-        return json.dumps({"subagents": results}, ensure_ascii=False, indent=2)
+        workspace = getattr(self._manager, "workspace", None)
+        compacted = [_compact_subagent_record(r, workspace=workspace) for r in results]
+        return json.dumps({"subagents": compacted}, ensure_ascii=False, indent=2)

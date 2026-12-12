@@ -375,6 +375,9 @@ class BaseAgentLoop:
         self._project_contexts: dict[str, ContextBuilder] = {}
         self._project_consolidators: dict[str, Consolidator] = {}
         self.tools = ToolRegistry()
+        # Shared registry for `exec(background=true)` jobs (used by both the
+        # main loop and spawned/consulted subagents; drained on shutdown).
+        self._bg_registry = BackgroundJobRegistry()
         self.subagents = SubagentManager(
             provider=provider,
             workspace=workspace,
@@ -392,6 +395,7 @@ class BaseAgentLoop:
             model_candidates=self.model_candidates,
             role_provider_factory=role_provider_factory,
             max_iterations=self.max_iterations,
+            background_registry=self._bg_registry,
         )
         self.subagents.shared_tools = self.tools
         self._session_model_runtimes: dict[str, RoutedProviderManager] = {}
@@ -416,10 +420,6 @@ class BaseAgentLoop:
         # Runtime swap saved while a turn held the lock or streamed; applied once drained.
         self._pending_runtime_swap: Callable[[], Awaitable[None]] | None = None
         self._runtime_swap_task: asyncio.Task[None] | None = None
-        # Shared registry for `exec(background=true)` jobs. Lives for the whole
-        # loop lifetime so the agent can monitor jobs across many iterations,
-        # and is drained on shutdown so we don't leak processes.
-        self._bg_registry = BackgroundJobRegistry()
         self._register_default_tools()
         self._command_router = CommandRouter()
         from mira_engine.command.builtin import register_builtin_commands
@@ -1361,6 +1361,45 @@ class BaseAgentLoop:
             self._session_model_runtimes[session_key] = runtime
         return runtime
 
+    _MID_TURN_TOOL_COMPACT_TRIGGER = 10
+    _MID_TURN_KEEP_RECENT_TOOLS = 6
+    _MID_TURN_STALE_TOOL_MAX_CHARS = 1_500
+    _MID_TURN_STALE_TOOL_HEAD = 700
+    _MID_TURN_STALE_TOOL_TAIL = 500
+
+    @classmethod
+    def _compact_stale_tool_results(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Compact oversized tool results from earlier steps of a long turn.
+
+        Prevents single-turn coordinator context from ballooning to hundreds of
+        kilobytes across multi-stage workflows, while keeping the most recent
+        tool outputs and loaded ``skill`` instructions completely intact.
+        """
+        tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if len(tool_indices) <= cls._MID_TURN_TOOL_COMPACT_TRIGGER:
+            return messages
+        keep_recent = set(tool_indices[-cls._MID_TURN_KEEP_RECENT_TOOLS:])
+        compacted: list[dict[str, Any]] | None = None
+        for idx in tool_indices:
+            if idx in keep_recent:
+                continue
+            msg = messages[idx]
+            if msg.get("name") == SKILL_TOOL_NAME:
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or len(content) <= cls._MID_TURN_STALE_TOOL_MAX_CHARS:
+                continue
+            if compacted is None:
+                compacted = list(messages)
+            omitted = len(content) - (cls._MID_TURN_STALE_TOOL_HEAD + cls._MID_TURN_STALE_TOOL_TAIL)
+            new_content = (
+                content[: cls._MID_TURN_STALE_TOOL_HEAD]
+                + f"\n\n[... compacted {omitted} chars from earlier step in this turn ...]\n\n"
+                + content[-cls._MID_TURN_STALE_TOOL_TAIL :]
+            )
+            compacted[idx] = {**msg, "content": new_content}
+        return compacted if compacted is not None else messages
+
     async def _run_agent_loop(
         self,
         initial_messages: list[dict],
@@ -1429,12 +1468,13 @@ class BaseAgentLoop:
             use_routed_runtime = model_runtime is not None and (
                 self.provider_factory is not None or self.role_provider_factory is not None
             )
+            request_messages = self._compact_stale_tool_results(messages)
             if not use_routed_runtime:
                 if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response = await self.provider.chat_stream_with_retry(
                         model=self.model,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
@@ -1453,7 +1493,7 @@ class BaseAgentLoop:
                 else:
                     response = await self.provider.chat_with_retry(
                         model=self.model,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
@@ -1462,12 +1502,12 @@ class BaseAgentLoop:
             else:
                 assert model_runtime is not None
                 if active_provider is None or active_route is None:
-                    active_provider, active_route = await model_runtime.resolve(messages, iteration)
+                    active_provider, active_route = await model_runtime.resolve(request_messages, iteration)
                 if on_stream is not None:
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response, active_route = await model_runtime.chat_stream_with_retry(
                         active_route,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
@@ -1486,7 +1526,7 @@ class BaseAgentLoop:
                 else:
                     response, active_route = await model_runtime.chat(
                         active_route,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,

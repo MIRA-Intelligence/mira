@@ -600,23 +600,29 @@ class SessionManager:
         metadata: dict[str, Any] | None = None,
         timestamp: str | None = None,
     ) -> None:
-        """Append one UI-visible event into the unified session event log."""
-        if key not in self._cache:
-            # Fast path: the log already exists on disk and nothing in this
-            # manager holds it in memory. Append the single event instead of
-            # parsing the whole (multi-MB) file just to write one line; the
-            # loader tolerates UI events after the last metadata record.
-            path = self._get_session_path(key)
-            if path.is_file():
-                event = {
-                    "role": role,
-                    "content": content,
-                    "type": msg_type,
-                    "timestamp": timestamp or datetime.now().isoformat(),
-                    "metadata": metadata or {},
-                }
-                self._append_event(path, self._ui_event(key, event))
-                return
+        """Append one UI-visible event into the unified session event log.
+
+        When the session file already exists on disk, append ONLY the single
+        ``ui_event`` record without emitting a ``metadata`` snapshot — other
+        ``SessionManager`` instances (e.g. ``BaseAgentLoop.sessions``) may have
+        updated session metadata on disk since this manager last cached ``key``.
+        """
+        path = self._get_session_path(key)
+        event = {
+            "role": role,
+            "content": content,
+            "type": msg_type,
+            "timestamp": timestamp or datetime.now().isoformat(),
+            "metadata": metadata or {},
+        }
+        if path.is_file():
+            self._append_event(path, self._ui_event(key, event))
+            cached = self._cache.get(key)
+            if cached is not None:
+                cached.ui_events.append(event)
+                cached._persisted_ui_events = len(cached.ui_events)
+                cached.updated_at = datetime.now()
+            return
         session = self.get_or_create(key)
         session.add_ui_event(
             role=role,
