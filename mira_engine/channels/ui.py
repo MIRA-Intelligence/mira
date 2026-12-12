@@ -2796,7 +2796,7 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
-                    if loop_mode == "normal" and agent_profile == "team":
+                    if agent_profile == "team":
                         metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True
