@@ -308,3 +308,49 @@ async def test_supervisor_fallback_preserves_role_provider(tmp_path):
     assert response.content == "Fallback succeeded"
     assert [c["model"] for c in supervisor.calls] == ["test/primary", "test/backup"]
     assert not main.calls
+
+
+async def test_team_module_run_emits_supervisor_and_consult_critic_bubbles(tmp_path):
+    supervisor = Provider([
+        call("consult", role="critic", task="Audit the ablation design"),
+        complete(),
+    ])
+    critic = Provider([LLMResponse(content="Critic verdict: stratify by scanner vendor.")])
+
+    def factory(role):
+        return (supervisor if role == "supervisor" else critic), f"test/{role}", (f"test/{role}",)
+
+    loop, service = await run_native(tmp_path, supervisor, factory, profile="team")
+    assert service.repository.list_runs()[0].status == "completed"
+    assert len(critic.calls) == 1
+
+    # Critic's consult reply was published to the bus as a visible team group-chat bubble.
+    emitted = []
+    while not loop.bus.outbound.empty():
+        emitted.append(loop.bus.outbound.get_nowait())
+    critic_bubbles = [
+        e for e in emitted
+        if e.metadata.get("speaker") == "critic"
+        and e.metadata.get("message_kind") == "critique"
+        and e.metadata.get("team_group_chat") is True
+    ]
+    assert len(critic_bubbles) == 1
+    assert "stratify by scanner vendor" in critic_bubbles[0].content
+
+    # Both Critic's consult reply and Supervisor's response are persisted with speaker metadata.
+    run_id = service.repository.list_runs()[0].run_id
+    project_dir = service.repository.project_dir
+    from mira_engine.session.manager import SessionManager
+
+    reloaded = SessionManager(project_dir).get_or_create(f"ui:QA-team:run:{run_id}")
+    critic_msgs = [
+        m for m in reloaded.messages
+        if m.get("speaker") == "critic" and m.get("message_kind") == "critique"
+    ]
+    sup_msgs = [
+        m for m in reloaded.messages
+        if m.get("speaker") == "supervisor" and m.get("speaker_model") == "test/supervisor"
+    ]
+    assert len(critic_msgs) == 1
+    assert "stratify by scanner vendor" in critic_msgs[0]["content"]
+    assert len(sup_msgs) >= 1

@@ -530,7 +530,7 @@ class SubagentManager:
                 and final_result.strip()
             ):
                 try:
-                    await active_policy.on_role_output(role, run_model, final_result)
+                    await active_policy.on_role_output(role, model, final_result)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("on_role_output callback failed for subagent [{}]: {}", task_id, exc)
             await self._announce_result(

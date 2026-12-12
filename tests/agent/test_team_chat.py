@@ -481,3 +481,68 @@ async def test_ui_channel_separates_stream_buffers_by_stream_id(tmp_path: Path) 
         ("critic", "Cri note."),
     ]
 
+
+@pytest.mark.asyncio
+async def test_project_mode_team_chat_preserves_project_metadata_and_extra_system(tmp_path: Path) -> None:
+    sup = _ScriptedProvider(
+        [LLMResponse(content="Supervisor project proposal with detailed validation steps.")],
+        default_model="sup-model",
+    )
+    cri = _ScriptedProvider(
+        [LLMResponse(content="Critic project note: add an external cohort check.")],
+        default_model="critic-model",
+    )
+    stu = _ScriptedProvider([], default_model="student-model")
+    loop = _DummyLoop(
+        workspace=tmp_path,
+        role_providers={
+            "supervisor": (sup, "sup-model"),
+            "critic": (cri, "critic-model"),
+            "student": (stu, "student-model"),
+        },
+    )
+    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
+    sessions = SessionManager(tmp_path)
+    session = sessions.get_or_create("ui:PRJ-99")
+    msg = InboundMessage(
+        channel="ui",
+        sender_id="ui_user",
+        chat_id="PRJ-99",
+        content="Plan the cohort validation strategy.",
+        metadata={
+            "_wants_stream": False,
+            "loop_mode": "project",
+            "agent_profile": "team",
+            "team_group_chat": True,
+            "project_id": "PRJ-99",
+            "project_dir": str(tmp_path),
+            "workflow_run_id": "run-42",
+        },
+    )
+
+    await orch.handle_turn(
+        msg=msg,
+        session=session,
+        sessions_mgr=sessions,
+        session_key="ui:PRJ-99",
+        workspace=tmp_path,
+        extra_system="PROJECT_SPECIFIC_CONSTRAINT: keep patient-level splits strict.",
+    )
+
+    events = _drain_outbound(loop.bus)
+    assert any(
+        e.metadata.get("speaker") == "supervisor"
+        and e.metadata.get("loop_mode") == "project"
+        and e.metadata.get("project_id") == "PRJ-99"
+        and e.metadata.get("workflow_run_id") == "run-42"
+        for e in events
+    )
+    assert any(
+        e.metadata.get("speaker") == "critic"
+        and e.metadata.get("loop_mode") == "project"
+        and e.metadata.get("project_id") == "PRJ-99"
+        for e in events
+    )
+    assert "PROJECT_SPECIFIC_CONSTRAINT" in sup.calls[0][0]["content"]
+    assert "PROJECT_SPECIFIC_CONSTRAINT" in cri.calls[0][0]["content"]
+

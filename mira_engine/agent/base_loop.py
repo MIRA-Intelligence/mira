@@ -2287,7 +2287,7 @@ class BaseAgentLoop:
         )
         model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
         resolved_speaker_model = (
-            getattr(model_runtime, "active_model", None)
+            getattr(model_runtime, "_default_model", None)
             or getattr(model_runtime, "default_model", None)
             or self.model
         )
