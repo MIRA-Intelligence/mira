@@ -101,6 +101,15 @@ UNIFIED_SESSION_KEY = "unified:default"
 # most one of them: the next question must be decided after seeing the answer.
 _INTERACTIVE_TOOL_NAMES = frozenset({"ask_user", "present_mcp_form"})
 
+# A model can get stuck repeating the same tool call with the same result.
+# Escalate instead of stopping immediately: warn on the second identical
+# result, refuse to execute the third, and stop the turn on the fourth.
+# Requiring identical results (not just identical arguments) keeps legitimate
+# polling tools, whose result changes between calls, unaffected.
+_IDENTICAL_TOOL_RESULT_WARN_LIMIT = 2
+_IDENTICAL_TOOL_RESULT_BLOCK_LIMIT = 3
+_IDENTICAL_TOOL_RESULT_LIMIT = 4
+
 # Whether the last _run_agent_loop in this task ended on text the model streamed.
 # Synthesized endings (iteration limit, stop guards, errors) are never streamed,
 # so the dispatcher must still publish them or the client keeps waiting.
@@ -125,6 +134,37 @@ _KEEP: Any = object()
 def set_turn_stop_reason(reason: str) -> None:
     """Record why the turn running in this task ended (last writer wins)."""
     _turn_stop_reason.set(reason)
+
+
+def _tool_call_signature(tool_call: Any) -> str:
+    """Stable identity for a tool call, including canonicalised arguments."""
+    try:
+        arguments = json.dumps(
+            tool_call.arguments, ensure_ascii=False, sort_keys=True, default=str
+        )
+    except (TypeError, ValueError):
+        arguments = repr(tool_call.arguments)
+    return f"{tool_call.name}\0{arguments}"
+
+
+def _tool_call_preview(tool_call: Any, limit: int = 2000) -> str:
+    """Short argument preview for diagnostics without dumping huge payloads."""
+    try:
+        rendered = json.dumps(
+            tool_call.arguments, ensure_ascii=False, sort_keys=True, default=str
+        )
+    except (TypeError, ValueError):
+        rendered = repr(tool_call.arguments)
+    return rendered[:limit]
+
+
+def _tool_result_signature(result: Any) -> str:
+    """Stable identity for a tool result; truncated to keep the guard cheap."""
+    try:
+        rendered = json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        rendered = repr(result)
+    return rendered[:4000]
 
 
 class BaseAgentLoop:
@@ -1091,6 +1131,10 @@ class BaseAgentLoop:
         active_provider: LLMProvider | None = None
         active_route = None
         loop_tokens_used = 0
+        last_tool_signature: str | None = None
+        last_tool_result_signature: str | None = None
+        identical_tool_results = 0
+        tool_loop_detected = False
         hook = getattr(self, "_hook", None)
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
@@ -1278,6 +1322,20 @@ class BaseAgentLoop:
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
                     logger.info("Tool call: {} (arguments omitted)", tool_call.name)
+                    if tool_loop_detected:
+                        result = (
+                            "Error: this tool call was not executed because the turn "
+                            "is already stopping after repeated identical calls."
+                        )
+                        emit_event("tool.blocked", tool=tool_call.name, reason="tool_loop")
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                        hook_ctx.tool_results.append(result)
+                        hook_ctx.tool_events.append(
+                            {"name": tool_call.name, "status": "blocked", "detail": result}
+                        )
+                        continue
                     if tool_call.name in _INTERACTIVE_TOOL_NAMES and interactive_used is not None:
                         result = (
                             f"Error: '{tool_call.name}' was not executed because "
@@ -1294,6 +1352,47 @@ class BaseAgentLoop:
                             tool=tool_call.name,
                             reason="interactive_batch",
                         )
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                        hook_ctx.tool_results.append(result)
+                        hook_ctx.tool_events.append(
+                            {"name": tool_call.name, "status": "blocked", "detail": result}
+                        )
+                        continue
+                    tool_signature = _tool_call_signature(tool_call)
+                    if (
+                        tool_signature == last_tool_signature
+                        and identical_tool_results >= _IDENTICAL_TOOL_RESULT_BLOCK_LIMIT - 1
+                    ):
+                        identical_tool_results += 1
+                        hard_stop = identical_tool_results >= _IDENTICAL_TOOL_RESULT_LIMIT
+                        if hard_stop:
+                            tool_loop_detected = True
+                            result = (
+                                "[Tool loop guard: this fourth identical call was not "
+                                "executed because the turn is stopping after repeated "
+                                "identical results.]"
+                            )
+                        else:
+                            result = (
+                                "[Duplicate tool call blocked]\n"
+                                "This exact call already returned the same result twice "
+                                "in a row, so it was not executed a third time. Re-running "
+                                "it will not produce new information. Do not call it again "
+                                "with the same arguments; change the arguments, use a "
+                                "different tool, or ask the user what to do next."
+                            )
+                        logger.warning(
+                            "Tool loop guard: {} identical call #{} for {}: {}",
+                            "stopping before" if hard_stop else "blocked",
+                            identical_tool_results,
+                            tool_call.name,
+                            _tool_call_preview(tool_call),
+                        )
+                        emit_event("tool.blocked", tool=tool_call.name, reason="tool_loop")
+                        last_tool_signature = tool_signature
+                        last_tool_result_signature = _tool_result_signature(result)
                         messages = self.context.add_tool_result(
                             messages, tool_call.id, tool_call.name, result
                         )
@@ -1342,6 +1441,36 @@ class BaseAgentLoop:
                             ping_task.cancel()
                             with suppress(asyncio.CancelledError):
                                 await ping_task
+                    result_signature = _tool_result_signature(result)
+                    if (
+                        tool_signature == last_tool_signature
+                        and result_signature == last_tool_result_signature
+                    ):
+                        identical_tool_results += 1
+                    else:
+                        identical_tool_results = 1
+                    last_tool_signature = tool_signature
+                    last_tool_result_signature = result_signature
+                    if identical_tool_results == _IDENTICAL_TOOL_RESULT_WARN_LIMIT:
+                        result_text = result if isinstance(result, str) else str(result)
+                        result = (
+                            f"{result_text}\n\n[Duplicate call warning: this exact tool "
+                            "call returned the same result twice in a row. Re-running it "
+                            "is unlikely to produce new information. Change the arguments, "
+                            "use a different tool, or use the result above.]"
+                        )
+                    elif identical_tool_results >= _IDENTICAL_TOOL_RESULT_LIMIT:
+                        # Safety net: the pre-execution check normally blocks the third
+                        # and fourth identical calls before they run.
+                        tool_loop_detected = True
+                        result_text = result if isinstance(result, str) else str(result)
+                        result = (
+                            f"{result_text}\n\n[Tool loop guard: this exact tool call "
+                            f"returned the same result {identical_tool_results} times "
+                            "in a row. The turn will stop after this batch; use the "
+                            "result already available, choose a different action, or "
+                            "ask the user.]"
+                        )
                     messages = self.context.add_tool_result(
                         messages, tool_call.id, tool_call.name, result
                     )
@@ -1353,6 +1482,25 @@ class BaseAgentLoop:
                     hook_ctx.tool_events.append(
                         {"name": tool_call.name, "status": "ok", "detail": str(result)}
                     )
+                if tool_loop_detected:
+                    tool_loop_message = (
+                        "已停止本回合：检测到连续 "
+                        f"{_IDENTICAL_TOOL_RESULT_LIMIT} 次相同的工具调用"
+                        "（前两次返回完全相同）。"
+                        "重复调用已被逐级警告和阻止，但模型仍继续重复。"
+                        "上一次结果已经可用；请基于该结果继续，或直接询问用户下一步。 "
+                        "Stopped this turn after repeated identical tool calls; the first "
+                        "two returned exactly the same result. Use the last result or ask "
+                        "the user."
+                    )
+                    final_content = tool_loop_message
+                    messages = self.context.add_assistant_message(messages, tool_loop_message)
+                    set_turn_stop_reason(TURN_STOPPED)
+                    hook_ctx.final_content = tool_loop_message
+                    hook_ctx.stop_reason = "stopped"
+                    if hook:
+                        await hook.after_iteration(hook_ctx)
+                    break
                 # Finish the batch's tool-result protocol, but never ask the model
                 # to continue after a durable user-input/control boundary.
                 if turn_stop_guard is not None:
