@@ -6,12 +6,28 @@ so bundled scripts and references can be read from there.
 """
 
 import difflib
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from mira_engine.agent.skills import SKILL_TOOL_NAME, SkillsLoader
+from mira_engine.agent.skills import SKILL_BASE_DIR_PREFIX, SKILL_TOOL_NAME, SkillsLoader
 from mira_engine.agent.tools.base import UNSET, Tool, turn_value
+
+_on_skill_loaded: ContextVar[Callable[[str, Path], None] | None] = ContextVar(
+    "skill_tool_on_loaded",
+    default=None,
+)
+
+
+@contextmanager
+def skill_loaded_scope(callback: Callable[[str, Path], None] | None):
+    """Notify ``callback(skill_name, skill_dir)`` when ``SkillTool`` loads a skill."""
+    token = _on_skill_loaded.set(callback)
+    try:
+        yield
+    finally:
+        _on_skill_loaded.reset(token)
 
 
 class SkillTool(Tool):
@@ -86,4 +102,13 @@ class SkillTool(Tool):
             close = difflib.get_close_matches(name, names, n=5, cutoff=0.5)
             hint = f" Did you mean: {', '.join(close)}?" if close else ""
             return f"Error: unknown skill '{name}'.{hint}"
+        callback = _on_skill_loaded.get()
+        if callback is not None and content.startswith(SKILL_BASE_DIR_PREFIX):
+            first_line = content.split("\n", 1)[0]
+            raw_dir = first_line[len(SKILL_BASE_DIR_PREFIX):].strip()
+            if raw_dir:
+                try:
+                    callback(name, Path(raw_dir))
+                except Exception:
+                    pass
         return content

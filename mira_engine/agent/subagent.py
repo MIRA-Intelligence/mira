@@ -201,6 +201,9 @@ class SubagentManager:
         self._delegation_policy: ContextVar[DelegationPolicy | None] = ContextVar(
             f"delegation_policy_{id(self)}", default=None
         )
+        self._completion_listener: ContextVar[
+            Callable[[SubagentRecord], Awaitable[None]] | None
+        ] = ContextVar(f"subagent_completion_listener_{id(self)}", default=None)
         self._skill_audit: ContextVar[Any] = ContextVar(f"skill_audit_{id(self)}", default=None)
         # The main loop's registry: delegates get its MCP tools (connected there).
         self.shared_tools: ToolRegistry | None = None
@@ -228,6 +231,15 @@ class SubagentManager:
             yield
         finally:
             self._delegation_policy.reset(token)
+
+    @contextmanager
+    def completion_scope(self, listener: Callable[[SubagentRecord], Awaitable[None]] | None):
+        """Observe finished subagents (used by SkillHarness host-side run recording)."""
+        token = self._completion_listener.set(listener)
+        try:
+            yield
+        finally:
+            self._completion_listener.reset(token)
 
     async def _run_delegate(self, runner: AgentRunner, spec: AgentRunSpec) -> AgentRunResult:
         policy = self._delegation_policy.get()
@@ -562,6 +574,12 @@ class SubagentManager:
         record = self._records.get(task_id)
         if record is not None:
             self._finish(record, status, result)
+            listener = self._completion_listener.get()
+            if listener is not None:
+                try:
+                    await listener(record)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Subagent completion listener error for [{}]: {}", task_id, exc)
 
         policy = self._delegation_policy.get()
         if policy is not None:

@@ -23,7 +23,7 @@ import weakref
 from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -1328,6 +1328,8 @@ class BaseAgentLoop:
         audit_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         completion_guard: Callable[[str | None], Awaitable[str | None]] | None = None,
         turn_stop_guard: Callable[[], Awaitable[str | None]] | None = None,
+        turn_hook: AgentHook | None = None,
+        harness_state_provider: Callable[[], dict[str, Any] | None] | None = None,
     ) -> tuple[str | None, list[str], list[dict]]:
         """Run the agent iteration loop. Returns (final_content, tools_used, messages)."""
         messages = initial_messages
@@ -1337,7 +1339,11 @@ class BaseAgentLoop:
         active_provider: LLMProvider | None = None
         active_route = None
         loop_tokens_used = 0
-        hook = getattr(self, "_hook", None)
+        base_hook = getattr(self, "_hook", None)
+        if base_hook and turn_hook:
+            hook: AgentHook | None = CompositeHook([base_hook, turn_hook])
+        else:
+            hook = turn_hook or base_hook
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
         _turn_error_code.set(None)
@@ -1581,6 +1587,19 @@ class BaseAgentLoop:
                     logger.error("LLM returned an error (response content omitted)")
                     emit_event("provider.failed", level="ERROR", reason="error_finish_reason")
                     final_content = clean or "Sorry, I encountered an error calling the AI model."
+                    err_code = llm_error_code(response.error_code)
+                    is_rate_limited = err_code == "rate_limit" or (
+                        isinstance(final_content, str)
+                        and ("429" in final_content or "rate limit" in final_content.lower())
+                    )
+                    if is_rate_limited:
+                        from mira_engine.agent.harness.guards import format_rate_limit_checkpoint
+
+                        final_content = format_rate_limit_checkpoint(
+                            error_text=final_content,
+                            harness_state=harness_state_provider() if harness_state_provider else None,
+                            workspace=self.workspace,
+                        )
                     # Save a neutral placeholder so the session doesn't end
                     # with an orphaned user message (consecutive users cause
                     # permanent 400 loops with strict providers like Anthropic).
@@ -1588,7 +1607,7 @@ class BaseAgentLoop:
                         messages, "(error — see previous log)"
                     )
                     set_turn_stop_reason(TURN_ERROR)
-                    _turn_error_code.set(llm_error_code(response.error_code))
+                    _turn_error_code.set(err_code)
                     hook_ctx.final_content = final_content
                     hook_ctx.stop_reason = "error"
                     if hook:
@@ -2366,11 +2385,96 @@ class BaseAgentLoop:
             await self._audit_turn_skills(
                 audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
             )
+        from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
+        from mira_engine.agent.harness.paper2mcp_driver import Paper2McpBootstrapTool
+        from mira_engine.agent.harness.skill_harness import (
+            SkillHarnessHook,
+            SkillHarnessSession,
+            load_skill_harness,
+        )
+        from mira_engine.agent.tools.skill import skill_loaded_scope
+
+        harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
+        active_harness: list[SkillHarnessSession | None] = [None]
+        registered_bootstrap_tool: list[str | None] = [None]
+
+        def _register_harness_tools(h: SkillHarnessSession) -> None:
+            if h.spec.bootstrap_tool == "paper2mcp_bootstrap" and not self.tools.has("paper2mcp_bootstrap"):
+                self.tools.register(
+                    Paper2McpBootstrapTool(
+                        workspace_provider=lambda: harness_workspace,
+                        on_project_ready=lambda root: h.set_project_root(root),
+                    )
+                )
+                registered_bootstrap_tool[0] = "paper2mcp_bootstrap"
+
+        # Restore persisted harness for seamless multi-turn / 429 resume.
+        if isinstance(session.metadata, dict) and isinstance(session.metadata.get("_active_harness"), dict):
+            restored = SkillHarnessSession.from_metadata(
+                session.metadata["_active_harness"],
+                workspace=harness_workspace,
+            )
+            if restored is not None and restored.current_stage() is not None:
+                active_harness[0] = restored
+                _register_harness_tools(restored)
+
+        # Also activate immediately if the user explicitly selected a harnessed skill.
+        if active_harness[0] is None and selected_skills:
+            for sk_name in selected_skills:
+                sk_meta = next((s for s in ctx.skills.list_skills(filter_unavailable=False) if s["name"] == sk_name), None)
+                if sk_meta and sk_meta.get("path"):
+                    spec = load_skill_harness(Path(sk_meta["path"]).parent, skill_name=sk_name)
+                    if spec is not None:
+                        active_harness[0] = SkillHarnessSession(spec=spec, workspace=harness_workspace)
+                        _register_harness_tools(active_harness[0])
+                        break
+
+        def _on_skill_loaded(skill_name: str, skill_dir: Path) -> None:
+            spec = load_skill_harness(skill_dir, skill_name=skill_name)
+            if spec is None:
+                return
+            if active_harness[0] is not None and active_harness[0].spec.name == spec.name:
+                return
+            active_harness[0] = SkillHarnessSession(spec=spec, workspace=harness_workspace)
+            _register_harness_tools(active_harness[0])
+
+        global_guard = GlobalAntiDriftGuard(
+            has_read_file=self.tools.has("read_file"),
+            has_bg_tool=self.tools.has("bg"),
+        )
+
+        async def _turn_execution_guard(tool_name: str, params: dict[str, Any]) -> str | None:
+            blocked = await global_guard(tool_name, params)
+            if blocked is not None:
+                return blocked
+            h = active_harness[0]
+            if h is not None:
+                return await h.execution_guard(tool_name, params)
+            return None
+
+        async def _turn_completion_guard(final_text: str | None) -> str | None:
+            if completion_guard is not None:
+                outer = await completion_guard(final_text)
+                if outer is not None:
+                    return outer
+            h = active_harness[0]
+            if h is not None:
+                return await h.completion_guard(final_text)
+            return None
+
+        class _DynamicHarnessHook(AgentHook):
+            async def before_iteration(self, context: AgentHookContext) -> None:
+                h = active_harness[0]
+                if h is not None:
+                    await SkillHarnessHook(h).before_iteration(context)
+
         run_kwargs: dict[str, Any] = {
             "model_runtime": model_runtime,
             "on_progress": progress_cb,
             "audit_hook": audit_cb,
-            "completion_guard": completion_guard,
+            "completion_guard": _turn_completion_guard,
+            "turn_hook": _DynamicHarnessHook(),
+            "harness_state_provider": lambda: active_harness[0].to_metadata() if active_harness[0] is not None else None,
         }
         if turn_stop_guard is not None:
             run_kwargs["turn_stop_guard"] = turn_stop_guard
@@ -2378,8 +2482,53 @@ class BaseAgentLoop:
             run_kwargs["on_stream"] = on_stream
         if on_stream_end is not None:
             run_kwargs["on_stream_end"] = on_stream_end
+        async def _on_subagent_finished(record: Any) -> None:
+            h = active_harness[0]
+            if h is None or not h.spec.record_subagent_runs:
+                return
+            root = h.discover_project_root()
+            if root is None:
+                return
+            events_path = root / "reports" / "host-subagent-events.jsonl"
+            events_path.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "agent_id": record.task_id,
+                "label": record.label,
+                "role": record.role,
+                "status": "succeeded" if record.status == "ok" else "failed",
+                "started_at": datetime.fromtimestamp(record.started_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "finished_at": datetime.fromtimestamp(
+                    record.finished_at or time.time(), timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            with events_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+        subagent_mgr = getattr(self, "subagents", None)
+        completion_ctx = (
+            subagent_mgr.completion_scope(_on_subagent_finished)
+            if subagent_mgr is not None and hasattr(subagent_mgr, "completion_scope")
+            else nullcontext()
+        )
         await self._emit_activity_ping(progress_cb)
-        final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        try:
+            with (
+                skill_loaded_scope(_on_skill_loaded),
+                self.tools.with_execution_guard(_turn_execution_guard),
+                completion_ctx,
+            ):
+                final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        finally:
+            if registered_bootstrap_tool[0] is not None:
+                self.tools.unregister(registered_bootstrap_tool[0])
+
+        if isinstance(session.metadata, dict):
+            h = active_harness[0]
+            if h is not None:
+                if h.current_stage() is None and h.gate_failures == 0:
+                    session.metadata.pop("_active_harness", None)
+                else:
+                    session.metadata["_active_harness"] = h.to_metadata()
 
         if final_content is None:
             final_content = "I've completed processing but have no response to give."

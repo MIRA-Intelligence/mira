@@ -60,6 +60,30 @@ class ToolRegistry:
             self._execution_guard.reset(guard_token)
             self._visible_tools.reset(visible_token)
 
+    @contextmanager
+    def with_execution_guard(
+        self,
+        guard: Callable[[str, dict[str, Any]], Awaitable[str | None]] | None,
+    ):
+        """Compose ``guard`` on top of any already-active execution guard."""
+        if guard is None:
+            yield
+            return
+        parent = self._execution_guard.get()
+        if parent is None:
+            composed = guard
+        else:
+            async def composed(name: str, params: dict[str, Any]) -> str | None:
+                blocked = await parent(name, params)
+                if blocked is not None:
+                    return blocked
+                return await guard(name, params)
+        token = self._execution_guard.set(composed)
+        try:
+            yield
+        finally:
+            self._execution_guard.reset(token)
+
     def register(self, tool: Tool) -> None:
         """Register a tool."""
         self._tools[tool.name] = tool
