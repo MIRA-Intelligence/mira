@@ -242,12 +242,24 @@ class SubagentManager:
             self._completion_listener.reset(token)
 
     async def _run_delegate(self, runner: AgentRunner, spec: AgentRunSpec) -> AgentRunResult:
+        from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
+
+        anti_drift_guard = GlobalAntiDriftGuard(
+            has_read_file=spec.tools.has("read_file"),
+            has_bg_tool=spec.tools.has("bg"),
+            protect_global_venv=True,
+            workspace=spec.workspace or self.workspace,
+        )
         policy = self._delegation_policy.get()
         if policy is None:
-            return await runner.run(spec)
+            with spec.tools.with_execution_guard(anti_drift_guard):
+                return await runner.run(spec)
         spec.hook = CompositeHook([_DelegationHook(policy), spec.hook] if spec.hook else [_DelegationHook(policy)])
         try:
-            with spec.tools.restrict_to(policy.allowed_tools, execution_guard=policy.execution_guard):
+            with (
+                spec.tools.restrict_to(policy.allowed_tools, execution_guard=policy.execution_guard),
+                spec.tools.with_execution_guard(anti_drift_guard),
+            ):
                 return await runner.run(spec)
         except _DelegationStoppedError as exc:
             return AgentRunResult(final_content=str(exc), messages=spec.initial_messages,

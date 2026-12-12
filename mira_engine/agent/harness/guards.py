@@ -1,11 +1,15 @@
 """Global anti-drift execution guards and resumable 429 checkpoint formatting.
 
-These guards intercept common weak/fast-model drift patterns deterministically
-before tool execution:
-1. Installing heavy/project-specific packages into the shared global `.venv`.
-2. Fragmented single-file `exec` reads (`cat`/`head`/`tail`/`sed -n`) instead of
-   `read_file`.
-3. Blocking `exec("sleep N")` loops instead of `bg(action="wait")`.
+These guards intercept high-confidence model drift patterns deterministically
+before tool execution while avoiding false positives on legitimate workflows:
+1. Installing heavy ML/scientific frameworks into the shared global `.venv`
+   (while allowing isolated project venvs, conda/mamba/poetry/pixi, and
+   explicit path/variable Python/pip invocations).
+2. Fragmented single-file `exec` reads (`cat`, `head -n`, `sed -n`) instead of
+   `read_file` (while allowing `tail`, `head -c`, pipelines, and out-of-workspace
+   paths).
+3. Standalone blocking `exec("sleep >= 10")` waits when `bg` tool is available
+   (while allowing compound readiness checks like `sleep 5 && curl ...`).
 """
 
 from __future__ import annotations
@@ -15,8 +19,8 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-# Heavy or domain-specific packages that belong in a project-local venv, never
-# in the shared global workspace `.venv`.
+# Heavy ML / scientific frameworks that severely bloat or break the shared
+# global workspace `.venv` and belong in an isolated project environment.
 _HEAVY_PACKAGES: frozenset[str] = frozenset({
     "torch",
     "torchvision",
@@ -41,21 +45,12 @@ _HEAVY_PACKAGES: frozenset[str] = frozenset({
     "opencv-python",
     "opencv-python-headless",
     "opencv-contrib-python",
-    "scipy",
-    "scikit-learn",
-    "scikit-image",
     "scanpy",
     "anndata",
     "nibabel",
     "simpleitk",
     "totalsegmentator",
     "nnunetv2",
-    "rdkit",
-    "biopython",
-    "pydicom",
-    "lightgbm",
-    "xgboost",
-    "catboost",
 })
 
 _SHELL_META_RE = re.compile(r"[|&;<>`\n]|\$\(")
@@ -64,14 +59,26 @@ _PIP_INSTALL_RE = re.compile(
     r"(?:uv\s+pip\s+install|(?:\S*python\S*\s+-m\s+)?\S*pip\d*\s+install)\b",
     re.IGNORECASE,
 )
+# Patterns indicating the caller is explicitly targeting an isolated/managed env
+# (venv flag, env activation, conda/mamba/poetry/pipenv/pixi/uv run, or an
+# explicit path/shell-variable python/pip binary).
 _EXPLICIT_LOCAL_ENV_RE = re.compile(
-    r"(?:--python(?:=|\s+)|\s-p\s+|VIRTUAL_ENV=|(?:source|\.)\s+\S+/bin/activate|"
-    r"(?:[A-Za-z0-9_./~$-]+(?:env|venv))/bin/(?:python\d*|pip\d*))",
+    r"(?:"
+    r"--python(?:=|\s+)|"
+    r"\s-p\s+|"
+    r"VIRTUAL_ENV=|"
+    r"(?:source|\.)\s+\S+/bin/activate|"
+    r"\b(?:conda|mamba|micromamba)\s+(?:run|activate)\b|"
+    r"\b(?:poetry|pipenv|pixi|uv)\s+run\b|"
+    r"(?:^|[\s\"'=])(?:/|\./|\.\./|~|\$[A-Za-z_][A-Za-z0-9_{}]*)[^\s\"']*/bin/(?:python\d*(?:\.\d+)?|pip\d*(?:\.\d+)?)\b|"
+    r"(?:^|[\s;&|])\"?\$[A-Za-z_][A-Za-z0-9_{}]*\"?\s+-m\s+pip\b"
+    r")",
     re.IGNORECASE,
 )
 _GLOBAL_VENV_HINT_RE = re.compile(r"(?:^|[\s/='\"])\.mira/(?:workspace/\.venv|venv)(?:/|\b)")
-_SLEEP_LEAD_RE = re.compile(
-    r"^\s*(?:timeout\s+\d+\s+)?sleep\s+(\d+(?:\.\d+)?)\b",
+# Standalone `sleep <N>` ONLY (no trailing `&&`, `;`, `|`, or follow-up command).
+_STANDALONE_SLEEP_RE = re.compile(
+    r"^\s*(?:timeout\s+\d+\s+)?sleep\s+(\d+(?:\.\d+)?)\s*$",
     re.IGNORECASE,
 )
 
@@ -82,7 +89,6 @@ def _extract_install_packages(command: str) -> list[str]:
     if not match:
         return []
     tail = command[match.end():]
-    # Stop at the next shell separator.
     tail = re.split(r"[;&|\n]", tail, maxsplit=1)[0]
     try:
         tokens = shlex.split(tail)
@@ -105,7 +111,6 @@ def _extract_install_packages(command: str) -> list[str]:
             continue
         if tok.startswith("-"):
             continue
-        # Strip version specifiers / extras: "torch[cuda]>=2.0" -> "torch"
         pkg = re.split(r"[<>=!~;\[\s@]", tok, maxsplit=1)[0].strip().lower()
         if pkg and not pkg.startswith((".", "/", "http:", "https:", "git+")):
             packages.append(pkg)
@@ -113,10 +118,9 @@ def _extract_install_packages(command: str) -> list[str]:
 
 
 def check_global_venv_install(command: str) -> str | None:
-    """Block heavy/project-specific pip installs targeting the global `.venv`."""
+    """Block heavy ML/scientific installs targeting the shared global `.venv`."""
     if not _PIP_INSTALL_RE.search(command):
         return None
-    # Allow when an isolated non-global venv is explicitly targeted.
     if _EXPLICIT_LOCAL_ENV_RE.search(command) and not _GLOBAL_VENV_HINT_RE.search(command):
         return None
 
@@ -134,8 +138,30 @@ def check_global_venv_install(command: str) -> str | None:
     )
 
 
-def check_exec_read_spam(command: str) -> str | None:
-    """Redirect simple single-file `cat`/`head`/`tail`/`sed -n` exec calls to `read_file`."""
+def _is_outside_workspace(raw_target: str, workspace: Path | None) -> bool:
+    """Return True if ``raw_target`` is an absolute path outside ``workspace``."""
+    if workspace is None or not raw_target:
+        return False
+    if not (raw_target.startswith("/") or raw_target.startswith("~")):
+        return False
+    try:
+        resolved_target = Path(raw_target).expanduser().resolve(strict=False)
+        resolved_ws = workspace.expanduser().resolve(strict=False)
+        resolved_target.relative_to(resolved_ws)
+        return False
+    except ValueError:
+        return True
+
+
+def check_exec_read_spam(command: str, *, workspace: Path | None = None) -> str | None:
+    """Redirect bare single-file `cat`/`head -n`/`sed -n` exec calls to `read_file`.
+
+    Intentionally allows:
+    - `tail` (ReadFileTool does not support reading backwards from EOF),
+    - `head -c` / `--bytes` (binary prefix reads),
+    - shell pipelines, redirections, or multi-command scripts,
+    - absolute paths outside ``workspace`` (where `read_file` may be restricted).
+    """
     stripped = command.strip()
     if not stripped or _SHELL_META_RE.search(stripped):
         return None
@@ -148,42 +174,61 @@ def check_exec_read_spam(command: str) -> str | None:
 
     cmd = tokens[0]
     if cmd == "cat" and len(tokens) == 2 and not tokens[1].startswith("-"):
+        if _is_outside_workspace(tokens[1], workspace):
+            return None
         return (
             "Error (Anti-Drift Guard): Use the `read_file` tool instead of `exec('cat ...')` "
             "to inspect files — `read_file` avoids shell truncation and supports line ranges."
         )
-    if cmd in {"head", "tail"}:
-        # e.g. `head -120 file`, `head -n 120 file`, `tail -n 50 file`
+
+    if cmd == "head":
+        # Allow byte-count reads (`head -c 256 file.bin` / `--bytes`).
+        if any(
+            tok == "-c" or tok.startswith("-c") or tok == "--bytes" or tok.startswith("--bytes=")
+            for tok in tokens[1:]
+        ):
+            return None
         non_flag = [tok for tok in tokens[1:] if not tok.startswith("-")]
-        if len(non_flag) == 1 or (len(non_flag) == 2 and non_flag[0].isdigit()):
-            return (
-                f"Error (Anti-Drift Guard): Use the `read_file` tool (with `offset`/`limit`) "
-                f"instead of `exec('{cmd} ...')` to inspect files."
-            )
-    if cmd == "sed" and "-n" in tokens[1:] and "-i" not in tokens[1:]:
-        # Only redirect simple line-range print `sed -n '120,400p' file`.
-        if any(re.fullmatch(r"\d+(?:,\d+)?p", tok) for tok in tokens[1:]):
+        target: str | None = None
+        if len(non_flag) == 1:
+            target = non_flag[0]
+        elif len(non_flag) == 2 and non_flag[0].isdigit():
+            target = non_flag[1]
+        if target is not None and not _is_outside_workspace(target, workspace):
             return (
                 "Error (Anti-Drift Guard): Use the `read_file` tool (with `offset`/`limit`) "
-                "instead of `exec('sed -n ...')` to inspect line ranges."
+                "instead of `exec('head ...')` to inspect files."
             )
+
+    if cmd == "sed" and "-n" in tokens[1:] and "-i" not in tokens[1:]:
+        if any(re.fullmatch(r"\d+(?:,\d+)?p", tok) for tok in tokens[1:]):
+            # Target file is normally the final non-flag argument.
+            target_cand = tokens[-1]
+            if not _is_outside_workspace(target_cand, workspace):
+                return (
+                    "Error (Anti-Drift Guard): Use the `read_file` tool (with `offset`/`limit`) "
+                    "instead of `exec('sed -n ...')` to inspect line ranges."
+                )
     return None
 
 
 def check_blocking_sleep(command: str) -> str | None:
-    """Redirect blocking `sleep >= 5` exec calls to `bg(action='wait')`."""
-    match = _SLEEP_LEAD_RE.match(command)
+    """Redirect standalone blocking `sleep >= 10` exec calls to `bg(action='wait')`.
+
+    Compound commands like `sleep 5 && curl http://127.0.0.1:8000/health` are allowed.
+    """
+    match = _STANDALONE_SLEEP_RE.match(command)
     if not match:
         return None
     try:
         seconds = float(match.group(1))
     except ValueError:
         return None
-    if seconds < 5.0:
+    if seconds < 10.0:
         return None
     return (
-        f"Error (Anti-Drift Guard): Refused blocking `exec` with `sleep {match.group(1)}` "
-        "(wastes turns and risks the 60s exec timeout). Use `bg(action='wait', job_id=...)` "
+        f"Error (Anti-Drift Guard): Refused standalone blocking `exec` with `sleep {match.group(1)}` "
+        "(wastes turns and risks the exec timeout). Use `bg(action='wait', job_id=...)` "
         "or `bg(action='tail', job_id=...)` to monitor background jobs."
     )
 
@@ -197,10 +242,12 @@ class GlobalAntiDriftGuard:
         has_read_file: bool = True,
         has_bg_tool: bool = True,
         protect_global_venv: bool = True,
+        workspace: Path | None = None,
     ) -> None:
         self.has_read_file = has_read_file
         self.has_bg_tool = has_bg_tool
         self.protect_global_venv = protect_global_venv
+        self.workspace = workspace
 
     async def __call__(self, name: str, params: dict[str, Any]) -> str | None:
         if name != "exec":
@@ -218,7 +265,7 @@ class GlobalAntiDriftGuard:
             if blocked is not None:
                 return blocked
         if self.has_read_file:
-            blocked = check_exec_read_spam(command)
+            blocked = check_exec_read_spam(command, workspace=self.workspace)
             if blocked is not None:
                 return blocked
         return None
@@ -232,12 +279,12 @@ def format_rate_limit_checkpoint(
 ) -> str:
     """Append a concise, resumable checkpoint block when a turn stops on 429/rate-limit."""
     lines: list[str] = [error_text.rstrip(), "", "---", "### Resume Checkpoint"]
-    if isinstance(harness_state, dict) and harness_state.get("skill_name"):
-        skill = harness_state.get("skill_name")
+    if isinstance(harness_state, dict) and harness_state.get("harness_name"):
+        harness_name = harness_state.get("harness_name")
         stage = harness_state.get("current_stage") or "unknown"
         project_root = harness_state.get("project_root") or ""
         completed = harness_state.get("completed_markers") or []
-        lines.append(f"- **Active Skill Harness**: `{skill}` (current stage: `{stage}`)")
+        lines.append(f"- **Active Workflow Harness**: `{harness_name}` (current stage: `{stage}`)")
         if project_root:
             lines.append(f"- **Project Directory**: `{project_root}`")
         if completed:

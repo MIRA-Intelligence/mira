@@ -23,7 +23,7 @@ import weakref
 from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -1330,6 +1330,7 @@ class BaseAgentLoop:
         turn_stop_guard: Callable[[], Awaitable[str | None]] | None = None,
         turn_hook: AgentHook | None = None,
         harness_state_provider: Callable[[], dict[str, Any] | None] | None = None,
+        on_tool_result: Callable[[str, dict[str, Any], str], Awaitable[None]] | None = None,
     ) -> tuple[str | None, list[str], list[dict]]:
         """Run the agent iteration loop. Returns (final_content, tools_used, messages)."""
         messages = initial_messages
@@ -1564,6 +1565,9 @@ class BaseAgentLoop:
                         loaded_event = skill_read_details(tool_call.name, tool_call.arguments, result)
                         if loaded_event:
                             await audit_hook(loaded_event)
+                    if on_tool_result is not None:
+                        tool_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+                        await on_tool_result(tool_call.name, tool_args, str(result or ""))
                     hook_ctx.tool_results.append(result)
                     hook_ctx.tool_events.append(
                         {"name": tool_call.name, "status": "ok", "detail": str(result)}
@@ -2385,62 +2389,75 @@ class BaseAgentLoop:
             await self._audit_turn_skills(
                 audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
             )
-        from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
-        from mira_engine.agent.harness.paper2mcp_driver import Paper2McpBootstrapTool
-        from mira_engine.agent.harness.skill_harness import (
-            SkillHarnessHook,
-            SkillHarnessSession,
-            load_skill_harness,
+        from mira_engine.agent.harness.base import (
+            SubagentCompletionEvent,
+            WorkflowHarness,
+            WorkflowHarnessHook,
         )
+        from mira_engine.agent.harness.declarative import (
+            load_workflow_harness,
+            restore_workflow_harness,
+        )
+        from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
         from mira_engine.agent.tools.skill import skill_loaded_scope
 
         harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
-        active_harness: list[SkillHarnessSession | None] = [None]
-        registered_bootstrap_tool: list[str | None] = [None]
+        active_harness: list[WorkflowHarness | None] = [None]
+        registered_extra_tools: list[str] = []
 
-        def _register_harness_tools(h: SkillHarnessSession) -> None:
-            if h.spec.bootstrap_tool == "paper2mcp_bootstrap" and not self.tools.has("paper2mcp_bootstrap"):
-                self.tools.register(
-                    Paper2McpBootstrapTool(
-                        workspace_provider=lambda: harness_workspace,
-                        on_project_ready=lambda root: h.set_project_root(root),
-                    )
-                )
-                registered_bootstrap_tool[0] = "paper2mcp_bootstrap"
+        def _unregister_harness_tools() -> None:
+            while registered_extra_tools:
+                self.tools.unregister(registered_extra_tools.pop())
 
-        # Restore persisted harness for seamless multi-turn / 429 resume.
+        def _register_harness_tools(h: WorkflowHarness) -> None:
+            _unregister_harness_tools()
+            for extra_tool in h.extra_tools():
+                if not self.tools.has(extra_tool.name):
+                    self.tools.register(extra_tool)
+                    registered_extra_tools.append(extra_tool.name)
+
+        # Restore persisted workflow harness for seamless multi-turn / 429 resume.
         if isinstance(session.metadata, dict) and isinstance(session.metadata.get("_active_harness"), dict):
-            restored = SkillHarnessSession.from_metadata(
+            restored = restore_workflow_harness(
                 session.metadata["_active_harness"],
                 workspace=harness_workspace,
             )
-            if restored is not None and restored.current_stage() is not None:
+            if restored is not None and not restored.status_snapshot().is_complete:
                 active_harness[0] = restored
                 _register_harness_tools(restored)
 
-        # Also activate immediately if the user explicitly selected a harnessed skill.
+        # Also activate immediately if a selected skill directory contains harness.yaml.
         if active_harness[0] is None and selected_skills:
             for sk_name in selected_skills:
                 sk_meta = next((s for s in ctx.skills.list_skills(filter_unavailable=False) if s["name"] == sk_name), None)
                 if sk_meta and sk_meta.get("path"):
-                    spec = load_skill_harness(Path(sk_meta["path"]).parent, skill_name=sk_name)
-                    if spec is not None:
-                        active_harness[0] = SkillHarnessSession(spec=spec, workspace=harness_workspace)
-                        _register_harness_tools(active_harness[0])
+                    loaded = load_workflow_harness(
+                        Path(sk_meta["path"]).parent,
+                        workspace=harness_workspace,
+                        fallback_name=sk_name,
+                    )
+                    if loaded is not None:
+                        active_harness[0] = loaded
+                        _register_harness_tools(loaded)
                         break
 
         def _on_skill_loaded(skill_name: str, skill_dir: Path) -> None:
-            spec = load_skill_harness(skill_dir, skill_name=skill_name)
-            if spec is None:
+            loaded = load_workflow_harness(
+                skill_dir,
+                workspace=harness_workspace,
+                fallback_name=skill_name,
+            )
+            if loaded is None:
                 return
-            if active_harness[0] is not None and active_harness[0].spec.name == spec.name:
+            if active_harness[0] is not None and active_harness[0].name == loaded.name:
                 return
-            active_harness[0] = SkillHarnessSession(spec=spec, workspace=harness_workspace)
-            _register_harness_tools(active_harness[0])
+            active_harness[0] = loaded
+            _register_harness_tools(loaded)
 
         global_guard = GlobalAntiDriftGuard(
             has_read_file=self.tools.has("read_file"),
             has_bg_tool=self.tools.has("bg"),
+            workspace=harness_workspace,
         )
 
         async def _turn_execution_guard(tool_name: str, params: dict[str, Any]) -> str | None:
@@ -2451,6 +2468,11 @@ class BaseAgentLoop:
             if h is not None:
                 return await h.execution_guard(tool_name, params)
             return None
+
+        async def _turn_on_tool_result(tool_name: str, params: dict[str, Any], result: str) -> None:
+            h = active_harness[0]
+            if h is not None:
+                await h.on_tool_result(tool_name, params, result)
 
         async def _turn_completion_guard(final_text: str | None) -> str | None:
             if completion_guard is not None:
@@ -2466,7 +2488,7 @@ class BaseAgentLoop:
             async def before_iteration(self, context: AgentHookContext) -> None:
                 h = active_harness[0]
                 if h is not None:
-                    await SkillHarnessHook(h).before_iteration(context)
+                    await WorkflowHarnessHook(h).before_iteration(context)
 
         run_kwargs: dict[str, Any] = {
             "model_runtime": model_runtime,
@@ -2475,6 +2497,7 @@ class BaseAgentLoop:
             "completion_guard": _turn_completion_guard,
             "turn_hook": _DynamicHarnessHook(),
             "harness_state_provider": lambda: active_harness[0].to_metadata() if active_harness[0] is not None else None,
+            "on_tool_result": _turn_on_tool_result,
         }
         if turn_stop_guard is not None:
             run_kwargs["turn_stop_guard"] = turn_stop_guard
@@ -2482,27 +2505,22 @@ class BaseAgentLoop:
             run_kwargs["on_stream"] = on_stream
         if on_stream_end is not None:
             run_kwargs["on_stream_end"] = on_stream_end
+
         async def _on_subagent_finished(record: Any) -> None:
             h = active_harness[0]
-            if h is None or not h.spec.record_subagent_runs:
+            if h is None:
                 return
-            root = h.discover_project_root()
-            if root is None:
-                return
-            events_path = root / "reports" / "host-subagent-events.jsonl"
-            events_path.parent.mkdir(parents=True, exist_ok=True)
-            entry = {
-                "agent_id": record.task_id,
-                "label": record.label,
-                "role": record.role,
-                "status": "succeeded" if record.status == "ok" else "failed",
-                "started_at": datetime.fromtimestamp(record.started_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "finished_at": datetime.fromtimestamp(
-                    record.finished_at or time.time(), timezone.utc
-                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-            with events_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            await h.on_subagent_finished(
+                SubagentCompletionEvent(
+                    task_id=str(getattr(record, "task_id", "")),
+                    label=str(getattr(record, "label", "")),
+                    role=getattr(record, "role", None),
+                    status=str(getattr(record, "status", "error")),
+                    result=str(getattr(record, "result", "") or ""),
+                    started_at=float(getattr(record, "started_at", time.time())),
+                    finished_at=float(getattr(record, "finished_at", None) or time.time()),
+                )
+            )
 
         subagent_mgr = getattr(self, "subagents", None)
         completion_ctx = (
@@ -2519,13 +2537,12 @@ class BaseAgentLoop:
             ):
                 final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
         finally:
-            if registered_bootstrap_tool[0] is not None:
-                self.tools.unregister(registered_bootstrap_tool[0])
+            _unregister_harness_tools()
 
         if isinstance(session.metadata, dict):
             h = active_harness[0]
             if h is not None:
-                if h.current_stage() is None and h.gate_failures == 0:
+                if h.should_clear_on_turn_end(final_content):
                     session.metadata.pop("_active_harness", None)
                 else:
                     session.metadata["_active_harness"] = h.to_metadata()
