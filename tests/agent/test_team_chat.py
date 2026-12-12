@@ -1,3 +1,5 @@
+"""Tests for unified Team profile + multi-role group chat inside BaseAgentLoop."""
+
 from __future__ import annotations
 
 import asyncio
@@ -6,10 +8,8 @@ from typing import Any
 
 import pytest
 
-from mira_engine.agent.interactions import INTERACTIONS
-from mira_engine.agent.subagent import SubagentManager
+from mira_engine.agent.base_loop import BaseAgentLoop
 from mira_engine.agent.team_chat import (
-    TeamChatOrchestrator,
     format_team_history_for_role,
     parse_mention,
 )
@@ -29,6 +29,7 @@ class _ScriptedProvider(LLMProvider):
         self._default_model = default_model
         self._chunk_size = chunk_size
         self.calls: list[list[dict[str, Any]]] = []
+        self.seen_tool_names: list[list[str]] = []
 
     def get_default_model(self) -> str:
         return self._default_model
@@ -44,7 +45,13 @@ class _ScriptedProvider(LLMProvider):
         tool_choice: str | dict[str, Any] | None = None,
     ) -> LLMResponse:
         self.calls.append(list(messages))
+        self.seen_tool_names.append([t["function"]["name"] for t in (tools or []) if "function" in t])
         return self._script.pop(0) if self._script else LLMResponse(content="", finish_reason="stop")
+
+    async def chat_with_retry(self, **kwargs: Any) -> LLMResponse:
+        return await self.chat(**{k: v for k, v in kwargs.items() if k in {
+            "messages", "tools", "model", "max_tokens", "temperature", "reasoning_effort", "tool_choice"
+        }})
 
     async def chat_stream(
         self,
@@ -56,6 +63,7 @@ class _ScriptedProvider(LLMProvider):
         reasoning_effort: str | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         on_content_delta=None,
+        on_stream_reset=None,
     ) -> LLMResponse:
         resp = await self.chat(messages, tools=tools, model=model)
         if on_content_delta and resp.content and not resp.has_tool_calls:
@@ -64,40 +72,34 @@ class _ScriptedProvider(LLMProvider):
                 await on_content_delta(text[i : i + self._chunk_size])
         return resp
 
+    async def chat_stream_with_retry(self, **kwargs: Any) -> LLMResponse:
+        return await self.chat_stream(**{k: v for k, v in kwargs.items() if k in {
+            "messages", "tools", "model", "max_tokens", "temperature", "reasoning_effort",
+            "tool_choice", "on_content_delta", "on_stream_reset",
+        }})
 
-class _DummyLoop:
-    """Minimal BaseAgentLoop stand-in exposing what TeamChatOrchestrator uses."""
 
-    def __init__(
-        self,
-        *,
-        workspace: Path,
-        role_providers: dict[str, tuple[LLMProvider, str]],
-    ) -> None:
-        self.bus = MessageBus()
-        self.workspace = workspace
-        self.restrict_to_workspace = True
-        self.max_iterations = 10
-        self.max_tokens = 2048
-        self.max_tool_result_chars = 8000
-        self.temperature = 0.1
-        self.reasoning_effort = None
-        self.context_window_tokens = 32768
-        self.provider, self.model = role_providers["supervisor"]
-        self._role_providers = role_providers
-        self.subagents = SubagentManager(
-            provider=self.provider,
-            workspace=workspace,
-            bus=self.bus,
-            model=self.model,
-            exec_config=ExecToolConfig(enable=False),
-            restrict_to_workspace=True,
-            role_provider_factory=self.role_provider_factory,
-        )
-
-    def role_provider_factory(self, role: str) -> tuple[LLMProvider, str, tuple[str, ...]]:
-        prov, model = self._role_providers[role]
-        return prov, model, (model,)
+def _make_team_loop(
+    tmp_path: Path,
+    *,
+    sup: LLMProvider,
+    cri: LLMProvider,
+    stu: LLMProvider,
+) -> BaseAgentLoop:
+    providers = {
+        "supervisor": (sup, sup.get_default_model(), (sup.get_default_model(),)),
+        "critic": (cri, cri.get_default_model(), (cri.get_default_model(),)),
+        "student": (stu, stu.get_default_model(), (stu.get_default_model(),)),
+    }
+    return BaseAgentLoop(
+        bus=MessageBus(),
+        provider=sup,
+        workspace=tmp_path,
+        model=sup.get_default_model(),
+        exec_config=ExecToolConfig(enable=False),
+        restrict_to_workspace=True,
+        role_provider_factory=lambda role: providers[role],
+    )
 
 
 def _drain_outbound(bus: MessageBus) -> list[OutboundMessage]:
@@ -137,20 +139,15 @@ def test_format_team_history_for_role_labels_other_speakers_and_merges_roles() -
 
 
 @pytest.mark.asyncio
-async def test_silent_critic_pass_suppresses_all_stream_deltas(tmp_path: Path) -> None:
+async def test_team_mode_runs_in_main_loop_with_full_tools_and_silent_critic_pass(tmp_path: Path) -> None:
     sup = _ScriptedProvider(
         [LLMResponse(content="Here is a detailed, solid plan with clear controls and validation steps.")],
         default_model="sup-model",
     )
     cri = _ScriptedProvider([LLMResponse(content="[PASS]")], default_model="critic-model")
     stu = _ScriptedProvider([], default_model="student-model")
-    loop = _DummyLoop(
-        workspace=tmp_path,
-        role_providers={"supervisor": (sup, "sup-model"), "critic": (cri, "critic-model"), "student": (stu, "student-model")},
-    )
-    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("ui:chat-pass")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=stu)
+
     msg = InboundMessage(
         channel="ui",
         sender_id="ui_user",
@@ -158,20 +155,24 @@ async def test_silent_critic_pass_suppresses_all_stream_deltas(tmp_path: Path) -
         content="Propose a clean benchmark plan.",
         metadata={"_wants_stream": True, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
     )
+    await loop._dispatch_with_context(msg)
 
-    await orch.handle_turn(msg=msg, session=session, sessions_mgr=sessions, session_key="ui:chat-pass", workspace=tmp_path)
+    # Supervisor ran inside BaseAgentLoop with full main-loop toolset (skill, spawn, wait_subagents, consult, ask_user).
+    assert {"skill", "spawn", "wait_subagents", "consult", "ask_user"}.issubset(set(sup.seen_tool_names[0]))
 
     events = _drain_outbound(loop.bus)
     sup_deltas = [e for e in events if e.metadata.get("speaker") == "supervisor" and e.metadata.get("_stream_delta")]
     cri_events = [e for e in events if e.metadata.get("speaker") == "critic"]
     assert "".join(e.content for e in sup_deltas).startswith("Here is a detailed, solid plan")
-    assert cri_events == []  # [PASS] buffered and completely suppressed!
+    assert cri_events == []  # [PASS] completely suppressed!
     assert len(cri.calls) == 1
-    assert [m["speaker"] for m in session.get_team_transcript()] == ["user", "supervisor"]
+
+    reloaded = SessionManager(tmp_path).get_or_create("ui:chat-pass")
+    assert [m["speaker"] for m in reloaded.get_team_transcript()] == ["user", "supervisor"]
 
 
 @pytest.mark.asyncio
-async def test_critic_injects_critique_bubble_when_objection_found(tmp_path: Path) -> None:
+async def test_critic_injects_critique_bubble_with_distinct_stream_id(tmp_path: Path) -> None:
     sup = _ScriptedProvider(
         [LLMResponse(content="We can split the dataset randomly by slice and train a 2D ResNet immediately.")],
         default_model="sup-model",
@@ -181,13 +182,8 @@ async def test_critic_injects_critique_bubble_when_objection_found(tmp_path: Pat
         default_model="critic-model",
     )
     stu = _ScriptedProvider([], default_model="student-model")
-    loop = _DummyLoop(
-        workspace=tmp_path,
-        role_providers={"supervisor": (sup, "sup-model"), "critic": (cri, "critic-model"), "student": (stu, "student-model")},
-    )
-    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("ui:chat-critique")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=stu)
+
     msg = InboundMessage(
         channel="ui",
         sender_id="ui_user",
@@ -195,8 +191,7 @@ async def test_critic_injects_critique_bubble_when_objection_found(tmp_path: Pat
         content="How should we split the CT dataset?",
         metadata={"_wants_stream": True, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
     )
-
-    await orch.handle_turn(msg=msg, session=session, sessions_mgr=sessions, session_key="ui:chat-critique", workspace=tmp_path)
+    await loop._dispatch_with_context(msg)
 
     events = _drain_outbound(loop.bus)
     cri_deltas = [e for e in events if e.metadata.get("speaker") == "critic" and e.metadata.get("_stream_delta")]
@@ -204,24 +199,20 @@ async def test_critic_injects_critique_bubble_when_objection_found(tmp_path: Pat
     assert "leaks the same patient" in "".join(e.content for e in cri_deltas)
     assert len(cri_ends) == 1
     assert cri_ends[0].metadata["message_kind"] == "critique"
-    # Distinct stream_ids for supervisor vs critic
     sup_stream = next(e.metadata["stream_id"] for e in events if e.metadata.get("speaker") == "supervisor")
     assert sup_stream != cri_ends[0].metadata["stream_id"]
-    assert [m["speaker"] for m in session.get_team_transcript()] == ["user", "supervisor", "critic"]
+
+    reloaded = SessionManager(tmp_path).get_or_create("ui:chat-critique")
+    assert [m["speaker"] for m in reloaded.get_team_transcript()] == ["user", "supervisor", "critic"]
 
 
 @pytest.mark.asyncio
-async def test_mention_critic_routes_directly_without_supervisor(tmp_path: Path) -> None:
+async def test_mention_critic_routes_directly_read_only_without_supervisor(tmp_path: Path) -> None:
     sup = _ScriptedProvider([], default_model="sup-model")
     cri = _ScriptedProvider([LLMResponse(content="The sample size of 12 is underpowered.")], default_model="critic-model")
     stu = _ScriptedProvider([], default_model="student-model")
-    loop = _DummyLoop(
-        workspace=tmp_path,
-        role_providers={"supervisor": (sup, "sup-model"), "critic": (cri, "critic-model"), "student": (stu, "student-model")},
-    )
-    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("ui:chat-mention")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=stu)
+
     msg = InboundMessage(
         channel="ui",
         sender_id="ui_user",
@@ -229,30 +220,29 @@ async def test_mention_critic_routes_directly_without_supervisor(tmp_path: Path)
         content="@Critic is n=12 enough?",
         metadata={"_wants_stream": False, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
     )
-
-    await orch.handle_turn(msg=msg, session=session, sessions_mgr=sessions, session_key="ui:chat-mention", workspace=tmp_path)
+    await loop._dispatch_with_context(msg)
 
     assert len(sup.calls) == 0
     assert len(cri.calls) == 1
+    # Critic is restricted to read-only tools even inside BaseAgentLoop!
+    assert "write_file" not in cri.seen_tool_names[0]
+    assert "exec" not in cri.seen_tool_names[0]
+    assert "read_file" in cri.seen_tool_names[0]
+
     events = _drain_outbound(loop.bus)
     assert any(e.metadata.get("speaker") == "critic" and "underpowered" in e.content for e in events)
 
 
 @pytest.mark.asyncio
-async def test_mention_student_for_discussion_uses_conversational_mode_not_assigned_task(tmp_path: Path) -> None:
+async def test_mention_student_routes_directly_in_conversational_mode(tmp_path: Path) -> None:
     sup = _ScriptedProvider([], default_model="sup-model")
     cri = _ScriptedProvider([LLMResponse(content="[PASS]")], default_model="critic-model")
     stu = _ScriptedProvider(
         [LLMResponse(content="From an implementation perspective, option B is simpler and easier to maintain.")],
         default_model="student-model",
     )
-    loop = _DummyLoop(
-        workspace=tmp_path,
-        role_providers={"supervisor": (sup, "sup-model"), "critic": (cri, "critic-model"), "student": (stu, "student-model")},
-    )
-    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("ui:chat-mention-stu")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=stu)
+
     msg = InboundMessage(
         channel="ui",
         sender_id="ui_user",
@@ -260,129 +250,118 @@ async def test_mention_student_for_discussion_uses_conversational_mode_not_assig
         content="@Student 你怎么看待这个问题？",
         metadata={"_wants_stream": False, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
     )
-
-    await orch.handle_turn(msg=msg, session=session, sessions_mgr=sessions, session_key="ui:chat-mention-stu", workspace=tmp_path)
+    await loop._dispatch_with_context(msg)
 
     assert len(sup.calls) == 0
     assert len(stu.calls) == 1
-    # Must NOT wrap a conversational @Student question as a forced [Assigned task: ...]
     sent_prompt = "\n".join(str(m.get("content", "")) for m in stu.calls[0])
     assert "[Assigned task:" not in sent_prompt
     events = _drain_outbound(loop.bus)
-    stu_msgs = [e for e in events if e.metadata.get("speaker") == "student"]
+    stu_msgs = [
+        e
+        for e in events
+        if e.metadata.get("speaker") == "student"
+        and not e.metadata.get("_progress")
+        and not e.metadata.get("_usage_only")
+    ]
     assert len(stu_msgs) == 1
     assert stu_msgs[0].metadata.get("message_kind") == "chat"
-    assert "task_label" not in stu_msgs[0].metadata
 
 
 @pytest.mark.asyncio
-async def test_student_delegation_with_tiered_supervisor_answer_and_user_escalation(tmp_path: Path) -> None:
+async def test_supervisor_spawn_and_consult_project_visible_student_bubbles(tmp_path: Path) -> None:
     sup = _ScriptedProvider(
         [
-            # 1. Supervisor delegates task to Student
             LLMResponse(
                 content="",
                 tool_calls=[
                     ToolCallRequest(
-                        id="tc-del",
-                        name="delegate_student",
-                        arguments={"task": "Build the analysis report", "label": "Analysis report", "mode": "sync"},
+                        id="tc-spawn",
+                        name="spawn",
+                        arguments={"task": "Run benchmark", "label": "Bench", "role": "student"},
                     )
                 ],
             ),
-            # 2. Supervisor answers Student's technical question (Tier 1)
-            LLMResponse(content="Use Mann-Whitney U since the distribution is skewed."),
-            # 3. Supervisor escalates Student's user-preference question -> [ESCALATE_USER]
-            LLMResponse(content="[ESCALATE_USER]"),
-            # 4. Supervisor synthesizes after Student finishes
-            LLMResponse(content="Great, Student finished the report with your chosen threshold."),
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCallRequest(id="tc-wait", name="wait_subagents", arguments={})],
+            ),
+            LLMResponse(content="Great, Student completed the benchmark cleanly."),
         ],
         default_model="sup-model",
     )
     stu = _ScriptedProvider(
-        [
-            # 1. Student asks a technical question targeting Supervisor
-            LLMResponse(
-                content="",
-                tool_calls=[
-                    ToolCallRequest(
-                        id="tc-q1",
-                        name="ask_team",
-                        arguments={"question": "Should I use t-test or Mann-Whitney U?", "target": "supervisor"},
-                    )
-                ],
-            ),
-            # 2. Student asks a second question that Supervisor escalates to User
-            LLMResponse(
-                content="",
-                tool_calls=[
-                    ToolCallRequest(
-                        id="tc-q2",
-                        name="ask_team",
-                        arguments={
-                            "question": "Which p-value cutoff do you want for the report?",
-                            "target": "supervisor",
-                            "options": ["0.05", "0.01"],
-                        },
-                    )
-                ],
-            ),
-            # 3. Student finishes with final report
-            LLMResponse(content="Completed Mann-Whitney U analysis at p<0.01; saved report.md."),
-        ],
+        [LLMResponse(content="Benchmark complete: model A=0.91, model B=0.89.")],
         default_model="student-model",
     )
     cri = _ScriptedProvider([LLMResponse(content="[PASS]")], default_model="critic-model")
-    loop = _DummyLoop(
-        workspace=tmp_path,
-        role_providers={"supervisor": (sup, "sup-model"), "critic": (cri, "critic-model"), "student": (stu, "student-model")},
-    )
-    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("ui:chat-tiered")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=stu)
+
     msg = InboundMessage(
         channel="ui",
         sender_id="ui_user",
-        chat_id="chat-tiered",
-        content="Run the statistical analysis report.",
+        chat_id="chat-spawn",
+        content="Run the model benchmark.",
         metadata={"_wants_stream": True, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
     )
-
-    async def _answer_when_prompted() -> None:
-        for _ in range(100):
-            pending = INTERACTIONS.pending_for_session("chat-tiered")
-            if pending:
-                assert pending[0].payload.get("speaker") == "student"
-                assert pending[0].payload.get("task_label") == "Analysis report"
-                INTERACTIONS.resolve(pending[0].id, {"answers": {"q1": "0.01"}})
-                return
-            await asyncio.sleep(0.01)
-        raise AssertionError("Expected Student user_interaction was never created")
-
-    answer_task = asyncio.create_task(_answer_when_prompted())
-    try:
-        await orch.handle_turn(msg=msg, session=session, sessions_mgr=sessions, session_key="ui:chat-tiered", workspace=tmp_path)
-        await answer_task
-    finally:
-        INTERACTIONS.cancel_session("chat-tiered")
+    await loop._dispatch_with_context(msg)
 
     events = _drain_outbound(loop.bus)
-    # Escalate sentinel never leaked to UI
-    assert not any("[ESCALATE_USER]" in e.content for e in events)
-    # Student questions, Supervisor answer, Student interaction card, Student report, Supervisor synthesis all emitted
-    assert any(e.metadata.get("speaker") == "student" and e.metadata.get("message_kind") == "question" for e in events)
-    assert any(e.metadata.get("speaker") == "supervisor" and e.metadata.get("message_kind") == "answer" for e in events)
-    assert any(isinstance(e.metadata.get("_user_interaction"), dict) and e.metadata["_user_interaction"].get("speaker") == "student" for e in events)
-    assert any(e.metadata.get("speaker") == "student" and e.metadata.get("message_kind") == "task_report" for e in events)
-    # Reload from disk preserves speaker attribution
-    reloaded = SessionManager(tmp_path).get_or_create("ui:chat-tiered")
-    speakers = [m["speaker"] for m in reloaded.get_team_transcript()]
-    assert "student" in speakers and "supervisor" in speakers and "user" in speakers
+    stu_events = [e for e in events if e.metadata.get("speaker") == "student" and e.metadata.get("_stream_delta")]
+    assert "model A=0.91" in "".join(e.content for e in stu_events)
+    assert all(e.metadata.get("task_label") == "Bench" for e in stu_events)
+
+    # Reload from disk preserves exact chronological multi-speaker order: user -> student -> supervisor
+    reloaded = SessionManager(tmp_path).get_or_create("ui:chat-spawn")
+    assert [m["speaker"] for m in reloaded.get_team_transcript()] == ["user", "student", "supervisor"]
     assert reloaded.metadata.get("agent_profile") == "team"
 
 
 @pytest.mark.asyncio
-async def test_async_student_cancellation_cleans_up_tasks_and_interactions(tmp_path: Path) -> None:
+async def test_supervisor_consult_critic_projects_bubble_and_avoids_duplicate_observer(tmp_path: Path) -> None:
+    sup = _ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc-cri",
+                        name="consult",
+                        arguments={"role": "critic", "task": "Review our ablation setup"},
+                    )
+                ],
+            ),
+            LLMResponse(content="Thanks Critic, we will add the baseline control on the same split."),
+        ],
+        default_model="sup-model",
+    )
+    cri = _ScriptedProvider(
+        [LLMResponse(content="Missing baseline control on the identical patient-level split.")],
+        default_model="critic-model",
+    )
+    stu = _ScriptedProvider([], default_model="student-model")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=stu)
+
+    msg = InboundMessage(
+        channel="ui",
+        sender_id="ui_user",
+        chat_id="chat-consult-cri",
+        content="Review the ablation design before we run it.",
+        metadata={"_wants_stream": True, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
+    )
+    await loop._dispatch_with_context(msg)
+
+    # Critic spoke once via consult and was NOT triggered a second time by the silent post-turn observer.
+    assert len(cri.calls) == 1
+    events = _drain_outbound(loop.bus)
+    cri_deltas = [e for e in events if e.metadata.get("speaker") == "critic" and e.metadata.get("_stream_delta")]
+    assert "Missing baseline control" in "".join(e.content for e in cri_deltas)
+    reloaded = SessionManager(tmp_path).get_or_create("ui:chat-consult-cri")
+    assert [m["speaker"] for m in reloaded.get_team_transcript()] == ["user", "critic", "supervisor"]
+
+
+@pytest.mark.asyncio
+async def test_async_student_spawn_cancels_cleanly_via_base_loop(tmp_path: Path) -> None:
     started = asyncio.Event()
 
     class _BlockingStudentProvider(LLMProvider):
@@ -404,8 +383,8 @@ async def test_async_student_cancellation_cleans_up_tasks_and_interactions(tmp_p
                 tool_calls=[
                     ToolCallRequest(
                         id="tc-bg",
-                        name="delegate_student",
-                        arguments={"task": "Long training sweep", "label": "Sweep", "mode": "async"},
+                        name="spawn",
+                        arguments={"task": "Long training sweep", "label": "Sweep", "role": "student"},
                     )
                 ],
             ),
@@ -414,17 +393,8 @@ async def test_async_student_cancellation_cleans_up_tasks_and_interactions(tmp_p
         default_model="sup-model",
     )
     cri = _ScriptedProvider([LLMResponse(content="[PASS]")], default_model="critic-model")
-    loop = _DummyLoop(
-        workspace=tmp_path,
-        role_providers={
-            "supervisor": (sup, "sup-model"),
-            "critic": (cri, "critic-model"),
-            "student": (_BlockingStudentProvider(), "student-model"),
-        },
-    )
-    orch = TeamChatOrchestrator(loop)  # type: ignore[arg-type]
-    sessions = SessionManager(tmp_path)
-    session = sessions.get_or_create("ui:chat-stop")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=_BlockingStudentProvider())
+
     msg = InboundMessage(
         channel="ui",
         sender_id="ui_user",
@@ -432,13 +402,11 @@ async def test_async_student_cancellation_cleans_up_tasks_and_interactions(tmp_p
         content="Launch a long sweep in background.",
         metadata={"_wants_stream": False, "loop_mode": "normal", "agent_profile": "team", "team_group_chat": True},
     )
-
-    await orch.handle_turn(msg=msg, session=session, sessions_mgr=sessions, session_key="ui:chat-stop", workspace=tmp_path)
+    await loop._dispatch_with_context(msg)
     await asyncio.wait_for(started.wait(), timeout=2.0)
 
-    cancelled = await orch.cancel_session("ui:chat-stop", chat_id="chat-stop")
-    assert cancelled == 1
-    assert "ui:chat-stop" not in orch._bg_tasks
+    _, sub_cancelled, _ = await loop._cancel_session_work("ui:chat-stop", chat_id="chat-stop")
+    assert sub_cancelled == 1
 
 
 @pytest.mark.asyncio
@@ -449,7 +417,6 @@ async def test_ui_channel_separates_stream_buffers_by_stream_id(tmp_path: Path) 
     bus = MessageBus()
     ch = UiChannel(UiChannelConfig(enabled=True, allow_from=["*"]), bus, workspace=tmp_path)
 
-    # Interleave deltas from two speakers with distinct stream_ids
     await ch.send(OutboundMessage(
         channel="ui", chat_id="chat-buf", content="Sup ",
         metadata={"_stream_delta": True, "speaker": "supervisor", "stream_id": "sup-1", "loop_mode": "normal"},
@@ -480,4 +447,3 @@ async def test_ui_channel_separates_stream_buffers_by_stream_id(tmp_path: Path) 
         ("supervisor", "Sup done."),
         ("critic", "Cri note."),
     ]
-
