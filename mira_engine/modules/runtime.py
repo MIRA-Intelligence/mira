@@ -96,11 +96,74 @@ class NativeModuleRuntime:
             clean_metadata["run_mode"] = "manual"
             clean_metadata["agent_profile"] = agent_profile
             chat_instructions = metadata.get("_workflow_chat_instructions")
-            clean_metadata["_ui_system_instructions"] = (
+            combined_instructions = (
                 f"{invocation.system_instructions}\n\n{chat_instructions}"
                 if isinstance(chat_instructions, str) and chat_instructions
                 else invocation.system_instructions
             )
+
+            on_role_output: Callable[[str, str, str], Awaitable[None]] | None = None
+            if agent_profile == "team":
+                from mira_engine.agent.team_chat import parse_mention
+
+                clean_metadata["team_group_chat"] = True
+                clean_metadata["speaker"] = "supervisor"
+                clean_metadata["message_kind"] = "chat"
+
+                if follow_up:
+                    # Completed ModuleRun follow-ups route through the full
+                    # interactive 3-role IM group chat (@Supervisor/@Critic/@Student).
+                    clean_metadata["_team_group_chat_direct"] = True
+                else:
+                    mentioned_role, _ = parse_mention(msg.content)
+                    if mentioned_role in {"critic", "student"}:
+                        combined_instructions += (
+                            f"\n\n[Team Mention Routing]: The user directly addressed @{mentioned_role.capitalize()}. "
+                            f"Use `consult(role='{mentioned_role}', ...)` to invite them to reply in the group chat "
+                            "before concluding your turn."
+                        )
+
+                    run_sessions = loop._get_project_sessions(project_ref)
+                    run_session_key = session_key or msg.session_key
+
+                    async def _publish_delegate_bubble(role: str, role_model: str, text: str) -> None:
+                        kind = "critique" if role == "critic" else "task_report"
+                        bubble_meta = {
+                            "source": "ui",
+                            "loop_mode": "project",
+                            "agent_profile": "team",
+                            "team_group_chat": True,
+                            "project_id": project_ref.project_id,
+                            "project_dir": str(project_ref.project_dir),
+                            "workflow_run_id": run_id,
+                            "workflow_module_type": run.module_type,
+                            "turn_id": clean_metadata.get("turn_id"),
+                            "speaker": role,
+                            "speaker_model": role_model,
+                            "message_kind": kind,
+                            "stream_id": f"{role}-{new_id()[:8]}",
+                        }
+                        sess = run_sessions.get_or_create(run_session_key)
+                        sess.add_message(
+                            "assistant",
+                            text,
+                            speaker=role,
+                            speaker_model=role_model,
+                            message_kind=kind,
+                        )
+                        run_sessions.save(sess)
+                        await loop.bus.publish_outbound(
+                            OutboundMessage(
+                                channel=msg.channel,
+                                chat_id=msg.chat_id,
+                                content=text,
+                                metadata=bubble_meta,
+                            )
+                        )
+
+                    on_role_output = _publish_delegate_bubble
+
+            clean_metadata["_ui_system_instructions"] = combined_instructions
             clean_metadata["_audit_context"] = {
                 "project_id": project_ref.project_id,
                 "run_id": run_id,
@@ -321,6 +384,7 @@ class NativeModuleRuntime:
                 system_instructions=invocation.system_instructions,
                 execution_guard=control_guard, stop_guard=delegation_stop_guard, run_id=run_id,
                 read_paths=run_read_paths(run),
+                on_role_output=on_role_output,
             )
             with (
                 loop.tools.restrict_to(visible_tools, execution_guard=control_guard),

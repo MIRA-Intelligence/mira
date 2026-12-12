@@ -350,6 +350,7 @@ class _TurnState:
     critic_interventions: int = 0
     student_ran: bool = False
     async_tasks: list[str] = field(default_factory=list)
+    extra_system: str | None = None
 
 
 class _AskTeamTool(Tool):
@@ -705,17 +706,22 @@ class TeamChatOrchestrator:
         task_id: str | None = None,
         task_label: str | None = None,
     ) -> dict[str, Any]:
+        src_meta = state.msg.metadata or {}
         meta: dict[str, Any] = {
             "source": "ui",
-            "loop_mode": "normal",
+            "loop_mode": str(src_meta.get("loop_mode") or "normal"),
             "agent_profile": "team",
             "team_group_chat": True,
-            "turn_id": (state.msg.metadata or {}).get("turn_id"),
+            "turn_id": src_meta.get("turn_id"),
             "speaker": speaker,
             "speaker_model": speaker_model,
             "message_kind": message_kind,
             "stream_id": stream_id,
         }
+        for key in ("project_id", "project_dir", "workflow_run_id", "workflow_module_type"):
+            val = src_meta.get(key)
+            if isinstance(val, str) and val:
+                meta[key] = val
         if task_id:
             meta["task_id"] = task_id
         if task_label:
@@ -795,7 +801,12 @@ class TeamChatOrchestrator:
             wants_stream=state.wants_stream,
             suppress_sentinel=suppress_sentinel,
         )
-        full_messages = [{"role": "system", "content": system_prompt}, *messages]
+        effective_system = (
+            f"{system_prompt}\n\n---\n\n{state.extra_system}"
+            if state.extra_system and state.extra_system.strip()
+            else system_prompt
+        )
+        full_messages = [{"role": "system", "content": effective_system}, *messages]
         runner = AgentRunner(provider)
         max_tool_chars = int(
             getattr(
@@ -1117,6 +1128,7 @@ class TeamChatOrchestrator:
         sessions_mgr: SessionManager,
         session_key: str,
         workspace: Path,
+        extra_system: str | None = None,
     ) -> None:
         """Process one user message in multi-role Team group-chat mode."""
         meta = msg.metadata or {}
@@ -1129,6 +1141,7 @@ class TeamChatOrchestrator:
             workspace=workspace,
             wants_stream=wants_stream,
             locale=_detect_locale(msg.content),
+            extra_system=extra_system,
         )
 
         # Record user turn with explicit speaker attribution.

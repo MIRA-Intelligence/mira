@@ -491,12 +491,10 @@ def _normalize_loop_mode(value: Any) -> str:
 
 
 def _normalize_agent_profile(value: Any) -> str:
-    """Normalize UI agent profile with a conservative fallback."""
-    if isinstance(value, str):
-        profile = value.strip().lower()
-        if profile in {"engineer", "research", "team"}:
-            return profile
-    return "research"
+    """Normalize UI agent profile (built-in or ``custom:<slug>``)."""
+    from mira_engine.profiles import normalize_agent_profile_id
+
+    return normalize_agent_profile_id(value, default="research")
 
 
 def _normalize_workflow_selection(value: Any) -> dict[str, Any] | None:
@@ -1543,6 +1541,10 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/providers/{name}/models", self._handle_provider_models)
         self._app.router.add_post("/api/providers/{name}/test", self._handle_provider_test)
         self._app.router.add_post("/api/chat/quick-ask", self._handle_quick_ask)
+        self._app.router.add_get("/api/profiles", self._handle_list_profiles)
+        self._app.router.add_post("/api/profiles", self._handle_create_profile)
+        self._app.router.add_put("/api/profiles/{slug}", self._handle_update_profile)
+        self._app.router.add_delete("/api/profiles/{slug}", self._handle_delete_profile)
         self._app.router.add_put("/api/team/layer", self._handle_team_layer)
         self._app.router.add_get("/api/subscription/usage", self._handle_subscription_usage)
         self._app.router.add_get("/api/feedback/config", self._handle_feedback_config)
@@ -2754,6 +2756,9 @@ class UiChannel(BaseChannel):
                         },
                     )
                     if project_dir_path:
+                        proj_user_meta: dict[str, Any] = {"_user": True}
+                        if agent_profile == "team":
+                            proj_user_meta["speaker"] = "user"
                         self._get_session_manager(project_dir_path).append_ui_event(
                             key=(
                                 f"ui:{session_id}:run:{workflow_run_id}"
@@ -2763,7 +2768,7 @@ class UiChannel(BaseChannel):
                             role="user",
                             content=content,
                             msg_type="response",
-                            metadata={"_user": True},
+                            metadata=proj_user_meta,
                         )
                     elif loop_mode == "normal" and self.workspace is not None:
                         # Quick-chat sessions have no project dir; persist the user
@@ -2796,7 +2801,7 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
-                    if loop_mode == "normal" and agent_profile == "team":
+                    if agent_profile == "team":
                         metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True
@@ -4103,6 +4108,107 @@ class UiChannel(BaseChannel):
             return sse
         finally:
             outbound.current_turn.reset(turn_token)
+
+    async def _handle_list_profiles(self, _request: web.Request) -> web.Response:
+        from mira_engine.profiles import (
+            BUILTIN_PROFILES,
+            DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
+            DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
+            list_custom_profiles,
+        )
+
+        return web.json_response(
+            {
+                "builtin": list(BUILTIN_PROFILES),
+                "custom": list_custom_profiles(),
+                "templates": {
+                    "zh": DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
+                    "en": DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
+                },
+            }
+        )
+
+    async def _handle_create_profile(self, request: web.Request) -> web.Response:
+        from mira_engine.profiles import save_custom_profile
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+
+        name = body.get("name")
+        content = body.get("content")
+        description = body.get("description") or ""
+        slug = body.get("slug")
+        if not isinstance(name, str) or not isinstance(content, str):
+            return web.json_response({"error": "name and content are required strings"}, status=400)
+        if not isinstance(description, str):
+            return web.json_response({"error": "description must be a string"}, status=400)
+        if slug is not None and not isinstance(slug, str):
+            return web.json_response({"error": "slug must be a string"}, status=400)
+
+        try:
+            profile = save_custom_profile(
+                name=name,
+                content=content,
+                slug=slug,
+                description=description,
+                allow_overwrite=False,
+            )
+        except FileExistsError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        return web.json_response({"profile": profile}, status=201)
+
+    async def _handle_update_profile(self, request: web.Request) -> web.Response:
+        from mira_engine.profiles import get_custom_profile, save_custom_profile
+
+        slug = request.match_info.get("slug", "").strip()
+        existing = get_custom_profile(slug)
+        if existing is None:
+            return web.json_response({"error": f"profile '{slug}' not found"}, status=404)
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+
+        name = body.get("name", existing["name"])
+        content = body.get("content", existing["content"])
+        description = body.get("description", existing.get("description", ""))
+        if not isinstance(name, str) or not isinstance(content, str) or not isinstance(description, str):
+            return web.json_response({"error": "name, content, and description must be strings"}, status=400)
+
+        try:
+            profile = save_custom_profile(
+                name=name,
+                content=content,
+                slug=existing["slug"],
+                description=description,
+                allow_overwrite=True,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        return web.json_response({"profile": profile})
+
+    async def _handle_delete_profile(self, request: web.Request) -> web.Response:
+        from mira_engine.profiles import CUSTOM_PROFILE_PREFIX, delete_custom_profile
+
+        slug = request.match_info.get("slug", "").strip()
+        try:
+            deleted = delete_custom_profile(slug)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if not deleted:
+            return web.json_response({"error": f"profile '{slug}' not found"}, status=404)
+        return web.json_response({"ok": True, "id": f"{CUSTOM_PROFILE_PREFIX}{slug}"})
 
     async def _handle_feedback_config(self, _request: web.Request) -> web.Response:
         relay = _resolve_feedback_config(self.config)

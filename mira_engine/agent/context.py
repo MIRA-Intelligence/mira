@@ -46,6 +46,7 @@ class ContextBuilder:
     def build_system_prompt(
         self,
         agents_filename: str = "AGENTS.md",
+        agents_override: str | None = None,
         channel: str | None = None,
         loaded_skills: list[str] | None = None,
         history: list[dict[str, Any]] | None = None,
@@ -59,7 +60,10 @@ class ContextBuilder:
         """
         parts = [self._get_identity(channel=channel)]
 
-        bootstrap = self._load_bootstrap_files(agents_filename=agents_filename)
+        bootstrap = self._load_bootstrap_files(
+            agents_filename=agents_filename,
+            agents_override=agents_override,
+        )
         if bootstrap:
             parts.append(bootstrap)
 
@@ -222,14 +226,19 @@ class ContextBuilder:
             pass
         return None
 
-    def _load_bootstrap_files(self, agents_filename: str = "AGENTS.md") -> str:
+    def _load_bootstrap_files(
+        self,
+        agents_filename: str = "AGENTS.md",
+        agents_override: str | None = None,
+    ) -> str:
         """Load shared persona followed by project-specific overlays.
 
         Per file (e.g. AGENTS.md):
           1. global file (workspace; SOUL.md and USER.md come from the mind in
              MIRA_HOME), or built-in template as fallback (also for
              an unedited copy of an older template; skipped entirely for an
-             unedited ``USER.md``)
+             unedited ``USER.md``); when ``agents_override`` is supplied (for a
+             custom profile), it replaces the global ``AGENTS.md`` layer
           2. global ``*.local.md``
           3. project file when this is a project workspace
           4. project ``*.local.md``
@@ -249,16 +258,19 @@ class ContextBuilder:
             stem = effective_name.rsplit(".", 1)[0]
             layers: list[str] = []
 
-            # SOUL.md and USER.md belong to the mind, which Dream maintains.
-            global_dir = self.memory.mind_dir if effective_name in self._MIND_FILES else global_workspace
-            global_file = global_dir / effective_name
-            builtin = self._load_builtin_template(effective_name) or ""
-            text = global_file.read_text(encoding="utf-8") if global_file.exists() else builtin
-            if global_dir != global_workspace and not text.strip():
-                text = builtin  # an emptied mind file means "no customisation"
-            if is_shipped_template(effective_name, text):
-                text = "" if effective_name in self._SKIP_UNEDITED_BOOTSTRAP else builtin
-            layers.append(text)
+            if filename == "AGENTS.md" and agents_override is not None and agents_override.strip():
+                layers.append(agents_override.strip())
+            else:
+                # SOUL.md and USER.md belong to the mind, which Dream maintains.
+                global_dir = self.memory.mind_dir if effective_name in self._MIND_FILES else global_workspace
+                global_file = global_dir / effective_name
+                builtin = self._load_builtin_template(effective_name) or ""
+                text = global_file.read_text(encoding="utf-8") if global_file.exists() else builtin
+                if global_dir != global_workspace and not text.strip():
+                    text = builtin  # an emptied mind file means "no customisation"
+                if is_shipped_template(effective_name, text):
+                    text = "" if effective_name in self._SKIP_UNEDITED_BOOTSTRAP else builtin
+                layers.append(text)
 
             global_local = global_workspace / f"{stem}.local.md"
             if global_local.exists():
@@ -307,6 +319,7 @@ class ContextBuilder:
         project_dir: str | None = None,
         run_mode: str | None = None,
         agents_filename: str = "AGENTS.md",
+        agents_override: str | None = None,
         extra_system: str | None = None,
         current_role: str = "user",
         loaded_skills: list[str] | None = None,
@@ -347,6 +360,7 @@ class ContextBuilder:
 
         system_prompt = self.build_system_prompt(
             agents_filename=agents_filename,
+            agents_override=agents_override,
             channel=channel,
             loaded_skills=loaded_skills,
             history=history_copy,
