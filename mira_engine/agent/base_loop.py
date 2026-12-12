@@ -1810,14 +1810,31 @@ class BaseAgentLoop:
         ))
         return total
 
-    def _get_team_chat(self):
-        orch = getattr(self, "_team_chat", None)
-        if orch is None:
-            from mira_engine.agent.team_chat import TeamChatOrchestrator
+    def _prepare_team_turn_metadata(self, msg: InboundMessage) -> str | None:
+        """Stamp speaker/stream_id metadata onto Team-profile turns before streaming starts."""
+        meta = msg.metadata if isinstance(msg.metadata, dict) else None
+        if meta is None:
+            meta = {}
+            msg.metadata = meta
+        if meta.get("workflow_run_id"):
+            return None
+        key = msg.session_key
+        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        if profile != "team":
+            return None
+        from mira_engine.agent.team_chat import parse_mention
 
-            orch = TeamChatOrchestrator(self)
-            self._team_chat = orch
-        return orch
+        mentioned_role, _ = parse_mention(msg.content)
+        speaker = mentioned_role or "supervisor"
+        if not meta.get("stream_id"):
+            _, speaker_model, _ = self.subagents._resolve_role(speaker)
+            meta["agent_profile"] = "team"
+            meta["team_group_chat"] = True
+            meta["speaker"] = speaker
+            meta["speaker_model"] = speaker_model
+            meta["message_kind"] = "critique" if speaker == "critic" else "chat"
+            meta["stream_id"] = f"{speaker}-{uuid.uuid4().hex[:8]}"
+        return str(meta.get("speaker") or speaker)
 
     async def _cancel_session_work(
         self, scoped_key: str, *, chat_id: str | None = None
@@ -1832,10 +1849,7 @@ class BaseAgentLoop:
                 pass
         broker.cancel_session(scoped_key)
         sub_cancelled = await self.subagents.cancel_by_session(scoped_key)
-        team_chat = getattr(self, "_team_chat", None)
-        if team_chat is not None:
-            sub_cancelled += await team_chat.cancel_session(scoped_key, chat_id=chat_id)
-        elif chat_id:
+        if chat_id:
             from mira_engine.agent.interactions import INTERACTIONS
 
             INTERACTIONS.cancel_session(chat_id)
@@ -1905,6 +1919,7 @@ class BaseAgentLoop:
         await self._connect_mcp()
         if getattr(self, "_unified_session", False) and not msg.session_key_override:
             msg.session_key_override = UNIFIED_SESSION_KEY
+        self._prepare_team_turn_metadata(msg)
 
         if bool((msg.metadata or {}).get("_wants_stream")):
             stream_meta = dict(msg.metadata or {})
@@ -2003,7 +2018,11 @@ class BaseAgentLoop:
                 # routed provider without token streaming), or the turn ended
                 # on text the model never produced (iteration limit, a stop
                 # guard, an error), and without it the client keeps "thinking".
-                if response is not None and (not streamed_any or not _final_content_streamed.get()):
+                if (
+                    response is not None
+                    and not (response.metadata or {}).get("_already_published")
+                    and (not streamed_any or not _final_content_streamed.get())
+                ):
                     await self.bus.publish_outbound(response)
             except asyncio.CancelledError:
                 logger.info("Task cancelled for session {}", msg.session_key)
@@ -2025,7 +2044,7 @@ class BaseAgentLoop:
         async with self._processing_lock:
             try:
                 response = await self._process_message(msg)
-                if response is not None:
+                if response is not None and not (response.metadata or {}).get("_already_published"):
                     await self.bus.publish_outbound(response)
                 elif msg.channel == "cli":
                     await self.bus.publish_outbound(OutboundMessage(
@@ -2082,7 +2101,8 @@ class BaseAgentLoop:
         their own per-session caches (e.g. token totals).
         """
         self._session_model_runtimes.pop(session_key, None)
-        self._session_model_runtimes.pop(f"{session_key}:role:supervisor", None)
+        for role in ("supervisor", "student", "critic"):
+            self._session_model_runtimes.pop(f"{session_key}:role:{role}", None)
 
     @track_token_usage
     async def _process_message(
@@ -2217,20 +2237,6 @@ class BaseAgentLoop:
             if handled is not None:
                 return handled
 
-        if (
-            meta.get("team_group_chat") is True
-            and meta.get("loop_mode") == "normal"
-            and project_ref is None
-        ):
-            await self._get_team_chat().handle_turn(
-                msg=msg,
-                session=session,
-                sessions_mgr=sessions_mgr,
-                session_key=key,
-                workspace=chat_dir or self.workspace,
-            )
-            return None
-
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
@@ -2268,17 +2274,65 @@ class BaseAgentLoop:
                 message_tool.start_turn()
 
         await project_consolidator.maybe_consolidate_by_tokens(session)
-        history = session.get_history(max_messages=self.memory_window)
         profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
-        model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
+        is_team_chat = (profile == "team") and not meta.get("workflow_run_id")
+        team_speaker: str | None = None
+        team_mentioned_role: str | None = None
+        current_user_content = msg.content
+        team_presentation = None
+        if is_team_chat:
+            from mira_engine.agent.team_chat import (
+                TeamPresentationContext,
+                format_team_history_for_role,
+                parse_mention,
+                team_turn_system_prompt,
+            )
+
+            self._prepare_team_turn_metadata(msg)
+            meta = msg.metadata or {}
+            team_mentioned_role, cleaned_content = parse_mention(msg.content)
+            team_speaker = team_mentioned_role or "supervisor"
+            if team_mentioned_role:
+                current_user_content = cleaned_content
+            transcript = session.get_team_transcript(max_messages=60)
+            has_other_speakers = any(
+                item.get("speaker") not in (None, "user", team_speaker)
+                for item in transcript
+            )
+            if has_other_speakers:
+                history = format_team_history_for_role(transcript, perspective=team_speaker)
+            else:
+                history = session.get_history(max_messages=self.memory_window)
+            model_runtime = self._get_model_runtime(key, role=team_speaker)
+            team_presentation = TeamPresentationContext(
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                session=session,
+                sessions_mgr=sessions_mgr,
+                wants_stream=bool(meta.get("_wants_stream")),
+                loop_mode=str(meta.get("loop_mode") or "normal"),
+                turn_id=meta.get("turn_id") if isinstance(meta.get("turn_id"), str) else None,
+                project_id=project_ref.project_id if project_ref else None,
+            )
+        else:
+            history = session.get_history(max_messages=self.memory_window)
+            model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
+
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),
             meta.get("_task_plan_guard_notice"),
         )
+        if is_team_chat and team_speaker is not None:
+            team_prompt = team_turn_system_prompt(
+                team_speaker,
+                workspace=chat_dir or (project_ref.project_dir if project_ref else self.workspace),
+                direct_mention=(team_mentioned_role is not None),
+            )
+            extra_system = f"{extra_system}\n\n{team_prompt}" if extra_system else team_prompt
         extra_system = self._with_knowledge(extra_system, meta, project_ref)
 
         turn_skills = prepare_turn_skills(
-            ctx.skills, meta, msg.content, recent=recent_skill_names, history=history,
+            ctx.skills, meta, current_user_content, recent=recent_skill_names, history=history,
         )
         selected_skills = turn_skills.selected
         if on_progress and selected_skills:
@@ -2294,7 +2348,7 @@ class BaseAgentLoop:
         loaded_skills: list[str] = []
         initial_messages = ctx.build_messages(
             history=history,
-            current_message=msg.content,
+            current_message=current_user_content,
             loaded_skills=loaded_skills,
             media=msg.media if msg.media else None,
             channel=msg.channel, chat_id=msg.chat_id,
@@ -2379,7 +2433,18 @@ class BaseAgentLoop:
         if on_stream_end is not None:
             run_kwargs["on_stream_end"] = on_stream_end
         await self._emit_activity_ping(progress_cb)
-        final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        if is_team_chat and team_presentation is not None:
+            from mira_engine.agent.subagent import ROLE_CONFIGS
+
+            restrict_ctx = (
+                self.tools.restrict_to(ROLE_CONFIGS["critic"]["allowed_tools"])
+                if team_speaker == "critic" and ROLE_CONFIGS["critic"]["allowed_tools"] is not None
+                else nullcontext()
+            )
+            with self.subagents.team_presentation_scope(team_presentation), restrict_ctx:
+                final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        else:
+            final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
 
         if final_content is None:
             final_content = "I've completed processing but have no response to give."
@@ -2391,9 +2456,21 @@ class BaseAgentLoop:
                 if item not in merged:
                     merged.append(item)
             session.metadata["_recent_skills"] = merged[-10:]
+            if is_team_chat:
+                session.metadata["agent_profile"] = "team"
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
 
-        self._save_turn(session, all_msgs, 1 + len(history))
+        self._save_turn(
+            session,
+            all_msgs,
+            1 + len(history),
+            speaker=team_speaker,
+            speaker_model=meta.get("speaker_model") if is_team_chat else None,
+            message_kind=meta.get("message_kind") if is_team_chat else None,
+            mid_turn_bubbles=team_presentation.mid_turn_bubbles if team_presentation is not None else None,
+        )
+        if team_presentation is not None:
+            team_presentation.turn_finished = True
         sessions_mgr.save(session)
 
         if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
@@ -2406,13 +2483,42 @@ class BaseAgentLoop:
             final_content = final_content.lstrip()[len(fallback_prefix):].lstrip()
             outbound_meta["_skill_fallback_required"] = True
             outbound_meta["selected_skill_ids"] = selected_skills
-        return OutboundMessage(
+        outbound_msg = OutboundMessage(
             channel=msg.channel, chat_id=msg.chat_id, content=final_content,
             metadata=outbound_meta,
         )
+        if (
+            is_team_chat
+            and team_presentation is not None
+            and team_speaker != "critic"
+            and not meta.get("_skip_critic_observer")
+        ):
+            from mira_engine.agent.team_chat import run_silent_critic_observer
 
-    def _save_turn(self, session: Session, messages: list[dict], skip: int) -> None:
+            if on_stream is None or not _final_content_streamed.get():
+                await self.bus.publish_outbound(outbound_msg)
+                outbound_meta["_already_published"] = True
+            await run_silent_critic_observer(
+                self,
+                presentation=team_presentation,
+                workspace=chat_dir or (project_ref.project_dir if project_ref else self.workspace),
+                latest_text=final_content,
+            )
+        return outbound_msg
+
+    def _save_turn(
+        self,
+        session: Session,
+        messages: list[dict],
+        skip: int,
+        *,
+        speaker: str | None = None,
+        speaker_model: str | None = None,
+        message_kind: str | None = None,
+        mid_turn_bubbles: list[dict[str, Any]] | None = None,
+    ) -> None:
         """Save new-turn messages into session, truncating large tool results."""
+        saved_entries: list[dict[str, Any]] = []
         for m in messages[skip:]:
             entry = dict(m)
             role, content = entry.get("role"), entry.get("content")
@@ -2438,6 +2544,8 @@ class BaseAgentLoop:
                     and self._AUTO_CONTINUE_MARKER in entry["content"]
                 ):
                     continue
+                if speaker:
+                    entry.setdefault("speaker", "user")
 
             # Replace base64 image blocks with text placeholders for ANY role
             # (tool/assistant/user) so they never persist in the session log:
@@ -2463,8 +2571,29 @@ class BaseAgentLoop:
                 if not filtered:
                     continue
                 entry["content"] = filtered
+            if role == "assistant" and speaker:
+                entry.setdefault("speaker", speaker)
+                if speaker_model:
+                    entry.setdefault("speaker_model", speaker_model)
+                if message_kind:
+                    entry.setdefault("message_kind", message_kind)
             entry.setdefault("timestamp", datetime.now().isoformat())
-            session.messages.append(entry)
+            saved_entries.append(entry)
+
+        if mid_turn_bubbles:
+            # Insert mid-turn delegate bubbles (Student/Critic) chronologically
+            # before the main speaker's final synthesis assistant message.
+            insert_at = len(saved_entries)
+            if saved_entries and saved_entries[-1].get("role") == "assistant" and not saved_entries[-1].get("tool_calls"):
+                insert_at = len(saved_entries) - 1
+            stamped_bubbles: list[dict[str, Any]] = []
+            for b in mid_turn_bubbles:
+                b_entry = dict(b)
+                b_entry.setdefault("timestamp", datetime.now().isoformat())
+                stamped_bubbles.append(b_entry)
+            saved_entries[insert_at:insert_at] = stamped_bubbles
+
+        session.messages.extend(saved_entries)
         session.updated_at = datetime.now()
 
     @staticmethod

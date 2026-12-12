@@ -202,8 +202,20 @@ class SubagentManager:
             f"delegation_policy_{id(self)}", default=None
         )
         self._skill_audit: ContextVar[Any] = ContextVar(f"skill_audit_{id(self)}", default=None)
+        self._team_presentation: ContextVar[Any] = ContextVar(
+            f"team_presentation_{id(self)}", default=None
+        )
         # The main loop's registry: delegates get its MCP tools (connected there).
         self.shared_tools: ToolRegistry | None = None
+
+    @contextmanager
+    def team_presentation_scope(self, presentation: Any):
+        """Attach turn-scoped multi-role group-chat presentation to spawned/consulted delegates."""
+        token = self._team_presentation.set(presentation)
+        try:
+            yield
+        finally:
+            self._team_presentation.reset(token)
 
     @contextmanager
     def skill_audit_scope(self, callback):
@@ -357,6 +369,7 @@ class SubagentManager:
         # The task copies the session's outbound scope but runs after the turn
         # ends, when nobody is there to confirm what it sends.
         scope_token = outbound.current_turn.set(replace(outbound.get_turn(), attended=False))
+        team_presentation = self._team_presentation.get()
         try:
             bg_task = asyncio.create_task(
                 self._run_subagent(
@@ -368,6 +381,7 @@ class SubagentManager:
                     workspace=run_workspace,
                     project_id=project_id,
                     role=role,
+                    team_presentation=team_presentation,
                 )
             )
         finally:
@@ -462,6 +476,7 @@ class SubagentManager:
         workspace: Path | None = None,
         project_id: str | None = None,
         role: str | None = None,
+        team_presentation: Any = None,
     ) -> None:
         """Execute the subagent task and announce the result."""
         logger.info("Subagent [{}] starting task: {}", task_id, label)
@@ -479,6 +494,34 @@ class SubagentManager:
                 {"role": "user", "content": task},
             ]
 
+            base_hook = await self._skill_hook(f"{role or 'subagent'}:{task_id}", loaded_skills)
+            team_hook = None
+            bubble_meta: dict[str, Any] | None = None
+            speaker = role if role in ("student", "critic") else "student"
+            message_kind = "critique" if speaker == "critic" else "task_report"
+            if team_presentation is not None:
+                from mira_engine.agent.team_chat import TeamSpeakerHook
+
+                stream_id = f"{speaker}-{uuid.uuid4().hex[:8]}"
+                bubble_meta = team_presentation.bubble_meta(
+                    speaker=speaker,
+                    speaker_model=model,
+                    message_kind=message_kind,
+                    stream_id=stream_id,
+                    task_id=task_id,
+                    task_label=label,
+                )
+                team_hook = TeamSpeakerHook(
+                    publish=self.bus.publish_outbound,
+                    channel=team_presentation.channel,
+                    chat_id=team_presentation.chat_id,
+                    base_meta=bubble_meta,
+                    wants_stream=team_presentation.wants_stream,
+                )
+                run_hook = CompositeHook([base_hook, team_hook]) if base_hook is not None else team_hook
+            else:
+                run_hook = base_hook
+
             result = await self._run_delegate(runner,
                 AgentRunSpec(
                     initial_messages=messages,
@@ -493,7 +536,7 @@ class SubagentManager:
                     fail_on_tool_error=False,
                     workspace=run_workspace,
                     context_window_tokens=getattr(self, "context_window_tokens", None),
-                    hook=await self._skill_hook(f"{role or 'subagent'}:{task_id}", loaded_skills),
+                    hook=run_hook,
                 )
             )
             has_final_answer = bool((result.final_content or "").strip())
@@ -520,6 +563,29 @@ class SubagentManager:
                 final_result = "\n".join(lines) if lines else final_result
                 status = "error"
 
+            if team_presentation is not None and bubble_meta is not None:
+                team_presentation.delegate_ran = True
+                if speaker == "critic":
+                    team_presentation.critic_interventions += 1
+                if team_hook is not None and not team_hook.streamed_any and final_result:
+                    await self.bus.publish_outbound(
+                        OutboundMessage(
+                            channel=team_presentation.channel,
+                            chat_id=team_presentation.chat_id,
+                            content=final_result,
+                            metadata=bubble_meta,
+                        )
+                    )
+                if final_result:
+                    team_presentation.record_bubble(
+                        speaker=speaker,
+                        speaker_model=model,
+                        content=final_result,
+                        message_kind=message_kind,
+                        task_id=task_id,
+                        task_label=label,
+                    )
+
             logger.info("Subagent [{}] completed successfully", task_id)
             await self._announce_result(
                 task_id,
@@ -530,6 +596,7 @@ class SubagentManager:
                 status,
                 run_workspace,
                 project_id,
+                suppress_system_turn=team_presentation is not None,
             )
 
         except Exception as e:
@@ -556,6 +623,8 @@ class SubagentManager:
         status: str,
         workspace: Path | None = None,
         project_id: str | None = None,
+        *,
+        suppress_system_turn: bool = False,
     ) -> None:
         """Announce the subagent result to the main agent via the message bus."""
         status_text = {"ok": "completed successfully", "stopped": "stopped with its parent Run"}.get(status, "failed")
@@ -573,6 +642,9 @@ class SubagentManager:
                 metadata={"project_id": project_id, "workflow_run_id": policy.run_id,
                           "_progress": True, "_subagent_result": True},
             ))
+            return
+        if suppress_system_turn:
+            logger.debug("Subagent [{}] already projected into team chat; skipping system turn", task_id)
             return
         if record is not None and record.collected:
             logger.debug("Subagent [{}] result went to wait_subagents; not announcing", task_id)
@@ -740,6 +812,34 @@ Stay focused on the assigned task. Your final response will be reported back to 
         messages = list(history)
         messages.append({"role": "user", "content": task})
 
+        base_hook = await self._skill_hook(consult_id, loaded_skills)
+        team_presentation = self._team_presentation.get()
+        team_hook = None
+        bubble_meta: dict[str, Any] | None = None
+        speaker = role if role in ("student", "critic") else "student"
+        message_kind = "critique" if speaker == "critic" else "task_report"
+        if team_presentation is not None:
+            from mira_engine.agent.team_chat import TeamSpeakerHook
+
+            stream_id = f"{speaker}-{uuid.uuid4().hex[:8]}"
+            bubble_meta = team_presentation.bubble_meta(
+                speaker=speaker,
+                speaker_model=model,
+                message_kind=message_kind,
+                stream_id=stream_id,
+                task_id=consult_id,
+            )
+            team_hook = TeamSpeakerHook(
+                publish=self.bus.publish_outbound,
+                channel=team_presentation.channel,
+                chat_id=team_presentation.chat_id,
+                base_meta=bubble_meta,
+                wants_stream=team_presentation.wants_stream,
+            )
+            run_hook = CompositeHook([base_hook, team_hook]) if base_hook is not None else team_hook
+        else:
+            run_hook = base_hook
+
         result = await self._run_delegate(runner,
             AgentRunSpec(
                 initial_messages=messages,
@@ -754,13 +854,34 @@ Stay focused on the assigned task. Your final response will be reported back to 
                 fail_on_tool_error=False,
                 workspace=run_workspace,
                 context_window_tokens=getattr(self, "context_window_tokens", None),
-                hook=await self._skill_hook(consult_id, loaded_skills),
+                hook=run_hook,
             )
         )
         # Persist the accumulated conversation so a follow-up consult with the
         # same session_id continues the debate instead of restarting it.
         self._consult_sessions[consult_id] = result.messages
         final = result.final_content or "Consult finished without a final response."
+        if team_presentation is not None and bubble_meta is not None:
+            team_presentation.delegate_ran = True
+            if speaker == "critic":
+                team_presentation.critic_interventions += 1
+            if team_hook is not None and not team_hook.streamed_any and final:
+                await self.bus.publish_outbound(
+                    OutboundMessage(
+                        channel=team_presentation.channel,
+                        chat_id=team_presentation.chat_id,
+                        content=final,
+                        metadata=bubble_meta,
+                    )
+                )
+            if final:
+                team_presentation.record_bubble(
+                    speaker=speaker,
+                    speaker_model=model,
+                    content=final,
+                    message_kind=message_kind,
+                    task_id=consult_id,
+                )
         return final, consult_id
 
     def clear_consult_session(self, session_id: str) -> None:
