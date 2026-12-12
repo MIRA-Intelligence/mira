@@ -1001,7 +1001,7 @@ class BaseAgentLoop:
     })
     _PLAN_EVENT_ONLY_TOOLS = frozenset({"set_plan"})
 
-    def _scope_turn_tools(self, meta: dict[str, Any]) -> None:
+    def _scope_turn_tools(self, meta: dict[str, Any], *, profile: str | None = None) -> None:
         """Hide tools this turn cannot use; a ModuleRun scopes its own tools."""
         if meta.get("workflow_run_id"):
             hidden: set[str] = set()
@@ -1015,6 +1015,10 @@ class BaseAgentLoop:
 
             hidden |= MESH_TOOL_NAMES
         self.tools.hide_for_turn(hidden)
+        effective_profile = (profile if profile is not None else meta.get("agent_profile")) or ""
+        spawn_tool = self.tools.get("spawn")
+        if spawn_tool is not None and hasattr(spawn_tool, "set_team_mode"):
+            spawn_tool.set_team_mode(str(effective_profile).strip().lower() == "team")
 
     def _set_tool_context(
         self,
@@ -1194,6 +1198,14 @@ class BaseAgentLoop:
                 path = args.get("path")
                 if isinstance(path, str) and path:
                     return f"read {path}"
+            if tc.name == "spawn":
+                label = args.get("label") or args.get("task")
+                role = args.get("role")
+                if isinstance(label, str) and label.strip():
+                    short = f"{label[:40]}…" if len(label) > 40 else label
+                    if isinstance(role, str) and role.strip():
+                        return f'spawn("{short}", role="{role.strip()}")'
+                    return f'spawn("{short}")'
             val = next(iter(args.values()), None)
             if not isinstance(val, str):
                 return tc.name
@@ -2285,14 +2297,14 @@ class BaseAgentLoop:
             else None,
             chat_dir=chat_dir,
         )
-        self._scope_turn_tools(meta)
+        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        self._scope_turn_tools(meta, profile=profile)
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()
 
         await project_consolidator.maybe_consolidate_by_tokens(session)
         history = session.get_history(max_messages=self.memory_window)
-        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
         model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),

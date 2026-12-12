@@ -540,3 +540,56 @@ def test_engine_has_zero_hardcoded_skill_specific_harness_references() -> None:
         if "paper2mcp" in text.lower():
             offenders.append(str(py_file.relative_to(agent_dir.parent.parent)))
     assert offenders == []
+
+
+@pytest.mark.asyncio
+async def test_spawn_tool_hides_team_roles_outside_team_profile_and_tool_hint_uses_label(tmp_path: Path) -> None:
+    from mira_engine.agent.tools.spawn import SpawnTool
+
+    seen: dict[str, Any] = {}
+    mgr = SubagentManager(
+        provider=_ScriptedProvider([]),
+        workspace=tmp_path,
+        bus=MessageBus(),
+        model="mock/test-model",
+    )
+
+    async def _fake_spawn(**kwargs: Any) -> str:
+        seen.clear()
+        seen.update(kwargs)
+        return "started"
+
+    mgr.spawn = _fake_spawn  # type: ignore[method-assign]
+    tool = SpawnTool(manager=mgr)
+
+    # Non-team mode hides `role` from schema and ignores any hallucinated role.
+    tool.set_team_mode(False)
+    assert "role" not in tool.parameters["properties"]
+    assert "role='student'" not in tool.description
+    assert await tool.execute(task="setup env", label="env-manager", role="student") == "started"
+    assert seen["role"] is None
+    assert seen["label"] == "env-manager"
+
+    # Team mode exposes `role` and passes it through cleanly.
+    tool.set_team_mode(True)
+    assert tool.parameters["properties"]["role"]["enum"] == ["student", "critic"]
+    assert await tool.execute(task="run exp", label="trainer", role="student") == "started"
+    assert seen["role"] == "student"
+
+    # _tool_hint prioritizes `label` even when `role` comes first in dict order.
+    hint = BaseAgentLoop._tool_hint(
+        [
+            ToolCallRequest(
+                id="s1",
+                name="spawn",
+                arguments={"role": "student", "label": "environment-manager", "task": "install deps"},
+            ),
+            ToolCallRequest(
+                id="s2",
+                name="spawn",
+                arguments={"label": "tutorial-scanner", "task": "scan repo"},
+            ),
+        ]
+    )
+    assert hint == 'spawn("environment-manager", role="student"), spawn("tutorial-scanner")'
+
