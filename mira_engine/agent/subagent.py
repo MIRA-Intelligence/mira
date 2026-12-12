@@ -17,6 +17,7 @@ from mira_engine.agent.routing import RoutedProviderManager
 from mira_engine.agent.runner import AgentRunner, AgentRunResult, AgentRunSpec
 from mira_engine.agent.skill_events import skill_loaded, skill_read_details
 from mira_engine.agent.skills import SKILL_TOOL_NAME
+from mira_engine.agent.tools.bg import BackgroundJobRegistry, BgTool
 from mira_engine.agent.tools.filesystem import (
     EditFileTool,
     ListDirTool,
@@ -164,6 +165,7 @@ class SubagentManager:
         role_provider_factory: "Callable[[str], tuple[LLMProvider, str, tuple[str, ...]]] | None" = None,
         max_tool_result_chars: int = 16_000,
         max_iterations: int = 500,
+        background_registry: BackgroundJobRegistry | None = None,
     ):
         from mira_engine.config.schema import ExecToolConfig, WebSearchConfig
         self.provider = provider
@@ -189,6 +191,9 @@ class SubagentManager:
         # Delegates get the same step budget as the main loop: a student runs
         # whole experiments, and a short cap ends them mid-run.
         self.max_iterations = max_iterations
+        self.background_registry = (
+            background_registry if background_registry is not None else BackgroundJobRegistry()
+        )
         self.runner = AgentRunner(provider)
         self._session_runtimes: dict[str, RoutedProviderManager] = {}
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
@@ -271,6 +276,7 @@ class SubagentManager:
         *,
         provider: LLMProvider | None = None,
         model: str | None = None,
+        session_key: str | None = None,
     ) -> ToolRegistry:
         """Build the subagent toolset, restricted by role allowlist when set."""
         allowed = ROLE_CONFIGS.get(role or "", {}).get("allowed_tools")
@@ -305,7 +311,7 @@ class SubagentManager:
                 from mira_engine.agent.skills import skill_access_dirs
 
                 sandbox_dirs = [*skill_access_dirs(run_workspace), *(Path(p) for p in read_paths)]
-            tools.register(ExecTool(
+            exec_tool = ExecTool(
                 working_dir=str(run_workspace),
                 timeout=self.exec_config.timeout,
                 restrict_to_workspace=self.restrict_to_workspace,
@@ -315,8 +321,15 @@ class SubagentManager:
                 sandbox_read_only_paths=self.exec_config.sandbox_read_only_paths,
                 sandbox_extra_dirs=sandbox_dirs,
                 sandbox_ask_outside=self.exec_config.sandbox_ask_outside,
+                background_registry=self.background_registry,
+                enable_background=True,
                 python_runtime=self.exec_config.python,
-            ))
+            )
+            if session_key:
+                exec_tool.set_session_context(session_key)
+            tools.register(exec_tool)
+            if _permitted("bg"):
+                tools.register(BgTool(registry=self.background_registry))
         if _permitted("web_search"):
             tools.register(WebSearchTool(config=self.web_search_config, proxy=self.web_proxy))
         if _permitted("web_fetch"):
@@ -368,6 +381,7 @@ class SubagentManager:
                     workspace=run_workspace,
                     project_id=project_id,
                     role=role,
+                    session_key=session_key,
                 )
             )
         finally:
@@ -462,6 +476,7 @@ class SubagentManager:
         workspace: Path | None = None,
         project_id: str | None = None,
         role: str | None = None,
+        session_key: str | None = None,
     ) -> None:
         """Execute the subagent task and announce the result."""
         logger.info("Subagent [{}] starting task: {}", task_id, label)
@@ -469,7 +484,9 @@ class SubagentManager:
 
         try:
             provider, model, runner = self._resolve_role(role)
-            tools = self._build_tools(run_workspace, role, provider=provider, model=model)
+            tools = self._build_tools(
+                run_workspace, role, provider=provider, model=model, session_key=session_key
+            )
             role_temperature = ROLE_CONFIGS.get(role or "", {}).get("temperature", self.temperature)
 
             loaded_skills: list[str] = []

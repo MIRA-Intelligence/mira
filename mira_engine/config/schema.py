@@ -741,7 +741,7 @@ class ExecToolConfig(Base):
     """Shell exec tool configuration."""
 
     enable: bool = True
-    timeout: int = 60
+    timeout: int = 120
     path_append: str = ""
     sandbox: str = ""  # sandbox backend: "" (none), "bwrap" (Linux) or "seatbelt" (macOS)
     # "none": no network inside the sandbox; "proxy": only allowlisted hosts,
