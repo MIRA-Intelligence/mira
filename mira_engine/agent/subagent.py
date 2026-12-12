@@ -107,6 +107,7 @@ class DelegationPolicy:
     stop_guard: Callable[[], Awaitable[str | None]]
     run_id: str
     read_paths: tuple[Path, ...] = ()
+    on_role_output: Callable[[str, str, str], Awaitable[None]] | None = None
 
 
 class _DelegationStoppedError(Exception):
@@ -521,6 +522,17 @@ class SubagentManager:
                 status = "error"
 
             logger.info("Subagent [{}] completed successfully", task_id)
+            active_policy = self._delegation_policy.get()
+            if (
+                role in {"student", "critic"}
+                and active_policy is not None
+                and active_policy.on_role_output is not None
+                and final_result.strip()
+            ):
+                try:
+                    await active_policy.on_role_output(role, run_model, final_result)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("on_role_output callback failed for subagent [{}]: {}", task_id, exc)
             await self._announce_result(
                 task_id,
                 label,
@@ -761,6 +773,11 @@ Stay focused on the assigned task. Your final response will be reported back to 
         # same session_id continues the debate instead of restarting it.
         self._consult_sessions[consult_id] = result.messages
         final = result.final_content or "Consult finished without a final response."
+        if policy and policy.on_role_output is not None and final.strip():
+            try:
+                await policy.on_role_output(role, model, final)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("on_role_output callback failed for consult role={}: {}", role, exc)
         return final, consult_id
 
     def clear_consult_session(self, session_id: str) -> None:

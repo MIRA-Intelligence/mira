@@ -1470,6 +1470,27 @@ class ResearchAgentLoop(BaseAgentLoop):
             if handled is not None:
                 return handled
 
+        if (
+            agent_profile == "team"
+            and meta.get("team_group_chat") is True
+            and not isinstance(plan_event, str)
+            and project_ref is not None
+        ):
+            extra_for_team = self._compose_extra_system(
+                meta.get("_ui_system_instructions"),
+                meta.get("_task_plan_guard_notice"),
+            )
+            extra_for_team = self._with_knowledge(extra_for_team, meta, project_ref)
+            await self._get_team_chat().handle_turn(
+                msg=msg,
+                session=session,
+                sessions_mgr=sessions_mgr,
+                session_key=key,
+                workspace=project_ref.project_dir,
+                extra_system=extra_for_team,
+            )
+            return None
+
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)

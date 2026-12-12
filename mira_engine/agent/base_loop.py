@@ -2218,16 +2218,25 @@ class BaseAgentLoop:
                 return handled
 
         if (
-            meta.get("team_group_chat") is True
-            and meta.get("loop_mode") == "normal"
-            and project_ref is None
+            meta.get("_team_group_chat_direct") is True
+            or (
+                meta.get("team_group_chat") is True
+                and meta.get("loop_mode") == "normal"
+                and project_ref is None
+            )
         ):
+            extra_for_team = self._compose_extra_system(
+                meta.get("_ui_system_instructions"),
+                meta.get("_task_plan_guard_notice"),
+            )
+            extra_for_team = self._with_knowledge(extra_for_team, meta, project_ref)
             await self._get_team_chat().handle_turn(
                 msg=msg,
                 session=session,
                 sessions_mgr=sessions_mgr,
                 session_key=key,
-                workspace=chat_dir or self.workspace,
+                workspace=project_ref.project_dir if project_ref is not None else (chat_dir or self.workspace),
+                extra_system=extra_for_team,
             )
             return None
 
@@ -2277,6 +2286,13 @@ class BaseAgentLoop:
             default_filename="AGENTS.md",
         )
         model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
+        resolved_speaker_model = (
+            getattr(model_runtime, "active_model", None)
+            or getattr(model_runtime, "default_model", None)
+            or self.model
+        )
+        if meta.get("team_group_chat") is True and meta.get("speaker") == "supervisor":
+            meta["speaker_model"] = str(resolved_speaker_model)
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),
             meta.get("_task_plan_guard_notice"),
@@ -2401,7 +2417,14 @@ class BaseAgentLoop:
             session.metadata["_recent_skills"] = merged[-10:]
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
 
-        self._save_turn(session, all_msgs, 1 + len(history))
+        self._save_turn(
+            session,
+            all_msgs,
+            1 + len(history),
+            speaker=meta.get("speaker") if meta.get("team_group_chat") is True and isinstance(meta.get("speaker"), str) else None,
+            speaker_model=meta.get("speaker_model") if meta.get("team_group_chat") is True and isinstance(meta.get("speaker_model"), str) else None,
+            message_kind=meta.get("message_kind") if meta.get("team_group_chat") is True and isinstance(meta.get("message_kind"), str) else None,
+        )
         sessions_mgr.save(session)
 
         if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
@@ -2419,13 +2442,30 @@ class BaseAgentLoop:
             metadata=outbound_meta,
         )
 
-    def _save_turn(self, session: Session, messages: list[dict], skip: int) -> None:
+    def _save_turn(
+        self,
+        session: Session,
+        messages: list[dict],
+        skip: int,
+        *,
+        speaker: str | None = None,
+        speaker_model: str | None = None,
+        message_kind: str | None = None,
+    ) -> None:
         """Save new-turn messages into session, truncating large tool results."""
         for m in messages[skip:]:
             entry = dict(m)
             role, content = entry.get("role"), entry.get("content")
             if role == "assistant" and not content and not entry.get("tool_calls"):
                 continue  # skip empty assistant messages — they poison session context
+            if role == "assistant" and speaker and not entry.get("speaker"):
+                entry["speaker"] = speaker
+                if speaker_model:
+                    entry["speaker_model"] = speaker_model
+                if message_kind:
+                    entry["message_kind"] = message_kind
+            elif role == "user" and speaker and not entry.get("speaker"):
+                entry["speaker"] = "user"
             if role == "tool" and isinstance(content, str) and len(content) > self._TOOL_RESULT_MAX_CHARS:
                 cap = int(getattr(self, "max_tool_result_chars", self._TOOL_RESULT_MAX_CHARS))
                 # Skill instructions stay whole so later turns keep following them.

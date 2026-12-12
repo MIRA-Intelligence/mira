@@ -2756,6 +2756,9 @@ class UiChannel(BaseChannel):
                         },
                     )
                     if project_dir_path:
+                        proj_user_meta: dict[str, Any] = {"_user": True}
+                        if agent_profile == "team":
+                            proj_user_meta["speaker"] = "user"
                         self._get_session_manager(project_dir_path).append_ui_event(
                             key=(
                                 f"ui:{session_id}:run:{workflow_run_id}"
@@ -2765,7 +2768,7 @@ class UiChannel(BaseChannel):
                             role="user",
                             content=content,
                             msg_type="response",
-                            metadata={"_user": True},
+                            metadata=proj_user_meta,
                         )
                     elif loop_mode == "normal" and self.workspace is not None:
                         # Quick-chat sessions have no project dir; persist the user
@@ -2798,7 +2801,7 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
-                    if loop_mode == "normal" and agent_profile == "team":
+                    if agent_profile == "team":
                         metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True
