@@ -7,8 +7,13 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
+from mira_engine import deliveries
 from mira_engine.agent.harness.base import SubagentCompletionEvent, WorkflowHarness
-from mira_engine.agent.harness.declarative import load_workflow_harness, restore_workflow_harness
+from mira_engine.agent.harness.declarative import (
+    DeclarativeWorkflowHarness, load_workflow_harness, restore_workflow_harness,
+)
 from mira_engine.agent.harness.delivery import assignment_scope
 from mira_engine.agent.tools.skill import skill_loaded_scope
 
@@ -23,6 +28,7 @@ class WorkflowTurn:
         self.workspace = workspace
         self.active: WorkflowHarness | None = None
         self.extras: dict[str, Tool] = {}
+        self._attachments: list[dict] = []
         saved = metadata.get("_active_harness")
         if isinstance(saved, dict):
             # All markers can exist while the completion gate is still pending.
@@ -32,6 +38,7 @@ class WorkflowTurn:
         if harness is None or (self.active and self.active.name == harness.name):
             return
         self.active = harness
+        self._attachments.clear()
         self.extras.clear()
         self.extras.update((tool.name, tool) for tool in harness.extra_tools())
 
@@ -43,12 +50,27 @@ class WorkflowTurn:
     def checkpoint(self) -> dict[str, Any] | None:
         return self.active.to_metadata() if self.active else None
 
+    def track_attachments(self, cards: list[dict]) -> None:
+        if not isinstance(self.active, DeclarativeWorkflowHarness) or not self.active.spec.completion_gate:
+            return
+        for card in cards:
+            if card["kind"] == "mcp_bundle":
+                card["verification"] = "pending"
+                self._attachments.append(card.copy())
+
     def persist(self, metadata: dict[str, Any], final: str | None) -> None:
         if self.active is not None:
-            if self.active.should_clear_on_turn_end(final):
+            passed = self.active.should_clear_on_turn_end(final)
+            if passed:
                 metadata.pop("_active_harness", None)
             else:
                 metadata["_active_harness"] = self.active.to_metadata()
+            if self._attachments:
+                try:
+                    deliveries.record_checks(metadata, self.active, passed, self._attachments)
+                except Exception:
+                    # An unreadable or absent proof cannot change the workflow outcome.
+                    logger.debug("Attachment verification evidence unavailable")
 
     async def _guard(self, name: str, params: dict[str, Any]) -> str | None:
         if self.active:
