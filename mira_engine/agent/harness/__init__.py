@@ -33,6 +33,7 @@ from mira_engine.agent.harness.declarative import (
     parse_workflow_harness_spec,
     restore_workflow_harness,
 )
+from mira_engine.agent.harness.delivery import AssignmentSpec, SubmitResultTool, assignment_scope
 from mira_engine.agent.harness.guards import (
     GlobalAntiDriftGuard,
     check_blocking_sleep,
@@ -43,6 +44,7 @@ from mira_engine.agent.harness.guards import (
 
 __all__ = [
     "WORKFLOW_DIRECTIVE_TAG",
+    "AssignmentSpec",
     "CompletionGateSpec",
     "DeclarativeScriptTool",
     "DeclarativeWorkflowHarness",
@@ -51,10 +53,12 @@ __all__ = [
     "HelperToolSpec",
     "StageSpec",
     "SubagentCompletionEvent",
+    "SubmitResultTool",
     "WorkflowHarness",
     "WorkflowHarnessHook",
     "WorkflowHarnessSpec",
     "WorkflowStatus",
+    "assignment_scope",
     "check_blocking_sleep",
     "check_exec_read_spam",
     "check_global_venv_install",

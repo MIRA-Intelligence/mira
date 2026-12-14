@@ -109,6 +109,6 @@ class SkillTool(Tool):
             if raw_dir:
                 try:
                     callback(name, Path(raw_dir))
-                except Exception:
-                    pass
+                except (ValueError, OSError) as exc:
+                    return f"Error: cannot activate workflow for skill '{name}': {exc}"
         return content

@@ -106,7 +106,6 @@ async def test_runner_does_not_append_tool_error_hint_twice() -> None:
     out, event, _ = await runner._run_tool(
         spec,
         ToolCallRequest(id="tc1", name="fail_once", arguments={}),
-        {},
     )
     assert event["status"] == "error"
     assert out.count(TOOL_ERROR_HINT) == 1

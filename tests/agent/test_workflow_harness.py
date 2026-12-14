@@ -324,6 +324,10 @@ async def test_declarative_harness_helper_tool_delegation_lock_and_audit(tmp_pat
     locked = await harness.execution_guard("exec", {"command": "echo jump-ahead"})
     assert locked is not None and "wait_subagents" in locked
 
+    # Yielding a wait for a correction (or timeout) is not a completed barrier.
+    await harness.on_tool_result("wait_subagents", {}, '{"subagents":[{"id":"abc","status":"running"}]}')
+    assert await harness.execution_guard("exec", {"command": "echo still-running"})
+
     # 6. Once wait_subagents returns (even if a specialist failed), exec unlocks for recovery.
     await harness.on_tool_result("wait_subagents", {}, "Subagent [abc] finished with error")
     assert await harness.execution_guard("exec", {"command": "echo inspect-failure"}) is None

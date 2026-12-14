@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mira_engine.agent.harness.delivery import current_assignments
 from mira_engine.agent.subagent import DELEGATE_ROLES
 from mira_engine.agent.tools.base import UNSET, Tool, turn_value
 
@@ -124,16 +125,35 @@ class SpawnTool(Tool):
                 "enum": list(DELEGATE_ROLES),
                 "description": "Optional team role whose rules and tools the subagent follows.",
             }
+        required = ["task"]
+        if assignments := current_assignments():
+            props["assignment"] = {
+                "type": "string",
+                "enum": list(assignments),
+                "description": "Required workflow assignment, independent of any team role.",
+            }
+            required.append("assignment")
         return {
             "type": "object",
             "properties": props,
-            "required": ["task"],
+            "required": required,
         }
 
     async def execute(
-        self, task: str, label: str | None = None, role: str | None = None, **kwargs: Any
+        self, task: str, label: str | None = None, role: str | None = None,
+        assignment: str | None = None, **kwargs: Any,
     ) -> str:
         """Spawn a subagent to execute the given task."""
+        options = {}
+        assignments = current_assignments()
+        if assignments is None:
+            return "Error: Workflow task list unavailable. Repair the stage manifest before spawning."
+        if assignments:
+            if not isinstance(assignment, str) or assignment not in assignments:
+                return f"Error: assignment is required. Valid assignments: {', '.join(assignments)}."
+            options["assignment"] = assignments[assignment]
+        elif assignment is not None:
+            return "Error: No workflow assignment is active for this stage."
         if not self._is_team_mode():
             role = None
         else:
@@ -149,4 +169,5 @@ class SpawnTool(Tool):
             session_key=turn_value(self._runtime_session_key, self._session_key),
             workspace=turn_value(self._runtime_project_dir, self._project_dir),
             project_id=turn_value(self._runtime_project_id, self._project_id),
+            **options,
         )

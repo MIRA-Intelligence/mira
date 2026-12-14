@@ -543,7 +543,7 @@ async def test_run_agent_loop_error_and_max_iterations(tmp_path: Path) -> None:
         [{"role": "user", "content": "go"}],
         model_runtime=runtime_max,
     )
-    assert "limit of 1 tool calls" in final2
+    assert "limit of 1 iteration." in final2
     # The transcript ends on the notice, not on a bare tool result.
     assert messages2[-1] == {"role": "assistant", "content": final2}
 
@@ -577,7 +577,7 @@ async def test_run_agent_loop_reports_whether_final_text_was_streamed(tmp_path: 
         on_stream=_noop,
         on_stream_end=_noop,
     )
-    assert "limit of 1 tool calls" in final2
+    assert "limit of 1 iteration." in final2
     assert _final_content_streamed.get() is False
 
 

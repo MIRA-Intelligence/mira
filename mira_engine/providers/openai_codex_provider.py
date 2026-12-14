@@ -37,6 +37,10 @@ class CodexAPIError(RuntimeError):
         self.retry_after = retry_after
 
 
+class _CodexStreamProtocolError(httpx.ProtocolError):
+    """Protocol failure after Codex started sending its response."""
+
+
 class OpenAICodexProvider(LLMProvider):
     """Use Codex OAuth to call the Responses API."""
 
@@ -106,13 +110,16 @@ class OpenAICodexProvider(LLMProvider):
             )
         except Exception as e:
             logger.exception("Codex request failed: {}", _format_exception(e, self.proxy))
+            kind = _error_kind(e)
+            # Truncated bodies can mention "connection", a generic retry marker.
+            no_retry = _is_tls_cert_error(e) or (isinstance(e, httpx.ProtocolError) and kind is None)
             return LLMResponse(
                 content=f"Error calling Codex: {_format_exception(e, self.proxy)}",
                 finish_reason="error",
                 error_status_code=getattr(e, "status_code", None),
-                error_kind=_error_kind(e),
+                error_kind=kind,
                 error_retry_after_s=getattr(e, "retry_after", None),
-                error_should_retry=False if _is_tls_cert_error(e) else None,
+                error_should_retry=False if no_retry else None,
             )
 
     def get_default_model(self) -> str:
@@ -191,17 +198,22 @@ async def _request_codex_once(
             plan = subscription_quota.parse_codex_headers(
                 response.headers, account_id=headers.get("chatgpt-account-id", ""))
             subscription_quota.record(subscription_quota.CODEX, plan)
-            if response.status_code != 200:
+            try:
+                if response.status_code == 200:
+                    return await _consume_sse(response)
                 text = await response.aread()
-                message = _friendly_error(response.status_code, text.decode("utf-8", "ignore"))
-                if response.status_code == 429 and (detail := subscription_quota.plan_limit_message(plan)):
-                    message = f"{message} {detail}"
-                raise CodexAPIError(
-                    response.status_code,
-                    message,
-                    retry_after=LLMProvider._extract_retry_after_from_headers(response.headers),
-                )
-            return await _consume_sse(response)
+            except httpx.RemoteProtocolError as exc:
+                # Headers arrived: this isn't a pre-response disconnect, even if
+                # the transport reports the same message after a tool call.
+                raise _CodexStreamProtocolError(str(exc)) from exc
+            message = _friendly_error(response.status_code, text.decode("utf-8", "ignore"))
+            if response.status_code == 429 and (detail := subscription_quota.plan_limit_message(plan)):
+                message = f"{message} {detail}"
+            raise CodexAPIError(
+                response.status_code,
+                message,
+                retry_after=LLMProvider._extract_retry_after_from_headers(response.headers),
+            )
 
 
 def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -494,6 +506,11 @@ def _error_kind(exc: Exception) -> str | None:
     if isinstance(exc, httpx.TimeoutException):
         return "timeout"
     if isinstance(exc, httpx.NetworkError):
+        return "connection"
+    if (
+        isinstance(exc, httpx.RemoteProtocolError)
+        and str(exc) == "Server disconnected without sending a response."
+    ):
         return "connection"
     return None
 

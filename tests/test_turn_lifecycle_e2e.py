@@ -50,7 +50,7 @@ async def test_limit_hit_reaches_client_and_continue_has_context(tmp_path, ui_ch
     types = [p["type"] for p in sent]
     assert types[0] == "turn_started" and types[-1] == "turn_finished"
     assert sent[-1]["metadata"]["stop_reason"] == "max_iterations"
-    assert any(p["type"] == "response" and "limit of 3 tool calls" in p["content"] for p in sent)
+    assert any(p["type"] == "response" and "limit of 3 iterations" in p["content"] for p in sent)
     req = SimpleNamespace(match_info={"session_id": "chat-1"})
     assert json.loads((await ui_channel._handle_active_turns(req)).text)["active"] == []
 

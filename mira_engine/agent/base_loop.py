@@ -20,10 +20,11 @@ import re
 import time
 import uuid
 import weakref
-from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -32,6 +33,9 @@ from loguru import logger
 from mira_engine.observability import correlation_id, diagnostic_context, emit_event, opaque_ref
 
 from mira_engine.agent.context import ContextBuilder
+from mira_engine.agent.guards import GuardEngine
+from mira_engine.agent.guards.session import SessionGuard, Writer, answer_question, current_writer
+from mira_engine.agent.workflow_turn import WorkflowTurn, current_workflow
 from mira_engine.agent.token_usage import record_token_usage, track_token_usage
 from mira_engine.agent.hook import AgentHook, AgentHookContext, CompositeHook
 from mira_engine.agent.memory import Consolidator, Dream, MemoryStore, PrivateMemoryStore
@@ -45,7 +49,7 @@ from mira_engine.agent.skill_turn import (
     record_invoked_skills,
 )
 from mira_engine.agent.skills import SKILL_RESULT_MAX_CHARS, SKILL_TOOL_NAME
-from mira_engine.agent.subagent import SubagentManager
+from mira_engine.agent.subagent import SubagentManager, wait_progress
 from mira_engine.agent.tools.bg import BackgroundJobRegistry, BgTool
 from mira_engine.agent.tools.consult import ConsultRoleTool
 from mira_engine.agent.tools.cron import CronTool
@@ -66,7 +70,7 @@ from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
 from mira_engine.agent.tools.vault import VaultTool, search_progress
-from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool
+from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool, compact_wait_for_history
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -121,37 +125,6 @@ _turn_stop_reason: ContextVar[str] = ContextVar("mira_turn_stop_reason", default
 # The UI error code (utils/runtime.py) of a model refusal that ended the turn,
 # e.g. "credits_exhausted" for Mira AI, so the client can offer the fix.
 _turn_error_code: ContextVar[str | None] = ContextVar("mira_turn_error_code", default=None)
-_turn_harness_hook: ContextVar[AgentHook | None] = ContextVar("mira_turn_harness_hook", default=None)
-_turn_harness_state_provider: ContextVar[Callable[[], dict[str, Any] | None] | None] = ContextVar(
-    "mira_turn_harness_state_provider", default=None
-)
-_turn_on_tool_result: ContextVar[Callable[[str, dict[str, Any], str], Awaitable[None]] | None] = ContextVar(
-    "mira_turn_on_tool_result", default=None
-)
-_turn_harness_completion_guard: ContextVar[Callable[[str | None], Awaitable[str | None]] | None] = ContextVar(
-    "mira_turn_harness_completion_guard", default=None
-)
-
-
-@contextmanager
-def _harness_run_scope(
-    *,
-    turn_hook: AgentHook | None = None,
-    harness_state_provider: Callable[[], dict[str, Any] | None] | None = None,
-    on_tool_result: Callable[[str, dict[str, Any], str], Awaitable[None]] | None = None,
-    harness_completion_guard: Callable[[str | None], Awaitable[str | None]] | None = None,
-):
-    t1 = _turn_harness_hook.set(turn_hook)
-    t2 = _turn_harness_state_provider.set(harness_state_provider)
-    t3 = _turn_on_tool_result.set(on_tool_result)
-    t4 = _turn_harness_completion_guard.set(harness_completion_guard)
-    try:
-        yield
-    finally:
-        _turn_harness_completion_guard.reset(t4)
-        _turn_on_tool_result.reset(t3)
-        _turn_harness_state_provider.reset(t2)
-        _turn_harness_hook.reset(t1)
 
 
 # reconfigure_runtime: leave this setting as it is.
@@ -1162,6 +1135,8 @@ class BaseAgentLoop:
             if session.metadata.get("sensitivity") != outbound.SENSITIVE:
                 session.metadata["sensitivity"] = outbound.SENSITIVE
                 sessions_mgr.save(session)
+        if writer := current_writer.get():
+            writer.sensitive = scope.sensitive
         outbound.set_turn(scope)
         return scope
 
@@ -1391,6 +1366,11 @@ class BaseAgentLoop:
                 continue
             if compacted is None:
                 compacted = list(messages)
+            if msg.get("name") == "wait_subagents":
+                summary = compact_wait_for_history(content, cls._MID_TURN_STALE_TOOL_MAX_CHARS)
+                if summary is not None:
+                    compacted[idx] = {**msg, "content": summary}
+                    continue
             omitted = len(content) - (cls._MID_TURN_STALE_TOOL_HEAD + cls._MID_TURN_STALE_TOOL_TAIL)
             new_content = (
                 content[: cls._MID_TURN_STALE_TOOL_HEAD]
@@ -1419,14 +1399,11 @@ class BaseAgentLoop:
         active_provider: LLMProvider | None = None
         active_route = None
         loop_tokens_used = 0
-        base_hook = getattr(self, "_hook", None)
-        turn_hook = _turn_harness_hook.get()
-        harness_state_provider = _turn_harness_state_provider.get()
-        on_tool_result = _turn_on_tool_result.get()
-        if base_hook and turn_hook:
-            hook: AgentHook | None = CompositeHook([base_hook, turn_hook])
-        else:
-            hook = turn_hook or base_hook
+        hook = getattr(self, "_hook", None)
+        workflow = current_workflow.get()
+        writer = current_writer.get()
+        workspace = workflow.workspace if workflow else getattr(self, "workspace", None)
+        guards = GuardEngine(self.tools, workspace=workspace, limit=self.max_iterations)
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
         _turn_error_code.set(None)
@@ -1436,14 +1413,14 @@ class BaseAgentLoop:
 
             async def _stream_delta(delta: str) -> None:
                 out = stripper.feed(delta)
-                if out and on_stream:
+                if out and on_stream and not defer_stream:
                     await on_stream(out)
 
             async def _stream_reset() -> None:
                 # A provider retry/fallback restarts generation; drop
                 # the partial text so it is not duplicated.
                 stripper.reset()
-                if on_stream_end:
+                if on_stream_end and not defer_stream:
                     try:
                         await on_stream_end(resuming=False, reset=True)
                     except TypeError:
@@ -1452,6 +1429,10 @@ class BaseAgentLoop:
             return stripper, _stream_delta, _stream_reset
 
         while iteration < self.max_iterations:
+            if writer:
+                writer.step, writer.tool = iteration + 1, None
+                writer.accepting = iteration + 1 < self.max_iterations
+                writer.inject(messages)
             if turn_stop_guard is not None:
                 stop_message = await turn_stop_guard()
                 if stop_message is not None:
@@ -1469,6 +1450,19 @@ class BaseAgentLoop:
                 self.provider_factory is not None or self.role_provider_factory is not None
             )
             request_messages = self._compact_stale_tool_results(messages)
+            # Workflow text is provisional until its gate accepts it. Keep the
+            # transport streaming, but never publish a failed completion claim.
+            defer_stream = bool(workflow and workflow.active)
+            if workflow and workflow.active:
+                # Keep the dynamic status off the saved history and stable system prefix.
+                stage = workflow.active.status_snapshot().current_stage_id
+                guards.transition(stage)
+                if writer:
+                    writer.stage = stage
+                directive = workflow.active.build_iteration_directive()
+                if directive:
+                    request_messages = [*request_messages, {"role": "user", "content": directive}]
+            request_messages = guards.request(request_messages, step=iteration, limit=self.max_iterations)
             if not use_routed_runtime:
                 if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
@@ -1483,12 +1477,12 @@ class BaseAgentLoop:
                         on_stream_reset=_stream_reset,
                     )
                     trailing, clean_streamed = stripper.finalize()
-                    if trailing and on_stream:
+                    if trailing and on_stream and not defer_stream:
                         await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
-                    if on_stream_end:
+                    if on_stream_end and not defer_stream and not (writer and writer.instructions):
                         await on_stream_end(resuming=False)
                 else:
                     response = await self.provider.chat_with_retry(
@@ -1516,12 +1510,12 @@ class BaseAgentLoop:
                         on_stream_reset=_stream_reset,
                     )
                     trailing, clean_streamed = stripper.finalize()
-                    if trailing and on_stream:
+                    if trailing and on_stream and not defer_stream:
                         await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
-                    if on_stream_end:
+                    if on_stream_end and not defer_stream and not (writer and writer.instructions):
                         await on_stream_end(resuming=False)
                 else:
                     response, active_route = await model_runtime.chat(
@@ -1533,6 +1527,7 @@ class BaseAgentLoop:
                         reasoning_effort=self.reasoning_effort,
                     )
             await record_token_usage(response.usage, getattr(active_route, "model", None) or self.model)
+            guards.progress.usage(response.usage or {})
             if isinstance(response.usage, dict):
                 self._last_usage = {
                     "prompt_tokens": int(response.usage.get("prompt_tokens", 0) or 0),
@@ -1545,6 +1540,13 @@ class BaseAgentLoop:
             hook_ctx.response = response
             hook_ctx.usage = dict(response.usage or {})
             hook_ctx.tool_calls = list(response.tool_calls or [])
+
+            if writer and writer.instructions and iteration < self.max_iterations:
+                # The model answered an obsolete request. No tool call from this
+                # response has been admitted yet, so discard the whole batch.
+                if on_stream_end and not defer_stream and iteration_streamed:
+                    await _stream_reset()
+                continue
 
             if response.has_tool_calls:
                 if on_progress:
@@ -1577,6 +1579,16 @@ class BaseAgentLoop:
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
                     logger.info("Tool call: {} (arguments omitted)", tool_call.name)
+                    blocked = (
+                        "Error: Skipped because the user supplied a new instruction."
+                        if writer and writer.instructions else await guards.before_tool(tool_call)
+                    )
+                    if blocked is not None:
+                        emit_event("tool.blocked", tool=tool_call.name, reason="execution_guard")
+                        messages = self.context.add_tool_result(messages, tool_call.id, tool_call.name, blocked)
+                        hook_ctx.tool_results.append(blocked)
+                        hook_ctx.tool_events.append({"name": tool_call.name, "status": "blocked", "detail": blocked})
+                        continue
                     if tool_call.name in _INTERACTIVE_TOOL_NAMES and interactive_used is not None:
                         result = (
                             f"Error: '{tool_call.name}' was not executed because "
@@ -1602,6 +1614,8 @@ class BaseAgentLoop:
                         )
                         continue
                     tool_started = time.monotonic()
+                    if writer:
+                        writer.tool = tool_call.name
                     emit_event("tool.started", tool=tool_call.name)
                     if audit_hook:
                         skill_event = self._build_skill_invoked_event(
@@ -1611,7 +1625,8 @@ class BaseAgentLoop:
                         if skill_event:
                             await audit_hook(skill_event)
                     ping_task: asyncio.Task[None] | None = None
-                    if on_progress:
+                    # For an active UI wait the barrier itself emits structured heartbeats.
+                    if on_progress and not (tool_call.name == "wait_subagents" and wait_progress.get()):
                         ping_task = asyncio.create_task(self._activity_ping_loop(on_progress))
                     try:
                         manager = getattr(self, "subagents", None)
@@ -1635,6 +1650,8 @@ class BaseAgentLoop:
                         emit_event("tool.failed", level="ERROR", tool=tool_call.name, exception=exc)
                         raise
                     finally:
+                        if writer:
+                            writer.tool = None
                         emit_event("tool.finished", tool=tool_call.name,
                                    duration_ms=round((time.monotonic() - tool_started) * 1000, 2))
                         if ping_task is not None:
@@ -1648,12 +1665,14 @@ class BaseAgentLoop:
                         loaded_event = skill_read_details(tool_call.name, tool_call.arguments, result)
                         if loaded_event:
                             await audit_hook(loaded_event)
-                    if on_tool_result is not None:
+                    status = guards.tool_status(result)
+                    guards.after_tool(tool_call, result, status)
+                    if status == "ok" and workflow and workflow.active:
                         tool_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
-                        await on_tool_result(tool_call.name, tool_args, str(result or ""))
+                        await workflow.active.on_tool_result(tool_call.name, tool_args, str(result or ""))
                     hook_ctx.tool_results.append(result)
                     hook_ctx.tool_events.append(
-                        {"name": tool_call.name, "status": "ok", "detail": str(result)}
+                        {"name": tool_call.name, "status": status, "detail": str(result)}
                     )
                 # Finish the batch's tool-result protocol, but never ask the model
                 # to continue after a durable user-input/control boundary.
@@ -1668,6 +1687,14 @@ class BaseAgentLoop:
                         if hook:
                             await hook.after_iteration(hook_ctx)
                         break
+                if guards.stop:
+                    final_content = guards.checkpoint(guards.stop.guidance, workflow.checkpoint() if workflow else None)
+                    messages = self.context.add_assistant_message(messages, final_content)
+                    set_turn_stop_reason(TURN_STOPPED)
+                    hook_ctx.final_content, hook_ctx.stop_reason = final_content, guards.stop.reason
+                    if hook:
+                        await hook.after_iteration(hook_ctx)
+                    break
             else:
                 clean = self._strip_think(response.content)
                 if response.finish_reason == "error":
@@ -1684,8 +1711,8 @@ class BaseAgentLoop:
 
                         final_content = format_rate_limit_checkpoint(
                             error_text=final_content,
-                            harness_state=harness_state_provider() if harness_state_provider else None,
-                            workspace=self.workspace,
+                            harness_state=workflow.checkpoint() if workflow else None,
+                            workspace=workspace,
                         )
                     # Save a neutral placeholder so the session doesn't end
                     # with an orphaned user message (consecutive users cause
@@ -1709,30 +1736,34 @@ class BaseAgentLoop:
                 )
                 if hook:
                     clean = hook.finalize_content(hook_ctx, clean)
-                if iteration < self.max_iterations:
-                    continuation = None
-                    if completion_guard is not None:
-                        continuation = await completion_guard(clean)
-                    if continuation is None:
-                        h_guard = _turn_harness_completion_guard.get()
-                        if h_guard is not None:
-                            continuation = await h_guard(clean)
-                    if continuation:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"{self._AUTO_CONTINUE_MARKER}\n"
-                                    f"{continuation}"
-                                ),
-                            }
+                continuation = await completion_guard(clean) if completion_guard else None
+                exhausted = False
+                if continuation is None and workflow and workflow.active:
+                    continuation = await workflow.active.completion_guard(clean)
+                    exhausted = workflow.active.completion_exhausted
+                if continuation:
+                    if exhausted or iteration >= self.max_iterations:
+                        final_content = guards.checkpoint(
+                            "Stopped before verification passed.\n" + continuation,
+                            workflow.checkpoint() if workflow else None,
                         )
-                        hook_ctx.final_content = None
-                        hook_ctx.stop_reason = "contract_continuation"
+                        messages[-1] = {"role": "assistant", "content": final_content}
+                        set_turn_stop_reason(TURN_STOPPED if exhausted else TURN_MAX_ITERATIONS)
+                        hook_ctx.final_content, hook_ctx.stop_reason = final_content, "incomplete"
                         if hook:
                             await hook.after_iteration(hook_ctx)
-                        continue
+                        break
+                    messages.append({"role": "user", "content": f"{self._AUTO_CONTINUE_MARKER}\n{continuation}"})
+                    hook_ctx.final_content = None
+                    hook_ctx.stop_reason = "contract_continuation"
+                    if hook:
+                        await hook.after_iteration(hook_ctx)
+                    continue
                 final_content = clean
+                if defer_stream and on_stream and iteration_streamed and clean:
+                    await on_stream(clean)
+                    if on_stream_end:
+                        await on_stream_end(resuming=False)
                 _final_content_streamed.set(iteration_streamed)
                 # "length": the reply was cut off by the output token limit.
                 set_turn_stop_reason(
@@ -1751,14 +1782,18 @@ class BaseAgentLoop:
             logger.warning("Max iterations ({}) reached", self.max_iterations)
             final_content = (
                 f"I stopped before finishing: this turn reached the limit of "
-                f"{self.max_iterations} tool calls. Reply \"continue\" and I will pick up "
+                f"{self.max_iterations} iteration{'s' if self.max_iterations != 1 else ''}. "
+                "Reply \"continue\" and I will pick up "
                 "where I left off, or break the task into smaller steps."
             )
+            if workflow and workflow.active:
+                final_content = guards.checkpoint(final_content, workflow.checkpoint())
             # Close the turn in the transcript too, so the saved session does not
             # end on a bare tool result and the next message reads as a follow-up.
             messages = self.context.add_assistant_message(messages, final_content)
             set_turn_stop_reason(TURN_MAX_ITERATIONS)
 
+        guards.finish(_turn_stop_reason.get())
         self._last_loop_tokens_used = loop_tokens_used
         return final_content, tools_used, messages
 
@@ -1778,8 +1813,10 @@ class BaseAgentLoop:
             control = (msg.metadata or {}).get("_control")
             if control and await self._handle_control(msg, control):
                 continue
-            if msg.content.strip().lower() == "/stop":
+            if msg.content.strip().lower() == "/stop" and (msg.metadata or {}).get("busy_action") not in ("ask", "steer"):
                 await self._handle_stop(msg)
+            elif (msg.metadata or {}).get("busy_action"):
+                self._schedule_dispatch(msg)
             elif self._command_router.is_priority(msg.content):
                 project_ref = self._project_ref_from_metadata(msg.metadata)
                 key = (
@@ -1807,14 +1844,26 @@ class BaseAgentLoop:
                 if response is not None:
                     await self.bus.publish_outbound(response)
             else:
-                project_ref = self._project_ref_from_metadata(msg.metadata)
-                effective_key = (
-                    UNIFIED_SESSION_KEY if self._unified_session and not msg.session_key_override else msg.session_key
-                )
-                effective_key = self._scoped_session_key(project_ref, effective_key)
-                task = asyncio.create_task(self._dispatch(msg))
-                self._active_tasks.setdefault(effective_key, []).append(task)
-                task.add_done_callback(self._make_dispatch_done_callback(msg, effective_key))
+                self._schedule_dispatch(msg)
+
+    @cached_property
+    def _session_guards(self) -> weakref.WeakValueDictionary[str, SessionGuard]:
+        return weakref.WeakValueDictionary()
+
+    def _dispatch_key(self, msg: InboundMessage) -> str:
+        key = msg.session_key
+        if msg.channel == "system":
+            # A completion notification is a writer for the originating conversation.
+            key = msg.chat_id if ":" in msg.chat_id else "cli:direct"
+        elif getattr(self, "_unified_session", False) and not msg.session_key_override:
+            key = UNIFIED_SESSION_KEY
+        return self._scoped_session_key(self._project_ref_from_metadata(msg.metadata), key)
+
+    def _schedule_dispatch(self, msg: InboundMessage) -> None:
+        key = self._dispatch_key(msg)
+        task = asyncio.create_task(self._dispatch(msg))
+        self._active_tasks.setdefault(key, []).append(task)
+        task.add_done_callback(self._make_dispatch_done_callback(msg, key))
 
     def _make_dispatch_done_callback(
         self, msg: InboundMessage, effective_key: str
@@ -1825,6 +1874,8 @@ class BaseAgentLoop:
             active = self._active_tasks.get(effective_key, [])
             if task in active:
                 active.remove(task)
+                if not active:
+                    self._active_tasks.pop(effective_key, None)
             if task.cancelled():
                 return
             try:
@@ -1896,16 +1947,40 @@ class BaseAgentLoop:
             emit_event("agent.stop.completed", count=total)
 
     async def _handle_stop_with_context(self, msg: InboundMessage) -> int:
-        project_ref = self._project_ref_from_metadata(msg.metadata)
-        raw_key = (
-            UNIFIED_SESSION_KEY
-            if getattr(self, "_unified_session", False) and not msg.session_key_override
-            else msg.session_key
-        )
-        scoped_key = self._scoped_session_key(project_ref, raw_key)
-        cancelled, sub_cancelled, background_cancelled = await self._cancel_session_work(
-            scoped_key, chat_id=msg.chat_id
-        )
+        scoped_key = self._dispatch_key(msg)
+        meta = msg.metadata or {}
+        # A typed /stop has its own new message ID. Only a stop frame targets
+        # a specific writer; never let a delayed click kill its successor.
+        target = meta.get("turn_id") if "_stop_request_id" in meta and meta.get("loop_mode") == "normal" else None
+        if isinstance(target, str) and target:
+            guard = self._session_guards.get(scoped_key)
+            if not guard:
+                return await self._stop_ack(msg, 0, 0, 0)
+            owner = guard.owner
+            task = guard.tasks.get(target)
+            if not task or not owner or target != owner.turn_id:
+                cancelled = int(bool(task and task.cancel()))
+                if task:
+                    await asyncio.gather(task, return_exceptions=True)
+                await self._side_reply(
+                    msg, "stop", owner, "Request cancelled." if cancelled else "That request is no longer active.",
+                )
+                return cancelled
+            owner.accepting = False
+            guard.drained.clear()
+            try:
+                counts = await self._cancel_session_work(
+                    scoped_key, chat_id=msg.chat_id, target_task=task, turn_id=target,
+                )
+                return await self._stop_ack(msg, *counts)
+            finally:
+                guard.drained.set()
+        counts = await self._cancel_session_work(scoped_key, chat_id=msg.chat_id)
+        return await self._stop_ack(msg, *counts)
+
+    async def _stop_ack(
+        self, msg: InboundMessage, cancelled: int, sub_cancelled: int, background_cancelled: int,
+    ) -> int:
         total = cancelled + sub_cancelled + background_cancelled
         content = f"⏹ Stopped {total} task(s)." if total else "No active task to stop."
         metadata = dict(msg.metadata or {})
@@ -1949,10 +2024,11 @@ class BaseAgentLoop:
         return str(meta.get("speaker") or speaker)
 
     async def _cancel_session_work(
-        self, scoped_key: str, *, chat_id: str | None = None
+        self, scoped_key: str, *, chat_id: str | None = None,
+        target_task: asyncio.Task | None = None, turn_id: str | None = None,
     ) -> tuple[int, int, int]:
         """Cancel agent, subagent and background work owned by a session."""
-        tasks = self._active_tasks.pop(scoped_key, [])
+        tasks = [target_task] if target_task else self._active_tasks.pop(scoped_key, [])
         cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
         for t in tasks:
             try:
@@ -1960,18 +2036,102 @@ class BaseAgentLoop:
             except (asyncio.CancelledError, Exception):
                 pass
         broker.cancel_session(scoped_key)
-        sub_cancelled = await self.subagents.cancel_by_session(scoped_key)
+        scope = {"turn_id": turn_id} if turn_id else {}
+        sub_cancelled = await self.subagents.cancel_by_session(scoped_key, **scope)
         if chat_id:
             from mira_engine.agent.interactions import INTERACTIONS
 
             INTERACTIONS.cancel_session(chat_id)
         registry = getattr(self, "_bg_registry", None)
         background_cancelled = (
-            await registry.kill_by_session(scoped_key) if registry is not None else 0
+            await registry.kill_by_session(scoped_key, **scope) if registry is not None else 0
         )
         return cancelled, sub_cancelled, background_cancelled
 
     async def _dispatch(self, msg: InboundMessage) -> None:
+        key = self._dispatch_key(msg)
+        guard = self._session_guards.setdefault(key, SessionGuard())
+        meta = msg.metadata or {}
+        turn_id = meta.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id:
+            turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+            if msg.channel == "ui":
+                msg.metadata = {**meta, "turn_id": turn_id}
+        if turn_id in guard.tasks:
+            return  # duplicate delivery of a live request
+        task = asyncio.current_task()
+        assert task is not None
+        guard.tasks[turn_id] = task
+        try:
+            action = guard.action(msg)
+            owner = guard.owner
+            if action not in ("write", "queue"):
+                await self._handle_side_message(msg, key, action, owner)
+                return
+            if action == "queue" and owner:
+                await self._side_reply(msg, "queue", owner, "已排队，当前任务结束后执行。 / Queued after the current task.")
+            async with guard.write(msg, turn_id) as writer:
+                if action == "queue" and self.sessions.get_or_create(msg.session_key).metadata.get("_active_harness"):
+                    # A checkpoint is not a handoff to an unrelated job.
+                    await self._side_reply(
+                        msg, "queue", owner,
+                        "原工作流尚未完成，新任务未启动，请在新对话中发送。 / Workflow paused. Open a new chat for this task.",
+                    )
+                    return
+                await self._dispatch_writer(msg, writer)
+        finally:
+            guard.tasks.pop(turn_id, None)
+
+    async def _side_reply(
+        self, msg: InboundMessage, action: str, owner: Writer | None, text: str,
+    ) -> None:
+        meta = msg.metadata or {}
+        await self.bus.publish_outbound(OutboundMessage(
+            channel=msg.channel, chat_id=msg.chat_id, content=text,
+            metadata={
+                "_side_reply": True, "busy_action": action, "turn_id": meta.get("turn_id"),
+                "parent_turn_id": owner.turn_id if owner else meta.get("target_turn_id"),
+                **({"sensitivity": outbound.SENSITIVE} if (
+                    (owner and owner.sensitive) or meta.get("sensitivity") == outbound.SENSITIVE
+                ) else {}),
+            },
+        ))
+
+    async def _handle_side_message(
+        self, msg: InboundMessage, key: str, action: str, owner: Writer | None,
+    ) -> None:
+        meta = msg.metadata or {}
+        target = meta.get("target_turn_id")
+        if not owner or owner.chat_id != msg.chat_id or (target and owner.turn_id != target):
+            text = "目标任务已结束或已切换，未执行新任务。 / The target turn is no longer active."
+        elif msg.media or meta.get("selected_skill_ids") or not msg.content.strip():
+            text = "追问和补充仅支持文字，请将其他任务排队。 / Queue attachments or skills as a new task."
+        elif action == "steer":
+            if not owner.accepting:
+                text = "当前任务正在结束，请稍后重新发送。 / The writer is finishing. Please resend."
+            elif meta.get("sensitivity") == outbound.SENSITIVE and not owner.sensitive:
+                text = "不能把私密指令加入普通任务。 / Cannot steer a non-private task with private input."
+            else:
+                owner.steer(msg.content)
+                text = "补充指令已收到，将在下一步处理。 / Instruction received for the next step."
+        elif action == "ask":
+            sensitive = owner.sensitive or meta.get("sensitivity") == outbound.SENSITIVE or outbound.is_marked(session_key=key)
+            token = outbound.set_turn(outbound.TurnScope(
+                session_key=key, channel=msg.channel, chat_id=msg.chat_id,
+                sensitivity=outbound.SENSITIVE if sensitive else "normal",
+            ))
+            try:
+                jobs = self.subagents.turn_status(key, owner.turn_id)
+                text = await answer_question(self.provider, self.model, msg.content, owner, jobs)
+                await self._side_reply(msg, action, owner, self._strip_think(text) or "No answer available.")
+            finally:
+                outbound.current_turn.reset(token)
+            return
+        else:
+            text = "Unsupported busy action."
+        await self._side_reply(msg, action, owner, text)
+
+    async def _dispatch_writer(self, msg: InboundMessage, writer: Writer) -> None:
         metadata = msg.metadata or {}
         request_id = correlation_id(metadata.get("_diagnostic_request_id"))
         started = time.monotonic()
@@ -1982,12 +2142,24 @@ class BaseAgentLoop:
             # Only the UI renders turn state; other channels would print the
             # empty lifecycle messages.
             lifecycle = msg.channel == "ui"
-            turn_id = metadata.get("turn_id") if isinstance(metadata.get("turn_id"), str) else None
-            turn_id = turn_id or f"turn-{uuid.uuid4().hex[:12]}"
+            turn_id = writer.turn_id
             if lifecycle:
                 await self._publish_turn_event(msg, turn_id, "started")
+
+            async def show_wait(snapshot: dict[str, Any] | None) -> None:
+                # Activity pings are live-only: neither chat history nor LLM context.
+                await self.bus.publish_outbound(OutboundMessage(
+                    channel=msg.channel, chat_id=msg.chat_id, content="Mira is working...",
+                    metadata={
+                        **{k: metadata[k] for k in ("project_id", "workflow_run_id") if k in metadata},
+                        "turn_id": turn_id, "_progress": True, "_activity_ping": True,
+                        "_subagent_wait": snapshot,
+                    },
+                ))
+
             set_turn_stop_reason(TURN_COMPLETED)
             stop_reason: str | None = None
+            wait_token = wait_progress.set(show_wait if lifecycle else None)
             try:
                 await self._dispatch_with_context(msg)
             except asyncio.CancelledError:
@@ -1999,6 +2171,10 @@ class BaseAgentLoop:
                 emit_event("agent.dispatch.failed", level="ERROR", exception=exc)
                 raise
             finally:
+                writer.accepting = False
+                if writer.instructions and lifecycle and stop_reason != TURN_STOPPED:
+                    await self._side_reply(msg, "steer", writer, "有补充指令未执行，请重新发送。 / Unapplied instruction; please resend.")
+                wait_progress.reset(wait_token)
                 emit_event("agent.dispatch.finished",
                            duration_ms=round((time.monotonic() - started) * 1000, 2))
                 # Exactly one turn_finished per turn, however it ended, so the
@@ -2531,102 +2707,16 @@ class BaseAgentLoop:
             await self._audit_turn_skills(
                 audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
             )
-        from mira_engine.agent.harness.base import (
-            SubagentCompletionEvent,
-            WorkflowHarness,
-            WorkflowHarnessHook,
-        )
-        from mira_engine.agent.harness.declarative import (
-            load_workflow_harness,
-            restore_workflow_harness,
-        )
-        from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
-        from mira_engine.agent.tools.skill import skill_loaded_scope
-
         harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
-        active_harness: list[WorkflowHarness | None] = [None]
-        registered_extra_tools: list[str] = []
-
-        def _unregister_harness_tools() -> None:
-            while registered_extra_tools:
-                self.tools.unregister(registered_extra_tools.pop())
-
-        def _register_harness_tools(h: WorkflowHarness) -> None:
-            _unregister_harness_tools()
-            for extra_tool in h.extra_tools():
-                if not self.tools.has(extra_tool.name):
-                    self.tools.register(extra_tool)
-                    registered_extra_tools.append(extra_tool.name)
-
-        # Restore persisted workflow harness for seamless multi-turn / 429 resume.
-        if isinstance(session.metadata, dict) and isinstance(session.metadata.get("_active_harness"), dict):
-            restored = restore_workflow_harness(
-                session.metadata["_active_harness"],
-                workspace=harness_workspace,
-            )
-            if restored is not None and not restored.status_snapshot().is_complete:
-                active_harness[0] = restored
-                _register_harness_tools(restored)
-
-        # Also activate immediately if a selected skill directory contains harness.yaml.
-        if active_harness[0] is None and selected_skills:
+        workflow = WorkflowTurn(harness_workspace, session.metadata or {})
+        if not workflow.active and selected_skills:
+            skills = {s["name"]: s for s in ctx.skills.list_skills(filter_unavailable=False)}
             for sk_name in selected_skills:
-                sk_meta = next((s for s in ctx.skills.list_skills(filter_unavailable=False) if s["name"] == sk_name), None)
+                sk_meta = skills.get(sk_name)
                 if sk_meta and sk_meta.get("path"):
-                    loaded = load_workflow_harness(
-                        Path(sk_meta["path"]).parent,
-                        workspace=harness_workspace,
-                        fallback_name=sk_name,
-                    )
-                    if loaded is not None:
-                        active_harness[0] = loaded
-                        _register_harness_tools(loaded)
+                    workflow.load(sk_name, Path(sk_meta["path"]).parent)
+                    if workflow.active:
                         break
-
-        def _on_skill_loaded(skill_name: str, skill_dir: Path) -> None:
-            loaded = load_workflow_harness(
-                skill_dir,
-                workspace=harness_workspace,
-                fallback_name=skill_name,
-            )
-            if loaded is None:
-                return
-            if active_harness[0] is not None and active_harness[0].name == loaded.name:
-                return
-            active_harness[0] = loaded
-            _register_harness_tools(loaded)
-
-        global_guard = GlobalAntiDriftGuard(
-            has_read_file=self.tools.has("read_file"),
-            has_bg_tool=self.tools.has("bg"),
-            workspace=harness_workspace,
-        )
-
-        async def _turn_execution_guard(tool_name: str, params: dict[str, Any]) -> str | None:
-            blocked = await global_guard(tool_name, params)
-            if blocked is not None:
-                return blocked
-            h = active_harness[0]
-            if h is not None:
-                return await h.execution_guard(tool_name, params)
-            return None
-
-        async def _turn_on_tool_result(tool_name: str, params: dict[str, Any], result: str) -> None:
-            h = active_harness[0]
-            if h is not None:
-                await h.on_tool_result(tool_name, params, result)
-
-        async def _turn_harness_completion(final_text: str | None) -> str | None:
-            h = active_harness[0]
-            if h is not None:
-                return await h.completion_guard(final_text)
-            return None
-
-        class _DynamicHarnessHook(AgentHook):
-            async def before_iteration(self, context: AgentHookContext) -> None:
-                h = active_harness[0]
-                if h is not None:
-                    await WorkflowHarnessHook(h).before_iteration(context)
 
         run_kwargs: dict[str, Any] = {
             "model_runtime": model_runtime,
@@ -2641,28 +2731,6 @@ class BaseAgentLoop:
         if on_stream_end is not None:
             run_kwargs["on_stream_end"] = on_stream_end
 
-        async def _on_subagent_finished(record: Any) -> None:
-            h = active_harness[0]
-            if h is None:
-                return
-            await h.on_subagent_finished(
-                SubagentCompletionEvent(
-                    task_id=str(getattr(record, "task_id", "")),
-                    label=str(getattr(record, "label", "")),
-                    role=getattr(record, "role", None),
-                    status=str(getattr(record, "status", "error")),
-                    result=str(getattr(record, "result", "") or ""),
-                    started_at=float(getattr(record, "started_at", time.time())),
-                    finished_at=float(getattr(record, "finished_at", None) or time.time()),
-                )
-            )
-
-        subagent_mgr = getattr(self, "subagents", None)
-        completion_ctx = (
-            subagent_mgr.completion_scope(_on_subagent_finished)
-            if subagent_mgr is not None and hasattr(subagent_mgr, "completion_scope")
-            else nullcontext()
-        )
         await self._emit_activity_ping(progress_cb)
         team_scope_ctx = (
             self.subagents.team_presentation_scope(team_presentation)
@@ -2679,33 +2747,11 @@ class BaseAgentLoop:
             )
         else:
             restrict_ctx = nullcontext()
-        try:
-            with (
-                skill_loaded_scope(_on_skill_loaded),
-                restrict_ctx,
-                self.tools.with_execution_guard(_turn_execution_guard),
-                completion_ctx,
-                team_scope_ctx,
-                _harness_run_scope(
-                    turn_hook=_DynamicHarnessHook(),
-                    harness_state_provider=lambda: (
-                        active_harness[0].to_metadata() if active_harness[0] is not None else None
-                    ),
-                    on_tool_result=_turn_on_tool_result,
-                    harness_completion_guard=_turn_harness_completion,
-                ),
-            ):
-                final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
-        finally:
-            _unregister_harness_tools()
+        with restrict_ctx, team_scope_ctx, workflow.bind(self.tools, getattr(self, "subagents", None)):
+            final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
 
         if isinstance(session.metadata, dict):
-            h = active_harness[0]
-            if h is not None:
-                if h.should_clear_on_turn_end(final_content):
-                    session.metadata.pop("_active_harness", None)
-                else:
-                    session.metadata["_active_harness"] = h.to_metadata()
+            workflow.persist(session.metadata, final_content)
 
         if final_content is None:
             final_content = "I've completed processing but have no response to give."
@@ -2791,7 +2837,8 @@ class BaseAgentLoop:
                 if entry.get("name") == SKILL_TOOL_NAME:
                     cap = max(cap, SKILL_RESULT_MAX_CHARS)
                 if len(content) > cap:
-                    entry["content"] = content[:cap] + "\n... (truncated)"
+                    summary = compact_wait_for_history(content, cap) if entry.get("name") == "wait_subagents" else None
+                    entry["content"] = summary or content[:cap] + "\n... (truncated)"
             elif role == "user":
                 if isinstance(content, str) and content.startswith(ContextBuilder._RUNTIME_CONTEXT_TAG):
                     # Strip the runtime-context prefix, keep only the user text.
@@ -2964,13 +3011,16 @@ class BaseAgentLoop:
             started = time.monotonic()
             scope_token = outbound.current_turn.set(None)
             try:
-                await self._connect_mcp()
-                response = await self._process_message(
-                    msg,
-                    session_key=session_key,
-                    on_progress=on_progress,
-                    audit_hook=audit_hook,
-                )
+                key = self._scoped_session_key(self._project_ref_from_metadata(msg.metadata), session_key)
+                guard = self._session_guards.setdefault(key, SessionGuard())
+                async with guard.write(msg, f"direct-{uuid.uuid4().hex}"):
+                    await self._connect_mcp()
+                    response = await self._process_message(
+                        msg,
+                        session_key=session_key,
+                        on_progress=on_progress,
+                        audit_hook=audit_hook,
+                    )
             except asyncio.CancelledError:
                 emit_event("agent.direct.cancelled")
                 raise

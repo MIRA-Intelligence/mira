@@ -18,6 +18,34 @@ _HEAD_CHARS = 2_400
 _TAIL_CHARS = 1_400
 
 
+def compact_wait_for_history(content: str, cap: int) -> str | None:
+    """Compact the payload, never cut a receipt or its JSON envelope in half.
+
+    The character budget applies to previews; the bounded set of job ids,
+    statuses and artifact references must survive even a very small budget.
+    """
+    try:
+        rows = json.loads(content)["subagents"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        return None
+    fields = ("id", "status", "role", "assignment", "stop_reason", "delivery", "full_result_path",
+              "started_at", "finished_at", "duration_s", "iterations", "tool_attempts")
+    summaries = [{key: row[key] for key in fields if key in row} for row in rows]
+    payload = {"subagents": summaries}
+    remaining = max(0, cap - len(json.dumps(payload, ensure_ascii=False))) // len(rows)
+    for row, summary in zip(rows, summaries):
+        if row.get("label"):
+            summary["label"] = str(row["label"])[:80]
+        # A successful structured job's result duplicates its delivery receipt.
+        if not row.get("delivery") and isinstance(row.get("result"), str):
+            summary["result"] = row["result"][:remaining]
+            if row.get("result_truncated") or len(row["result"]) > remaining:
+                summary["result_truncated"] = True
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def _compact_subagent_record(
     record: dict[str, Any],
     *,
@@ -86,7 +114,8 @@ class WaitSubagentsTool(Tool):
         return (
             "Wait until subagents started with spawn finish, then return each one's id, "
             "label, role, status (ok, error, stopped, cancelled, or running if the wait "
-            "timed out), start and finish times, and result summary (oversized results "
+            "timed out), stop_reason, start and finish times, delivery receipt if submitted, "
+            "and result summary (oversized results "
             "are persisted to disk with full_result_path). Use it as a barrier "
             "between phases: spawn several subagents in parallel, then wait for all of "
             "them before the next step. Results returned here are not reported again. "

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mira_engine.agent.harness.delivery import Assignments
 from mira_engine.agent.hook import AgentHook, AgentHookContext
 from mira_engine.agent.tools.base import Tool
 
@@ -51,6 +52,9 @@ class SubagentCompletionEvent:
     result: str
     started_at: float
     finished_at: float
+    stop_reason: str | None = None
+    assignment: str | None = None
+    delivery: dict | None = None
 
 
 class WorkflowHarness(ABC):
@@ -82,6 +86,15 @@ class WorkflowHarness(ABC):
     async def completion_guard(self, final_content: str | None) -> str | None:
         """Return a continuation prompt to reject premature completion, or None."""
         return None
+
+    @property
+    def completion_exhausted(self) -> bool:
+        """True when the last rejection exhausted all allowed retries."""
+        return False
+
+    def assignments(self) -> Assignments | None:
+        """Return named jobs, {} for ordinary spawn, or None for an invalid task list."""
+        return {}
 
     def extra_tools(self) -> list[Tool]:
         """Return workflow-scoped tools to register while this harness is active."""
