@@ -92,7 +92,8 @@ class ExactRepeatGuard:
                 return GuardDecision(
                     Action.STOP,
                     "tool_loop",
-                    "Stopped after repeated identical tool calls. "
+                    "已停止本回合：连续重复相同的工具调用，请利用已有结果或调整策略。\n"
+                    "Tool loop guard: Stopped after repeated identical tool calls. "
                     "Use the previous result or change strategy before resuming.",
                 )
             return GuardDecision(

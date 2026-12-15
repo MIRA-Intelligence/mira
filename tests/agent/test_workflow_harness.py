@@ -602,4 +602,3 @@ async def test_spawn_tool_hides_team_roles_outside_team_profile_and_tool_hint_us
         ]
     )
     assert hint == 'spawn("environment-manager", role="student"), spawn("tutorial-scanner")'
-
