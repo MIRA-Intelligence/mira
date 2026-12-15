@@ -33,10 +33,19 @@ def _stat_signature(path: Path) -> tuple[int, int] | None:
     return (st.st_mtime_ns, st.st_size)
 
 
+_INDEX_CACHE_MAX = 64
+_FILE_CACHE_MAX = 512
+
+
 def invalidate_skill_caches() -> None:
     """Drop every memoised skill scan (tests and plugin install paths)."""
     _index_cache.clear()
     _file_cache.clear()
+    try:
+        from mira_engine.agent import skill_plugins as _sp
+        _sp._MODULE_BUILTIN_MANIFEST_CACHE.clear()
+    except Exception:
+        pass
 
 
 # ── skill listing / invocation ─────────────────────────────────────────
@@ -185,6 +194,8 @@ class SkillsLoader:
         if cached is not None and now - cached[0] < _INDEX_TTL_S and cached[1] == self._index_fingerprint():
             return cached[2]
         index = self._build_index()
+        if len(_index_cache) >= _INDEX_CACHE_MAX:
+            _index_cache.pop(next(iter(_index_cache)), None)
         _index_cache[key] = (now, self._index_fingerprint(), index)
         return index
 
@@ -240,6 +251,8 @@ class SkillsLoader:
             content = path.read_text(encoding="utf-8")
         except OSError:
             return None
+        if len(_file_cache) >= _FILE_CACHE_MAX:
+            _file_cache.pop(next(iter(_file_cache)), None)
         _file_cache[key] = (sig[0], sig[1], content, SkillsLoader._parse_frontmatter(content))
         return content
 

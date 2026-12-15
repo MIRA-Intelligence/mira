@@ -779,6 +779,19 @@ class WeixinChannel(BaseChannel):
     # Media download  (matches media-download.ts + pic-decrypt.ts)
     # ------------------------------------------------------------------
 
+    async def transcribe_audio(self, path: str) -> str | None:
+        """Transcribe downloaded voice media when a transcription backend is available."""
+        try:
+            from mira_engine.providers.transcription import GroqTranscriptionProvider
+
+            api_key = getattr(self.config, "groq_api_key", "") or os.environ.get("GROQ_API_KEY", "")
+            if not api_key:
+                return None
+            return await GroqTranscriptionProvider(api_key=api_key).transcribe(Path(path)) or None
+        except Exception as exc:
+            logger.debug("Weixin voice transcription unavailable for {}: {}", path, exc)
+            return None
+
     async def _download_media_item(
         self,
         typed_item: dict,

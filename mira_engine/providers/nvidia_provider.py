@@ -99,14 +99,31 @@ def _is_ssl_eof_error(exc: Exception) -> bool:
     return "EOF occurred in violation of protocol" in text or "SSLEOFError" in text
 
 
+def _curl_escape(value: str) -> str:
+    """Escape a string for safe inclusion inside a double-quoted curl config value."""
+    cleaned = value.replace("\r", " ").replace("\n", " ")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _secure_temp_file(content: bytes) -> str:
     fd, path = tempfile.mkstemp(prefix="mira-nvidia-")
+    fd_owned = True
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        fd_owned = False
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
     except Exception:
-        os.close(fd)
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
         raise
     return path
 
@@ -121,13 +138,13 @@ def _curl_json_post(
     body_file = _secure_temp_file(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     out_file = _secure_temp_file(b"")
     config_lines = [
-        f'url = "{endpoint}"',
+        f'url = "{_curl_escape(endpoint)}"',
         'request = "POST"',
-        f'header = "Authorization: Bearer {api_key}"',
+        f'header = "Authorization: Bearer {_curl_escape(api_key)}"',
         'header = "Content-Type: application/json"',
         'header = "Accept: application/json"',
-        f'data-binary = "@{body_file}"',
-        f'output = "{out_file}"',
+        f'data-binary = "@{_curl_escape(body_file)}"',
+        f'output = "{_curl_escape(out_file)}"',
         f'max-time = {timeout}',
         'write-out = "\\n%{http_code}\\n%{content_type}"',
         "silent",
@@ -136,7 +153,7 @@ def _curl_json_post(
     for key, value in headers.items():
         if key.lower() in {"authorization", "content-type", "accept"}:
             continue
-        config_lines.append(f'header = "{key}: {value}"')
+        config_lines.append(f'header = "{_curl_escape(key)}: {_curl_escape(value)}"')
     config_file = _secure_temp_file("\n".join(config_lines).encode("utf-8"))
     try:
         proc = subprocess.run(

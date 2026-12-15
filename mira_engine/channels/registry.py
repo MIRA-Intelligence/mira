@@ -51,6 +51,34 @@ def discover_plugins() -> dict[str, type[BaseChannel]]:
     return plugins
 
 
+def discover_enabled(enabled_names: set[str]) -> dict[str, type[BaseChannel]]:
+    """Load only the requested channel classes (lazy imports on startup)."""
+    if not enabled_names:
+        return {}
+    builtin_names = set(discover_channel_names())
+    builtin: dict[str, type[BaseChannel]] = {}
+    for modname in sorted(enabled_names & builtin_names):
+        try:
+            builtin[modname] = load_channel_class(modname)
+        except ImportError as e:
+            logger.debug("Skipping built-in channel '{}': {}", modname, e)
+
+    remaining = enabled_names - builtin_names
+    external: dict[str, type[BaseChannel]] = {}
+    if remaining:
+        from importlib.metadata import entry_points
+
+        for ep in entry_points(group="mira_engine.channels"):
+            if ep.name not in remaining:
+                continue
+            try:
+                external[ep.name] = ep.load()
+            except Exception as e:
+                logger.warning("Failed to load channel plugin '{}': {}", ep.name, e)
+
+    return {**external, **builtin}
+
+
 def discover_all() -> dict[str, type[BaseChannel]]:
     """Return all channels: built-in (pkgutil) merged with external (entry_points).
 
@@ -69,3 +97,6 @@ def discover_all() -> dict[str, type[BaseChannel]]:
         logger.warning("Plugin(s) shadowed by built-in channels (ignored): {}", shadowed)
 
     return {**external, **builtin}
+
+
+_DEFAULT_DISCOVER_ALL = discover_all

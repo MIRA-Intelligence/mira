@@ -126,3 +126,69 @@ async def test_codex_sse_retains_usage(cached):
         assert "cached_tokens" not in result
     else:
         assert result["cached_tokens"] == cached
+
+
+@pytest.mark.asyncio
+async def test_openai_codex_chat_never_downgrades_tls_verification(monkeypatch) -> None:
+    calls: list[bool] = []
+
+    async def fake_request_codex(url, headers, body, verify=True, proxy=None):
+        calls.append(verify)
+        raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+
+    monkeypatch.setattr(codex_provider, "ensure_oauth_state_dirs_for_runtime", lambda: None)
+    monkeypatch.setattr(
+        codex_provider,
+        "get_codex_token",
+        lambda: SimpleNamespace(access="secret-oauth-token", account_id="account-id"),
+    )
+    monkeypatch.setattr(codex_provider, "_request_codex", fake_request_codex)
+
+    provider = OpenAICodexProvider()
+    response = await provider.chat([{"role": "user", "content": "hi"}])
+
+    assert calls == [True]
+    assert response.finish_reason == "error"
+    assert response.error_should_retry is False
+    assert "SSL_CERT_FILE" in (response.content or "")
+    assert "secret-oauth-token" not in (response.content or "")
+
+
+def test_format_exception_adds_ca_guidance_for_tls_cert_failure() -> None:
+    exc = httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate in certificate chain")
+
+    formatted = _format_exception(exc)
+
+    assert "CERTIFICATE_VERIFY_FAILED" in formatted
+    assert "SSL_CERT_FILE" in formatted
+
+
+@pytest.mark.asyncio
+async def test_openai_codex_chat_with_retry_does_not_retry_tls_cert_error(monkeypatch) -> None:
+    import ssl
+
+    calls = 0
+
+    async def fake_request_codex(url, headers, body, verify=True, proxy=None):
+        nonlocal calls
+        calls += 1
+        assert verify is True
+        cause = ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+        raise httpx.ConnectError("handshake failed") from cause
+
+    monkeypatch.setattr(codex_provider, "ensure_oauth_state_dirs_for_runtime", lambda: None)
+    monkeypatch.setattr(
+        codex_provider,
+        "get_codex_token",
+        lambda: SimpleNamespace(access="access-token", account_id="account-id"),
+    )
+    monkeypatch.setattr(codex_provider, "_request_codex", fake_request_codex)
+
+    provider = OpenAICodexProvider()
+    response = await provider.chat_with_retry([{"role": "user", "content": "hi"}])
+
+    assert calls == 1
+    assert response.finish_reason == "error"
+    assert response.error_should_retry is False
+    assert "SSL_CERT_FILE" in (response.content or "")
+

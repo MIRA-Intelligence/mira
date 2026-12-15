@@ -89,7 +89,7 @@ async def test_execute_handles_subprocess_creation_error(monkeypatch) -> None:
     async def _boom(*args, **kwargs):
         raise RuntimeError("cannot spawn")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_shell", _boom)
+    monkeypatch.setattr(ExecTool, "_spawn", _boom)
     tool = ExecTool(timeout=5)
     output = await tool.execute("echo hi")
     assert output == "Error executing command: cannot spawn"

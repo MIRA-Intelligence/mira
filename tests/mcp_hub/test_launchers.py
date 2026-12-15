@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import os
+import stat
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from mira_engine.agent.tools import mcp as mcp_tools
+from mira_engine.config.schema import MCPServerConfig
+from mira_engine.mcp_hub import catalog, launchers
+from mira_engine.runtime import python_env
+
+
+def _make_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def test_augmented_search_path_appends_nvm_volta_local_bin_and_preserves_order(tmp_path: Path) -> None:
+    custom_first = tmp_path / "custom-first"
+    custom_first.mkdir()
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    volta_bin = tmp_path / ".volta" / "bin"
+    volta_bin.mkdir(parents=True)
+    nvm_old = tmp_path / ".nvm" / "versions" / "node" / "v18.20.0" / "bin"
+    nvm_old.mkdir(parents=True)
+    nvm_new = tmp_path / ".nvm" / "versions" / "node" / "v22.11.0" / "bin"
+    nvm_new.mkdir(parents=True)
+
+    result = launchers.augmented_search_path(str(custom_first), home=tmp_path)
+    parts = result.split(os.pathsep)
+
+    assert parts[0] == str(custom_first)
+    assert str(local_bin) in parts
+    assert str(volta_bin) in parts
+    assert str(nvm_new) in parts
+    assert str(nvm_old) in parts
+    assert parts.index(str(nvm_new)) < parts.index(str(nvm_old))
+    assert len(parts) == len(set(parts))
+
+
+def test_bundled_uv_satisfies_uv_and_uvx_catalog_requirements_with_bare_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_uv = _make_executable(tmp_path / "meipass" / "uv")
+    monkeypatch.setattr(launchers, "augmented_search_path", lambda *a, **kw: "/nonexistent-bare-path")
+    monkeypatch.setattr(
+        python_env,
+        "detect_uv",
+        lambda *, search_path=None: python_env.UvBinary(path=fake_uv, version=(0, 6, 0)),
+    )
+
+    items = {item["id"]: item for item in catalog.catalog_payload()}
+    for entry_id in ("TotalSegmentator", "arxiv", "fetch", "git", "sqlite", "time"):
+        assert items[entry_id]["missing"] == [], f"{entry_id} should be ready via bundled uv"
+
+    # npx is still reported as missing when truly absent from both PATH and common dirs
+    assert items["context7"]["missing"] == ["npx"]
+
+
+def test_find_launcher_discovers_npx_in_augmented_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    nvm_bin = tmp_path / ".nvm" / "versions" / "node" / "v22.10.0" / "bin"
+    npx_path = _make_executable(nvm_bin / "npx")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(launchers, "detect_uv_path", lambda *, search_path=None: None)
+
+    search = launchers.augmented_search_path("", home=tmp_path)
+    # Only keep tmp_path-scoped entries so the host machine's Homebrew doesn't shadow our fake nvm npx.
+    scoped_search = os.pathsep.join(p for p in search.split(os.pathsep) if p.startswith(str(tmp_path)))
+    found = launchers.find_launcher("npx", search_path=scoped_search)
+    assert found == str(npx_path)
+
+
+def test_resolve_stdio_launch_rewrites_uv_uvx_and_npx_with_child_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_uv = _make_executable(tmp_path / "meipass" / "uv")
+    node_bin = tmp_path / "node-bin"
+    fake_npx = _make_executable(node_bin / "npx")
+    monkeypatch.setattr(launchers, "detect_uv_path", lambda *, search_path=None: str(fake_uv))
+
+    # 1. uv -> bundled uv
+    cmd, args, env = launchers.resolve_stdio_launch(
+        "uv", ["run", "--with", "pkg", "cmd"], None, search_path=str(node_bin)
+    )
+    assert cmd == str(fake_uv)
+    assert args == ["run", "--with", "pkg", "cmd"]
+    assert env is not None and str(fake_uv.parent) in env["PATH"].split(os.pathsep)
+
+    # 2. uvx -> bundled uv tool run
+    cmd, args, env = launchers.resolve_stdio_launch(
+        "uvx", ["arxiv-mcp-server", "--flag"], None, search_path=str(node_bin)
+    )
+    assert cmd == str(fake_uv)
+    assert args == ["tool", "run", "arxiv-mcp-server", "--flag"]
+    assert env is not None and str(fake_uv.parent) in env["PATH"].split(os.pathsep)
+
+    # 3. npx -> resolved full path + sibling node dir prepended on child PATH
+    cmd, args, env = launchers.resolve_stdio_launch(
+        "npx", ["-y", "@upstash/context7-mcp"], {"CUSTOM": "1"}, search_path=str(node_bin)
+    )
+    assert cmd == str(fake_npx)
+    assert args == ["-y", "@upstash/context7-mcp"]
+    assert env is not None
+    assert env["CUSTOM"] == "1"
+    assert env["PATH"].split(os.pathsep)[0] == str(node_bin)
+
+    # 4. Explicit user PATH in cfg.env is respected untouched
+    _, _, custom_env = launchers.resolve_stdio_launch(
+        "npx", ["-y", "pkg"], {"PATH": "/my/custom/bin"}, search_path=str(node_bin)
+    )
+    assert custom_env == {"PATH": "/my/custom/bin"}
+
+
+@pytest.mark.asyncio
+async def test_open_mcp_session_uses_resolved_uvx_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_uv = _make_executable(tmp_path / "meipass" / "uv")
+    monkeypatch.setattr(launchers, "detect_uv_path", lambda *, search_path=None: str(fake_uv))
+
+    captured: list[object] = []
+
+    class _FakeParams:
+        def __init__(self, command: str, args: list[str], env: dict | None = None, cwd: str | None = None) -> None:
+            self.command = command
+            self.args = args
+            self.env = env
+            self.cwd = cwd
+
+    class _FakeSession:
+        def __init__(self, _read: object, _write: object) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+        async def initialize(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def _fake_stdio_client(params: object):
+        captured.append(params)
+        yield object(), object()
+
+    import sys
+
+    mod = ModuleType("mcp")
+    mod.ClientSession = _FakeSession
+    mod.StdioServerParameters = _FakeParams
+    client_mod = ModuleType("mcp.client")
+    stdio_mod = ModuleType("mcp.client.stdio")
+    stdio_mod.stdio_client = _fake_stdio_client
+    sse_mod = ModuleType("mcp.client.sse")
+    sse_mod.sse_client = lambda *_a, **_kw: None
+    http_mod = ModuleType("mcp.client.streamable_http")
+    http_mod.streamable_http_client = lambda *_a, **_kw: None
+
+    monkeypatch.setitem(sys.modules, "mcp", mod)
+    monkeypatch.setitem(sys.modules, "mcp.client", client_mod)
+    monkeypatch.setitem(sys.modules, "mcp.client.stdio", stdio_mod)
+    monkeypatch.setitem(sys.modules, "mcp.client.sse", sse_mod)
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", http_mod)
+
+    cfg = MCPServerConfig(command="uvx", args=["mcp-server-time"])
+    async with AsyncExitStack() as stack:
+        await mcp_tools.open_mcp_session(cfg, stack)
+
+    assert len(captured) == 1
+    params = captured[0]
+    assert isinstance(params, _FakeParams)
+    assert params.command == str(fake_uv)
+    assert params.args == ["tool", "run", "mcp-server-time"]
+    assert params.env is not None and "PATH" in params.env

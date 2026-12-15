@@ -85,6 +85,7 @@ from mira_engine.security.outbound_confirm import broker
 from mira_engine.providers.base import LLMProvider
 from mira_engine.session.manager import Session, SessionManager
 from mira_engine.utils.helpers import normalize_citations
+from mira_engine.utils.runtime import llm_error_code
 
 if TYPE_CHECKING:
     from mira_engine.config.schema import (
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
         DreamConfig,
         ExecToolConfig,
         KnowledgeConfig,
+        WebSearchConfig,
     )
     from mira_engine.cron.service import CronService
 
@@ -125,6 +127,9 @@ TURN_BUDGET_EXCEEDED = "budget_exceeded"
 TURN_STOPPED = "stopped"
 TURN_ERROR = "error"
 _turn_stop_reason: ContextVar[str] = ContextVar("mira_turn_stop_reason", default=TURN_COMPLETED)
+# The UI error code (utils/runtime.py) of a model refusal that ended the turn,
+# e.g. "credits_exhausted" for Mira AI, so the client can offer the fix.
+_turn_error_code: ContextVar[str | None] = ContextVar("mira_turn_error_code", default=None)
 
 
 # reconfigure_runtime: leave this setting as it is.
@@ -167,6 +172,114 @@ def _tool_result_signature(result: Any) -> str:
     return rendered[:4000]
 
 
+def turn_error_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Mark the turn's reply as an error with its code when a known model refusal ended it."""
+    code = _turn_error_code.get()
+    if code:
+        metadata.update({"_error": True, "error_code": code})
+    return metadata
+
+
+class _IncrementalThinkStripper:
+    """O(N) streaming filter that strips ``<think>...</think>`` blocks and
+    normalizes native citation markup across arbitrary chunk boundaries."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+    _MAX_ENTITY_HOLD = 512
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._pending = ""
+        self._started_output = False
+        self._chunks: list[str] = []
+
+    def reset(self) -> None:
+        self._in_think = False
+        self._pending = ""
+        self._started_output = False
+        self._chunks.clear()
+
+    @staticmethod
+    def _prefix_overlap(text: str, tag: str) -> int:
+        max_len = min(len(text), len(tag) - 1)
+        for length in range(max_len, 0, -1):
+            if text.endswith(tag[:length]):
+                return length
+        return 0
+
+    def _emit_visible(self, text: str) -> str:
+        if not text:
+            return ""
+        if "\ue200" in text or "\ue201" in text or "\ue202" in text:
+            text = normalize_citations(text)
+        if not self._started_output:
+            text = text.lstrip()
+            if not text:
+                return ""
+            self._started_output = True
+        self._chunks.append(text)
+        return text
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._pending += delta
+        out_parts: list[str] = []
+
+        while self._pending:
+            if self._in_think:
+                close_idx = self._pending.find(self._CLOSE_TAG)
+                if close_idx != -1:
+                    self._in_think = False
+                    self._pending = self._pending[close_idx + len(self._CLOSE_TAG):]
+                    continue
+                keep = len(self._CLOSE_TAG) - 1
+                if len(self._pending) > keep:
+                    self._pending = self._pending[-keep:]
+                break
+
+            open_idx = self._pending.find(self._OPEN_TAG)
+            if open_idx != -1:
+                before = self._pending[:open_idx]
+                emitted = self._emit_visible(before)
+                if emitted:
+                    out_parts.append(emitted)
+                self._in_think = True
+                self._pending = self._pending[open_idx + len(self._OPEN_TAG):]
+                continue
+
+            entity_idx = self._pending.rfind("\ue200")
+            if entity_idx != -1 and "\ue201" not in self._pending[entity_idx:]:
+                if len(self._pending) - entity_idx <= self._MAX_ENTITY_HOLD:
+                    before = self._pending[:entity_idx]
+                    emitted = self._emit_visible(before)
+                    if emitted:
+                        out_parts.append(emitted)
+                    self._pending = self._pending[entity_idx:]
+                    break
+
+            overlap = self._prefix_overlap(self._pending, self._OPEN_TAG)
+            safe_end = len(self._pending) - overlap
+            if safe_end > 0:
+                emitted = self._emit_visible(self._pending[:safe_end])
+                if emitted:
+                    out_parts.append(emitted)
+                self._pending = self._pending[safe_end:]
+            break
+
+        return "".join(out_parts)
+
+    def finalize(self) -> tuple[str, str | None]:
+        """Flush any trailing non-tag text and return ``(trailing_delta, full_clean)``."""
+        trailing = ""
+        if not self._in_think and self._pending:
+            trailing = self._emit_visible(self._pending)
+            self._pending = ""
+        full = "".join(self._chunks).strip() or None
+        return trailing, full
+
+
 class BaseAgentLoop:
     """General-purpose agent loop.
 
@@ -203,6 +316,7 @@ class BaseAgentLoop:
         memory_window: int = 100,
         reasoning_effort: str | None = None,
         brave_api_key: str | None = None,
+        web_search_config: WebSearchConfig | None = None,
         web_proxy: str | None = None,
         exec_config: ExecToolConfig | None = None,
         knowledge_config: KnowledgeConfig | None = None,
@@ -218,10 +332,12 @@ class BaseAgentLoop:
         context_window_tokens: int | None = None,
         hooks: list[AgentHook] | None = None,
         unified_session: bool = False,
+        mesh_runtime: Any = None,
     ):
-        from mira_engine.config.schema import ExecToolConfig, KnowledgeConfig
+        from mira_engine.config.schema import ExecToolConfig, KnowledgeConfig, WebSearchConfig
         self.bus = bus
         self.channels_config = channels_config
+        self.mesh_runtime = mesh_runtime
         self.provider_factory = provider_factory
         self.role_provider_factory = role_provider_factory
         self.provider = provider
@@ -235,6 +351,11 @@ class BaseAgentLoop:
         self.context_window_tokens = context_window_tokens or 65_536
         self.reasoning_effort = reasoning_effort
         self.brave_api_key = brave_api_key
+        self.web_search_config = (
+            web_search_config
+            if web_search_config is not None
+            else (WebSearchConfig(provider="brave", api_key=brave_api_key) if brave_api_key else WebSearchConfig())
+        )
         self.web_proxy = web_proxy
         self.exec_config = exec_config or ExecToolConfig()
         self.knowledge_config = knowledge_config or KnowledgeConfig()
@@ -244,9 +365,20 @@ class BaseAgentLoop:
         self.restrict_to_workspace = restrict_to_workspace
         self._unified_session = unified_session
         self._start_time = time.time()
-        self._last_usage: dict[str, int] = {}
+        self._turn_usage_var: ContextVar[dict[str, int] | None] = ContextVar(
+            f"mira_turn_usage_{id(self)}", default=None
+        )
+        self._turn_tokens_var: ContextVar[int | None] = ContextVar(
+            f"mira_turn_tokens_{id(self)}", default=None
+        )
+        self._last_usage_fallback: dict[str, int] = {}
+        self._last_loop_tokens_used_fallback: int = 0
 
-        self.context = ContextBuilder(workspace, project=False)
+        self.context = ContextBuilder(
+            workspace,
+            project=False,
+            mesh_summary_provider=self._mesh_peers_summary,
+        )
         self.sessions = session_manager or SessionManager(workspace)
         self._project_sessions: dict[str, SessionManager] = {}
         self._project_contexts: dict[str, ContextBuilder] = {}
@@ -261,6 +393,7 @@ class BaseAgentLoop:
             max_tokens=self.max_tokens,
             reasoning_effort=reasoning_effort,
             brave_api_key=brave_api_key,
+            web_search_config=self.web_search_config,
             web_proxy=web_proxy,
             exec_config=self.exec_config,
             restrict_to_workspace=restrict_to_workspace,
@@ -283,9 +416,13 @@ class BaseAgentLoop:
         self._consolidation_tasks: set[asyncio.Task] = set()  # Strong refs to in-flight tasks
         self._consolidation_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._active_tasks: dict[str, list[asyncio.Task]] = {}  # session_key -> tasks
-        self._last_loop_tokens_used: int = 0
         self._processing_lock = asyncio.Lock()
-        # Runtime swap saved while a turn held the lock; applied when it ends.
+        self._active_stream_turns: int = 0
+        self._stream_turns_drained = asyncio.Event()
+        self._stream_turns_drained.set()
+        self._runtime_swap_waiting = asyncio.Event()
+        self._runtime_swap_waiting.set()
+        # Runtime swap saved while a turn held the lock or streamed; applied once drained.
         self._pending_runtime_swap: Callable[[], Awaitable[None]] | None = None
         self._runtime_swap_task: asyncio.Task[None] | None = None
         # Shared registry for `exec(background=true)` jobs. Lives for the whole
@@ -299,6 +436,38 @@ class BaseAgentLoop:
         register_builtin_commands(self._command_router)
         self._dream_config: DreamConfig | None = None
         self._rebuild_memory_helpers()
+
+    @property
+    def _last_usage(self) -> dict[str, int]:
+        var = getattr(self, "_turn_usage_var", None)
+        if var is not None:
+            val = var.get()
+            if val is not None:
+                return val
+        return getattr(self, "_last_usage_fallback", {})
+
+    @_last_usage.setter
+    def _last_usage(self, value: dict[str, int]) -> None:
+        var = getattr(self, "_turn_usage_var", None)
+        if var is not None:
+            var.set(value)
+        self._last_usage_fallback = value
+
+    @property
+    def _last_loop_tokens_used(self) -> int:
+        var = getattr(self, "_turn_tokens_var", None)
+        if var is not None:
+            val = var.get()
+            if val is not None:
+                return val
+        return getattr(self, "_last_loop_tokens_used_fallback", 0)
+
+    @_last_loop_tokens_used.setter
+    def _last_loop_tokens_used(self, value: int) -> None:
+        var = getattr(self, "_turn_tokens_var", None)
+        if var is not None:
+            var.set(value)
+        self._last_loop_tokens_used_fallback = value
 
     def _rebuild_memory_helpers(self) -> None:
         generation_max_tokens = getattr(getattr(self.provider, "generation", None), "max_tokens", None)
@@ -360,6 +529,7 @@ class BaseAgentLoop:
         reasoning_effort: str | None,
         restrict_to_workspace: bool,
         brave_api_key: str | None = None,
+        web_search_config: WebSearchConfig | None = None,
         web_proxy: str | None = None,
         exec_config: ExecToolConfig | None = None,
         knowledge_config: KnowledgeConfig | None = None,
@@ -396,6 +566,7 @@ class BaseAgentLoop:
                 workspace=workspace,
                 restrict_to_workspace=restrict_to_workspace,
                 brave_api_key=brave_api_key,
+                web_search_config=web_search_config,
                 web_proxy=web_proxy,
                 exec_config=exec_config,
                 knowledge_config=knowledge_config,
@@ -405,20 +576,27 @@ class BaseAgentLoop:
                 mcp_servers=mcp_servers,
             )
 
-        idle = not self._processing_lock.locked() and (
-            self._runtime_swap_task is None or self._runtime_swap_task.done()
+        idle = (
+            not self._processing_lock.locked()
+            and self._active_stream_turns == 0
+            and (self._runtime_swap_task is None or self._runtime_swap_task.done())
         )
         if idle:
             # Nothing running: swap now, so errors reach the caller as before.
             self._pending_runtime_swap = None
-            async with self._processing_lock:
-                await _swap()
+            self._runtime_swap_waiting.clear()
+            try:
+                async with self._processing_lock:
+                    await self._stream_turns_drained.wait()
+                    await _swap()
+            finally:
+                self._runtime_swap_waiting.set()
             return
         # Newest settings win if several saves arrive during one turn.
         self._pending_runtime_swap = _swap
         if self._runtime_swap_task is None or self._runtime_swap_task.done():
             self._runtime_swap_task = asyncio.create_task(self._apply_pending_runtime_swap())
-        logger.info("Runtime limits applied; provider/workspace swap deferred until the current turn ends")
+        logger.info("Runtime limits applied; provider/workspace swap deferred until active turns end")
 
     def _apply_runtime_limits(
         self,
@@ -443,16 +621,21 @@ class BaseAgentLoop:
             subagents.max_iterations = self.max_iterations
 
     async def _apply_pending_runtime_swap(self) -> None:
-        while self._pending_runtime_swap is not None:
-            async with self._processing_lock:
-                swap, self._pending_runtime_swap = self._pending_runtime_swap, None
-                if swap is None:
-                    continue
-                try:
-                    await swap()
-                except Exception:
-                    # Deferred: no caller is waiting to receive the error.
-                    logger.exception("Failed to apply the deferred runtime config update")
+        self._runtime_swap_waiting.clear()
+        try:
+            while self._pending_runtime_swap is not None:
+                async with self._processing_lock:
+                    await self._stream_turns_drained.wait()
+                    swap, self._pending_runtime_swap = self._pending_runtime_swap, None
+                    if swap is None:
+                        continue
+                    try:
+                        await swap()
+                    except Exception:
+                        # Deferred: no caller is waiting to receive the error.
+                        logger.exception("Failed to apply the deferred runtime config update")
+        finally:
+            self._runtime_swap_waiting.set()
 
     async def _swap_runtime(
         self,
@@ -465,7 +648,8 @@ class BaseAgentLoop:
         workspace: Path,
         restrict_to_workspace: bool,
         brave_api_key: str | None,
-        web_proxy: str | None,
+        web_search_config: WebSearchConfig | None = None,
+        web_proxy: str | None = None,
         exec_config: ExecToolConfig | None,
         knowledge_config: KnowledgeConfig | None,
         timezone: str | None,
@@ -476,6 +660,7 @@ class BaseAgentLoop:
         """Replace provider, workspace, tools and MCP connections (caller holds the lock)."""
         next_workspace = workspace.expanduser()
         workspace_changed = next_workspace != self.workspace
+        old_provider = self.provider
 
         await self._release_mcp()
         if mcp_servers is not None:
@@ -491,7 +676,15 @@ class BaseAgentLoop:
         self.model_candidates = list(model_candidates) if model_candidates else None
         self.role_provider_factory = role_provider_factory
         self.workspace = next_workspace
+        from mira_engine.config.schema import WebSearchConfig
+
         self.brave_api_key = brave_api_key
+        if web_search_config is not None:
+            self.web_search_config = web_search_config
+        elif brave_api_key:
+            self.web_search_config = WebSearchConfig(provider="brave", api_key=brave_api_key)
+        else:
+            self.web_search_config = WebSearchConfig()
         self.web_proxy = web_proxy
         if exec_config is not None:
             self.exec_config = exec_config
@@ -505,16 +698,23 @@ class BaseAgentLoop:
             self.context_window_tokens = context_window_tokens
 
         if workspace_changed:
-            self.context = ContextBuilder(next_workspace, project=False)
+            self.context = ContextBuilder(
+                next_workspace,
+                project=False,
+                mesh_summary_provider=self._mesh_peers_summary,
+            )
             self.sessions = SessionManager(next_workspace)
             self._project_sessions.clear()
+            self._project_contexts.clear()
 
+        self._project_consolidators.clear()
         self._session_model_runtimes.clear()
 
         self.subagents.provider = provider
         self.subagents.model = self.model
         self.subagents.workspace = next_workspace
         self.subagents.brave_api_key = self.brave_api_key
+        self.subagents.web_search_config = self.web_search_config
         self.subagents.web_proxy = self.web_proxy
         self.subagents.exec_config = self.exec_config
         self.subagents.restrict_to_workspace = self.restrict_to_workspace
@@ -526,7 +726,16 @@ class BaseAgentLoop:
 
         self.tools = ToolRegistry()
         self._register_default_tools()
+        self.subagents.shared_tools = self.tools
         self._rebuild_memory_helpers()
+
+        if old_provider is not None and old_provider is not provider:
+            aclose = getattr(old_provider, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception as exc:
+                    logger.warning("Failed to close replaced provider {}: {}", type(old_provider).__name__, exc)
 
         logger.info("Agent runtime reconfigured: model={}, workspace={}", self.model, self.workspace)
 
@@ -581,7 +790,7 @@ class BaseAgentLoop:
                 python_runtime=self.exec_config.python,
             ))
             self.tools.register(BgTool(registry=self._bg_registry))
-        self.tools.register(WebSearchTool(api_key=self.brave_api_key, proxy=self.web_proxy))
+        self.tools.register(WebSearchTool(config=self.web_search_config, proxy=self.web_proxy))
         self.tools.register(WebFetchTool(proxy=self.web_proxy))
         self.tools.register(SkillTool(workspace=self.workspace))
         self.tools.register(HubSearchTool(proxy=self.web_proxy))
@@ -608,6 +817,34 @@ class BaseAgentLoop:
             cron_tool = CronTool(self.cron_service)
             setattr(cron_tool, "_default_timezone", self.timezone)
             self.tools.register(cron_tool)
+        if self.mesh_runtime is not None:
+            from mira_engine.agent.tools.mesh import (
+                MeshCallTool,
+                MeshPeersTool,
+                MeshTransferTool,
+            )
+
+            self.tools.register(MeshPeersTool(self.mesh_runtime))
+            self.tools.register(MeshCallTool(self.mesh_runtime))
+            max_transfer_mb = getattr(
+                getattr(getattr(self.mesh_runtime, "_config", None), "mesh", None),
+                "max_transfer_mb",
+                20,
+            )
+            self.tools.register(
+                MeshTransferTool(
+                    self.mesh_runtime,
+                    workspace=self.workspace,
+                    allowed_dir=allowed_dir,
+                    max_transfer_mb=int(max_transfer_mb),
+                )
+            )
+
+    def _mesh_peers_summary(self) -> str:
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
+            return ""
+        return mesh_runtime.prompt_peers_summary()
 
     def _skill_access_dirs_for_workspace(self, workspace: Path) -> list[Path]:
         if not (self.restrict_to_workspace or self.exec_config.sandbox):
@@ -755,7 +992,11 @@ class BaseAgentLoop:
         cache_key = self._project_scope_key(project_ref)
         ctx = self._project_contexts.get(cache_key)
         if ctx is None or ctx.workspace.resolve(strict=False) != project_ref.project_dir.resolve(strict=False):
-            ctx = ContextBuilder(project_ref.project_dir, project=True)
+            ctx = ContextBuilder(
+                project_ref.project_dir,
+                project=True,
+                mesh_summary_provider=self._mesh_peers_summary,
+            )
             self._project_contexts[cache_key] = ctx
         return ctx
 
@@ -808,6 +1049,11 @@ class BaseAgentLoop:
             hidden = set(self._MODULE_RUN_ONLY_TOOLS)
             if not meta.get("_plan_event"):
                 hidden |= self._PLAN_EVENT_ONLY_TOOLS
+        mesh_runtime = getattr(self, "mesh_runtime", None)
+        if mesh_runtime is None or not mesh_runtime.active:
+            from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
+
+            hidden |= MESH_TOOL_NAMES
         self.tools.hide_for_turn(hidden)
 
     def _set_tool_context(
@@ -1138,6 +1384,27 @@ class BaseAgentLoop:
         hook = getattr(self, "_hook", None)
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
+        _turn_error_code.set(None)
+
+        def _make_stream_callbacks():
+            stripper = _IncrementalThinkStripper()
+
+            async def _stream_delta(delta: str) -> None:
+                out = stripper.feed(delta)
+                if out and on_stream:
+                    await on_stream(out)
+
+            async def _stream_reset() -> None:
+                # A provider retry/fallback restarts generation; drop
+                # the partial text so it is not duplicated.
+                stripper.reset()
+                if on_stream_end:
+                    try:
+                        await on_stream_end(resuming=False, reset=True)
+                    except TypeError:
+                        pass
+
+            return stripper, _stream_delta, _stream_reset
 
         while iteration < self.max_iterations:
             if turn_stop_guard is not None:
@@ -1158,38 +1425,7 @@ class BaseAgentLoop:
             )
             if not use_routed_runtime:
                 if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
-                    streamed_raw = ""
-                    streamed_clean = ""
-
-                    async def _stream_delta(delta: str) -> None:
-                        nonlocal streamed_raw, streamed_clean
-                        if not delta:
-                            return
-                        streamed_raw += delta
-                        new_clean = self._strip_think(streamed_raw) or ""
-                        if not new_clean:
-                            streamed_clean = ""
-                            return
-                        if new_clean.startswith(streamed_clean):
-                            out = new_clean[len(streamed_clean):]
-                        else:
-                            out = new_clean
-                        streamed_clean = new_clean
-                        if out and on_stream:
-                            await on_stream(out)
-
-                    async def _stream_reset() -> None:
-                        # A provider retry/fallback restarts generation; drop
-                        # the partial text so it is not duplicated.
-                        nonlocal streamed_raw, streamed_clean
-                        streamed_raw = ""
-                        streamed_clean = ""
-                        if on_stream_end:
-                            try:
-                                await on_stream_end(resuming=False, reset=True)
-                            except TypeError:
-                                pass
-
+                    stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response = await self.provider.chat_stream_with_retry(
                         model=self.model,
                         messages=messages,
@@ -1200,7 +1436,9 @@ class BaseAgentLoop:
                         on_content_delta=_stream_delta,
                         on_stream_reset=_stream_reset,
                     )
-                    clean_streamed = self._strip_think(streamed_raw)
+                    trailing, clean_streamed = stripper.finalize()
+                    if trailing and on_stream:
+                        await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
@@ -1220,38 +1458,7 @@ class BaseAgentLoop:
                 if active_provider is None or active_route is None:
                     active_provider, active_route = await model_runtime.resolve(messages, iteration)
                 if on_stream is not None:
-                    streamed_raw = ""
-                    streamed_clean = ""
-
-                    async def _stream_delta(delta: str) -> None:
-                        nonlocal streamed_raw, streamed_clean
-                        if not delta:
-                            return
-                        streamed_raw += delta
-                        new_clean = self._strip_think(streamed_raw) or ""
-                        if not new_clean:
-                            streamed_clean = ""
-                            return
-                        if new_clean.startswith(streamed_clean):
-                            out = new_clean[len(streamed_clean):]
-                        else:
-                            out = new_clean
-                        streamed_clean = new_clean
-                        if out and on_stream:
-                            await on_stream(out)
-
-                    async def _stream_reset() -> None:
-                        # A provider retry/fallback restarts generation; drop
-                        # the partial text so it is not duplicated.
-                        nonlocal streamed_raw, streamed_clean
-                        streamed_raw = ""
-                        streamed_clean = ""
-                        if on_stream_end:
-                            try:
-                                await on_stream_end(resuming=False, reset=True)
-                            except TypeError:
-                                pass
-
+                    stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response, active_route = await model_runtime.chat_stream_with_retry(
                         active_route,
                         messages=messages,
@@ -1262,7 +1469,9 @@ class BaseAgentLoop:
                         on_content_delta=_stream_delta,
                         on_stream_reset=_stream_reset,
                     )
-                    clean_streamed = self._strip_think(streamed_raw)
+                    trailing, clean_streamed = stripper.finalize()
+                    if trailing and on_stream:
+                        await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
@@ -1527,6 +1736,7 @@ class BaseAgentLoop:
                         messages, "(error — see previous log)"
                     )
                     set_turn_stop_reason(TURN_ERROR)
+                    _turn_error_code.set(llm_error_code(response.error_code))
                     hook_ctx.final_content = final_content
                     hook_ctx.stop_reason = "error"
                     if hook:
@@ -1730,7 +1940,7 @@ class BaseAgentLoop:
         )
         scoped_key = self._scoped_session_key(project_ref, raw_key)
         cancelled, sub_cancelled, background_cancelled = await self._cancel_session_work(
-            scoped_key
+            scoped_key, chat_id=msg.chat_id
         )
         total = cancelled + sub_cancelled + background_cancelled
         content = f"⏹ Stopped {total} task(s)." if total else "No active task to stop."
@@ -1748,7 +1958,18 @@ class BaseAgentLoop:
         ))
         return total
 
-    async def _cancel_session_work(self, scoped_key: str) -> tuple[int, int, int]:
+    def _get_team_chat(self):
+        orch = getattr(self, "_team_chat", None)
+        if orch is None:
+            from mira_engine.agent.team_chat import TeamChatOrchestrator
+
+            orch = TeamChatOrchestrator(self)
+            self._team_chat = orch
+        return orch
+
+    async def _cancel_session_work(
+        self, scoped_key: str, *, chat_id: str | None = None
+    ) -> tuple[int, int, int]:
         """Cancel agent, subagent and background work owned by a session."""
         tasks = self._active_tasks.pop(scoped_key, [])
         cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
@@ -1759,6 +1980,13 @@ class BaseAgentLoop:
                 pass
         broker.cancel_session(scoped_key)
         sub_cancelled = await self.subagents.cancel_by_session(scoped_key)
+        team_chat = getattr(self, "_team_chat", None)
+        if team_chat is not None:
+            sub_cancelled += await team_chat.cancel_session(scoped_key, chat_id=chat_id)
+        elif chat_id:
+            from mira_engine.agent.interactions import INTERACTIONS
+
+            INTERACTIONS.cancel_session(chat_id)
         registry = getattr(self, "_bg_registry", None)
         background_cancelled = (
             await registry.kill_by_session(scoped_key) if registry is not None else 0
@@ -1911,6 +2139,9 @@ class BaseAgentLoop:
                     )
                 )
 
+            await self._runtime_swap_waiting.wait()
+            self._active_stream_turns += 1
+            self._stream_turns_drained.clear()
             try:
                 response = await self._process_message(
                     msg, on_stream=_on_stream, on_stream_end=_on_stream_end
@@ -1934,6 +2165,10 @@ class BaseAgentLoop:
                 emit_event("agent.turn.failed", level="ERROR", exception=exc)
                 set_turn_stop_reason(TURN_ERROR)
                 await self.bus.publish_outbound(self._build_error_outbound(msg, exc))
+            finally:
+                self._active_stream_turns = max(0, self._active_stream_turns - 1)
+                if self._active_stream_turns == 0:
+                    self._stream_turns_drained.set()
             return
         async with self._processing_lock:
             try:
@@ -2130,16 +2365,31 @@ class BaseAgentLoop:
             if handled is not None:
                 return handled
 
+        if (
+            meta.get("team_group_chat") is True
+            and meta.get("loop_mode") == "normal"
+            and project_ref is None
+        ):
+            await self._get_team_chat().handle_turn(
+                msg=msg,
+                session=session,
+                sessions_mgr=sessions_mgr,
+                session_key=key,
+                workspace=chat_dir or self.workspace,
+            )
+            return None
+
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
-            lock = self._consolidation_locks.setdefault(key, asyncio.Lock())
+            lock = project_consolidator.get_lock(session.key)
             _mw = memory_workspace
 
             async def _consolidate_and_unlock():
                 try:
                     async with lock:
-                        await self._consolidate_memory(session, workspace_override=_mw)
+                        if await self._consolidate_memory(session, workspace_override=_mw):
+                            sessions_mgr.save(session)
                 finally:
                     self._consolidating.discard(key)
                     _task = asyncio.current_task()
@@ -2298,7 +2548,7 @@ class BaseAgentLoop:
             return None
 
         logger.info("Response on {} (content length={})", msg.channel, len(final_content))
-        outbound_meta = dict(msg.metadata or {})
+        outbound_meta = turn_error_metadata(dict(msg.metadata or {}))
         fallback_prefix = "MIRA_SKILL_FALLBACK_REQUIRED:"
         if selected_skills and final_content.lstrip().startswith(fallback_prefix):
             final_content = final_content.lstrip()[len(fallback_prefix):].lstrip()

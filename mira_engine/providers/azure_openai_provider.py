@@ -124,15 +124,15 @@ class AzureOpenAIProvider(LLMProvider):
             self._record_send(body)
             return parse_response_output(await self._client.responses.create(**body))
         except Exception as e:
-            return LLMResponse(
-                content=f"Error calling Azure OpenAI: {e}",
-                finish_reason="error",
-            )
+            return self._handle_error(e)
 
     @classmethod
     def _handle_error(cls, e: Exception) -> LLMResponse:
         response = getattr(e, "response", None)
         headers = getattr(response, "headers", None)
+        status_code = getattr(e, "status_code", None)
+        if status_code is None and response is not None:
+            status_code = getattr(response, "status_code", None)
         body = (
             getattr(e, "body", None)
             or getattr(e, "doc", None)
@@ -146,6 +146,7 @@ class AzureOpenAIProvider(LLMProvider):
         return LLMResponse(
             content=msg,
             finish_reason="error",
+            error_status_code=status_code if isinstance(status_code, int) else None,
             retry_after=retry_after,
             error_retry_after_s=retry_after,
         )
@@ -187,10 +188,7 @@ class AzureOpenAIProvider(LLMProvider):
                 reasoning_content=reasoning_content,
             )
         except Exception as e:
-            return LLMResponse(
-                content=f"Error calling Azure OpenAI: {e}",
-                finish_reason="error",
-            )
+            return self._handle_error(e)
 
     def get_default_model(self) -> str:
         """Get the default model (also used as default deployment name)."""

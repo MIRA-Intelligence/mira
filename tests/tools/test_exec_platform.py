@@ -358,7 +358,6 @@ class TestExecuteEndToEnd:
         project_dir.mkdir(parents=True)
 
         with (
-            patch("asyncio.create_subprocess_shell", new_callable=AsyncMock),
             patch.object(ExecTool, "_spawn", return_value=mock_proc) as mock_spawn,
             patch.object(ExecTool, "_guard_command", return_value=None),
         ):
@@ -380,7 +379,6 @@ class TestExecuteEndToEnd:
         project_dir.mkdir(parents=True)
 
         with (
-            patch("asyncio.create_subprocess_shell", new_callable=AsyncMock),
             patch.object(ExecTool, "_spawn", return_value=mock_proc) as mock_spawn,
             patch.object(ExecTool, "_guard_command", return_value=None),
         ):

@@ -28,6 +28,7 @@ and runs the system engine::
 
 from __future__ import annotations
 
+import ast
 import os
 import stat
 import subprocess
@@ -92,10 +93,13 @@ def hold_session(mira_home, pid):
         return
     started = start_time(pid)
     if started is None:
+        os.close(lock)
         return
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(devnull, fd)
+    if devnull > 2:
+        os.close(devnull)
     while start_time(pid) == started:
         time.sleep(5)
 
@@ -305,8 +309,11 @@ def read_engine_python(path: Path) -> str | None:
     for line in text.splitlines():
         if line.startswith("ENGINE_PYTHON = "):
             value = line.split("=", 1)[1].strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                return value[1:-1]
+            try:
+                parsed = ast.literal_eval(value)
+            except (SyntaxError, ValueError):
+                return None
+            return parsed if isinstance(parsed, str) else None
     return None
 
 

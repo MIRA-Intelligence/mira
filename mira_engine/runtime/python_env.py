@@ -134,7 +134,10 @@ def detect_uv(*, search_path: str | None = None) -> UvBinary | None:
         if candidate.is_file():
             candidates.append(str(candidate))
 
-    path_hit = shutil.which("uv", path=search_path)
+    try:
+        path_hit = shutil.which("uv", path=search_path)
+    except TypeError:
+        path_hit = shutil.which("uv")
     if path_hit:
         candidates.append(path_hit)
 

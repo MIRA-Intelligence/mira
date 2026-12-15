@@ -31,10 +31,17 @@ class ContextBuilder:
     _REATTACH_SKILL_CHARS = 20_000
     _REATTACH_TOTAL_CHARS = 40_000
 
-    def __init__(self, workspace: Path, *, project: bool | None = None):
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        project: bool | None = None,
+        mesh_summary_provider: Any = None,
+    ):
         self.workspace = workspace
         self.memory = MemoryStore(workspace, project=project)
         self.skills = SkillsLoader(workspace)
+        self._mesh_summary_provider = mesh_summary_provider
 
     def build_system_prompt(
         self,
@@ -179,6 +186,7 @@ class ContextBuilder:
         run_mode: str | None = None,
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
+        mesh_peers_summary: str | None = None,
     ) -> str:
         """Build untrusted runtime metadata block for injection before the user message."""
         now = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
@@ -197,6 +205,8 @@ class ContextBuilder:
                 f"Possibly Relevant Skills: {', '.join(relevant_skills)} "
                 "(load one with the skill tool if it applies to this request)"
             )
+        if mesh_peers_summary:
+            lines.append(mesh_peers_summary)
         return ContextBuilder._RUNTIME_CONTEXT_TAG + "\n" + "\n".join(lines)
 
     @staticmethod
@@ -270,43 +280,10 @@ class ContextBuilder:
 
     @staticmethod
     def _sanitize_tool_pairs(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Last-resort guard: strip assistant tool_calls that lack matching tool_results.
+        """Last-resort guard: strip assistant tool_calls lacking matching tool_results and drop orphan tools."""
+        from mira_engine.session.manager import sanitize_tool_pairs
 
-        Prevents 400 errors from providers that strictly require every tool_use
-        to be immediately followed by its tool_result.
-        """
-        result: list[dict[str, Any]] = []
-        i = 0
-        while i < len(messages):
-            msg = messages[i]
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                expected = {
-                    tc["id"]
-                    for tc in msg["tool_calls"]
-                    if isinstance(tc, dict) and tc.get("id")
-                }
-                j = i + 1
-                found: set[str] = set()
-                tool_msgs: list[dict[str, Any]] = []
-                while j < len(messages) and messages[j].get("role") == "tool":
-                    tid = messages[j].get("tool_call_id")
-                    if tid in expected:
-                        found.add(tid)
-                        tool_msgs.append(messages[j])
-                    j += 1
-
-                if found == expected and found:
-                    result.append(msg)
-                    result.extend(tool_msgs)
-                else:
-                    fallback = ContextBuilder._assistant_without_tool_calls(msg)
-                    if fallback is not None:
-                        result.append(fallback)
-                i = j if j > i + 1 else i + 1
-            else:
-                result.append(msg)
-                i += 1
-        return result
+        return sanitize_tool_pairs(messages)
 
     @staticmethod
     def _assistant_without_tool_calls(msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -336,11 +313,19 @@ class ContextBuilder:
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
         invoked_skills: list[str] | None = None,
+        mesh_peers_summary: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build the complete message list for an LLM call."""
+        summary = mesh_peers_summary
+        if summary is None and callable(self._mesh_summary_provider):
+            try:
+                summary = self._mesh_summary_provider() or None
+            except Exception:
+                summary = None
         runtime_ctx = self._build_runtime_context(
             channel, chat_id, project_dir, run_mode, working_dir=working_dir,
             relevant_skills=relevant_skills,
+            mesh_peers_summary=summary,
         )
         user_content = self._build_user_content(current_message, media)
 

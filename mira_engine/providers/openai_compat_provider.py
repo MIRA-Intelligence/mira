@@ -208,18 +208,26 @@ class OpenAICompatProvider(LLMProvider):
         self._client = AsyncOpenAI(**client_kwargs)
 
     def _setup_env(self, api_key: str, api_base: str | None) -> None:
-        """Set environment variables based on provider spec."""
+        """Set fallback environment variables without clobbering existing provider keys."""
         spec = self._spec
         if not spec or not spec.env_key:
             return
-        if spec.is_gateway:
-            os.environ[spec.env_key] = api_key
-        else:
-            os.environ.setdefault(spec.env_key, api_key)
+        os.environ.setdefault(spec.env_key, api_key)
         effective_base = api_base or spec.default_api_base
         for env_name, env_val in spec.env_extras:
             resolved = env_val.replace("{api_key}", api_key).replace("{api_base}", effective_base)
             os.environ.setdefault(env_name, resolved)
+
+    def _uses_stepfun_reasoning_fallback(self) -> bool:
+        spec_name = (getattr(self._spec, "name", "") or "").lower()
+        api_base = (self.api_base or "").lower()
+        model = (self.default_model or "").lower()
+        return (
+            not spec_name
+            or spec_name in {"stepfun", "custom"}
+            or "stepfun" in api_base
+            or "stepfun" in model
+        )
 
     @classmethod
     def _apply_cache_control(
@@ -586,9 +594,6 @@ class OpenAICompatProvider(LLMProvider):
             finish_reason = str(choice0.get("finish_reason") or "stop")
 
             raw_tool_calls: list[Any] = []
-            # StepFun Plan: fallback to reasoning field when content is empty
-            if not content and msg0.get("reasoning"):
-                content = self._extract_text_content(msg0.get("reasoning"))
             reasoning_content = msg0.get("reasoning_content")
             if not reasoning_content and msg0.get("reasoning"):
                 reasoning_content = self._extract_text_content(msg0.get("reasoning"))
@@ -604,6 +609,9 @@ class OpenAICompatProvider(LLMProvider):
                     content = self._extract_text_content(m.get("content"))
                 if not reasoning_content:
                     reasoning_content = m.get("reasoning_content")
+            # StepFun Plan: fallback to reasoning field when content is empty on non-tool turns
+            if not content and not raw_tool_calls and msg0.get("reasoning") and self._uses_stepfun_reasoning_fallback():
+                content = self._extract_text_content(msg0.get("reasoning"))
 
             parsed_tool_calls = []
             for tc in raw_tool_calls:
@@ -639,6 +647,7 @@ class OpenAICompatProvider(LLMProvider):
         finish_reason = choice.finish_reason
 
         raw_tool_calls: list[Any] = []
+        fallback_reasoning = None
         for ch in response.choices:
             m = ch.message
             if hasattr(m, "tool_calls") and m.tool_calls:
@@ -647,8 +656,10 @@ class OpenAICompatProvider(LLMProvider):
                     finish_reason = ch.finish_reason
             if not content and m.content:
                 content = m.content
-            if not content and getattr(m, "reasoning", None):
-                content = m.reasoning
+            if fallback_reasoning is None and getattr(m, "reasoning", None):
+                fallback_reasoning = m.reasoning
+        if not content and not raw_tool_calls and fallback_reasoning and self._uses_stepfun_reasoning_fallback():
+            content = fallback_reasoning
 
         tool_calls = []
         for tc in raw_tool_calls:

@@ -25,6 +25,9 @@ ERROR_CODE_NETWORK = "network"
 ERROR_CODE_AUTH = "auth"
 ERROR_CODE_RATE_LIMIT = "rate_limit"
 ERROR_CODE_CONTEXT_WINDOW = "context_window"
+# Mira AI: the account is out of credits / the model is outside its plan.
+ERROR_CODE_CREDITS_EXHAUSTED = "credits_exhausted"
+ERROR_CODE_MODEL_NOT_ALLOWED = "model_not_allowed"
 ERROR_CODE_UNKNOWN = "unknown"
 
 # English hint text per category, used for channels without their own i18n
@@ -50,7 +53,20 @@ _ERROR_HINTS = {
         "the conversation exceeded the model's context window. "
         "Start a new session or shorten the input."
     ),
+    ERROR_CODE_CREDITS_EXHAUSTED: (
+        "your Mira AI credits are used up. Redeem a code in your Mira account "
+        "or switch to another provider."
+    ),
+    ERROR_CODE_MODEL_NOT_ALLOWED: (
+        "this model is not included in your Mira AI plan. Choose another model "
+        "or change your plan."
+    ),
 }
+
+# Billing failures ("insufficient_quota" comes with a 429 from OpenAI) are not
+# rate limits: waiting does not help.
+_BILLING_MARKERS = ("insufficient_quota", "insufficient quota", "insufficient_balance",
+                    "insufficient balance", "billing")
 
 
 def classify_exception(exc: BaseException) -> str:
@@ -61,6 +77,9 @@ def classify_exception(exc: BaseException) -> str:
     """
     lowered = " ".join(str(exc).split()).lower()
 
+    mira_code = llm_error_code(lowered)
+    if mira_code is not None:
+        return mira_code
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timed out" in lowered or "timeout" in lowered:
         return ERROR_CODE_TIMEOUT
     if isinstance(exc, ConnectionError) or any(
@@ -72,12 +91,24 @@ def classify_exception(exc: BaseException) -> str:
     if any(kw in lowered for kw in ("401", "unauthorized", "api key", "api_key",
                                     "invalid key", "authentication", "forbidden", "403")):
         return ERROR_CODE_AUTH
-    if any(kw in lowered for kw in ("429", "rate limit", "too many requests", "quota", "insufficient_quota")):
+    if any(kw in lowered for kw in _BILLING_MARKERS):
+        return ERROR_CODE_UNKNOWN
+    if any(kw in lowered for kw in ("429", "rate limit", "too many requests", "quota")):
         return ERROR_CODE_RATE_LIMIT
     if any(kw in lowered for kw in ("context length", "maximum context", "context window",
                                     "too many tokens", "max_tokens")):
         return ERROR_CODE_CONTEXT_WINDOW
     return ERROR_CODE_UNKNOWN
+
+
+def llm_error_code(error_code: str | None) -> str | None:
+    """The UI error code for a Mira AI refusal (``error.code`` of the gateway), if it is one."""
+    code = (error_code or "").lower()
+    if "mira_insufficient_credits" in code:
+        return ERROR_CODE_CREDITS_EXHAUSTED
+    if "mira_model_not_allowed" in code:
+        return ERROR_CODE_MODEL_NOT_ALLOWED
+    return None
 
 
 def error_detail_text(exc: BaseException) -> str:

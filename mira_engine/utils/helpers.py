@@ -2,12 +2,13 @@
 
 import base64
 import json
+import os
 import re
 import shutil
 import time
 import uuid
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import tiktoken
@@ -105,6 +106,7 @@ def current_time_str(timezone: str | None = None) -> str:
 
 
 _UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*]')
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _TOOL_RESULT_PREVIEW_CHARS = 1200
 _TOOL_RESULTS_DIR = ".mira/tool-results"
 _TOOL_RESULT_RETENTION_SECS = 7 * 24 * 60 * 60
@@ -114,6 +116,71 @@ _RUNTIME_BOOTSTRAP = ("AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "HEARTBEAT.
 def safe_filename(name: str) -> str:
     """Replace unsafe path characters with underscores."""
     return _UNSAFE_CHARS.sub("_", name).strip()
+
+
+def _sanitize_single_segment(raw: str | None, *, default: str, max_len: int = 180) -> str:
+    text = _CONTROL_CHARS.sub("", str(raw or "")).replace("\\", "/")
+    leaf = PurePosixPath(text).name
+    cleaned = _UNSAFE_CHARS.sub("_", leaf).strip()
+    if not cleaned or cleaned in {".", ".."} or not cleaned.strip("."):
+        cleaned = default
+    if len(cleaned) > max_len:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and ext and len(ext) <= 16:
+            cleaned = f"{stem[: max(1, max_len - len(ext) - 1)]}.{ext}"
+        else:
+            cleaned = cleaned[:max_len]
+    return cleaned
+
+
+def save_media_bytes(
+    base_dir: Path,
+    filename: str | None,
+    data: bytes,
+    *,
+    subdir: str | None = None,
+    default_name: str = "file",
+    required_suffix: str | None = None,
+) -> Path:
+    """Safely persist untrusted media bytes inside ``base_dir`` without traversal or overwrites."""
+    base_root = Path(base_dir).expanduser().resolve()
+    base_root.mkdir(parents=True, exist_ok=True)
+
+    target_dir = base_root
+    if subdir is not None:
+        safe_subdir = _sanitize_single_segment(subdir, default="unknown", max_len=120)
+        target_dir = (base_root / safe_subdir).resolve()
+        if not target_dir.is_relative_to(base_root) or target_dir == base_root:
+            raise ValueError(f"Unsafe media subdirectory: {subdir!r}")
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    safe_name = _sanitize_single_segment(filename, default=default_name)
+    if required_suffix and not safe_name.lower().endswith(required_suffix.lower()):
+        safe_name = f"{safe_name}{required_suffix}"
+
+    stem, dot, ext = safe_name.rpartition(".")
+    has_ext = bool(dot and stem and ext)
+
+    for attempt in range(32):
+        candidate_name = safe_name if attempt == 0 else (
+            f"{stem}_{uuid.uuid4().hex[:8]}.{ext}" if has_ext else f"{safe_name}_{uuid.uuid4().hex[:8]}"
+        )
+        candidate = (target_dir / candidate_name).resolve()
+        if candidate.parent != target_dir or not candidate.is_relative_to(base_root):
+            raise ValueError(f"Unsafe media filename: {filename!r}")
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except Exception:
+            candidate.unlink(missing_ok=True)
+            raise
+        return candidate
+
+    raise RuntimeError(f"Could not allocate unique media path under {target_dir}")
 
 
 def image_placeholder_text(path: str | None, *, empty: str = "[image]") -> str:

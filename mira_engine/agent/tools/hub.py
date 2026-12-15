@@ -115,6 +115,16 @@ class HubSearchTool(Tool):
     def read_only(self) -> bool:
         return True
 
+    def outbound_request(self, params: dict[str, Any]):
+        from mira_engine.security import outbound
+
+        return outbound.OutboundRequest(
+            tool=self.name,
+            kind="network",
+            target=self.hub_url,
+            summary=f"Download MIRA Hub skill catalog index from {self.hub_url} (query matched locally)",
+        )
+
     async def execute(self, query: str, **kwargs: Any) -> str:
         try:
             async with httpx.AsyncClient(proxy=self.proxy, timeout=30.0, follow_redirects=True) as client:

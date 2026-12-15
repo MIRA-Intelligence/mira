@@ -24,6 +24,9 @@ lets administrators restrict what agents may do on a shared host::
     mode = "strict"                # "strict": nothing; "confirm" (default): ask the user
     allowed_hosts = ["pubmed.ncbi.nlm.nih.gov"]  # web_fetch hosts allowed without asking
 
+    [providers]
+    mira_account = false           # no Mira Account sign-in, no Mira AI provider
+
     [vault]                        # where users may keep vault folders
     allowed_roots = ["/home", "/data/clinical"]
 
@@ -34,7 +37,7 @@ lets administrators restrict what agents may do on a shared host::
 
 Each setting is either enforced or left to the user: ``restrict_to_workspace =
 true``, ``exec/mcp/plugin_install = false``, ``mode = "bwrap"/"seatbelt"``, ``network =
-"none"/"proxy"`` (``proxy`` only replaces ``full``) and ``outbound.mode = "strict"`` are enforced; the opposite values (or no value) leave the choice to
+"none"/"proxy"`` (``proxy`` only replaces ``full``), ``outbound.mode = "strict"`` and ``mira_account = false`` are enforced; the opposite values (or no value) leave the choice to
 the user's own config. A group entry can therefore relax the base policy for
 its members. Path lists are combined. ``vault.allowed_roots`` limits the
 folders a user can add as a vault (the default ``<MIRA_HOME>/vault`` is always
@@ -64,7 +67,9 @@ _SANDBOX_MODES = {"", "off", "bwrap", "seatbelt"}
 _NETWORK_MODES = {"full", "none", "proxy"}
 _OUTBOUND_KEYS = {"mode", "allowed_hosts"}
 _OUTBOUND_MODES = {"confirm", "strict"}
+_PROVIDERS_KEYS = {"mira_account"}
 _VAULT_KEYS = {"allowed_roots"}
+_MESH_KEYS = {"enabled", "allow_inbound_tools", "allow_vault_access"}
 
 # Config paths (by alias, as written in config.json) the policy can enforce.
 RESTRICT_PATH = ("tools", "restrictToWorkspace")
@@ -72,6 +77,10 @@ EXEC_ENABLE_PATH = ("tools", "exec", "enable")
 SANDBOX_PATH = ("tools", "exec", "sandbox")
 SANDBOX_NETWORK_PATH = ("tools", "exec", "sandboxNetwork")
 MCP_SERVERS_PATH = ("tools", "mcpServers")
+MESH_ENABLED_PATH = ("mesh", "enabled")
+MESH_HUB_ENABLED_PATH = ("mesh", "hub", "enabled")
+MESH_INBOUND_PATH = ("mesh", "allowInboundTools")
+MESH_VAULT_PATH = ("mesh", "allowVaultAccess")
 
 
 class HostPolicyError(Exception):
@@ -100,7 +109,11 @@ class HostPolicy:
     read_write_paths: tuple[str, ...] = ()
     outbound_strict: bool = False
     outbound_allowed_hosts: tuple[str, ...] = ()
+    mira_account_disabled: bool = False
     vault_allowed_roots: tuple[str, ...] = ()
+    mesh_disabled: bool = False
+    mesh_inbound_disabled: bool = False
+    mesh_vault_disabled: bool = False
 
     @property
     def active(self) -> bool:
@@ -119,6 +132,13 @@ class HostPolicy:
             paths.append(SANDBOX_NETWORK_PATH)
         if self.mcp_disabled:
             paths.append(MCP_SERVERS_PATH)
+        if self.mesh_disabled:
+            paths.append(MESH_ENABLED_PATH)
+            paths.append(MESH_HUB_ENABLED_PATH)
+        if self.mesh_inbound_disabled:
+            paths.append(MESH_INBOUND_PATH)
+        if self.mesh_vault_disabled:
+            paths.append(MESH_VAULT_PATH)
         return [".".join(path) for path in paths]
 
     def summary(self) -> dict[str, Any]:
@@ -129,7 +149,11 @@ class HostPolicy:
             "locked": self.locked_settings(),
             "plugin_install": not self.plugin_install_disabled,
             "outbound_strict": self.outbound_strict,
+            "mira_account": not self.mira_account_disabled,
             "vault_allowed_roots": list(self.vault_allowed_roots),
+            "mesh_disabled": self.mesh_disabled,
+            "mesh_inbound_disabled": self.mesh_inbound_disabled,
+            "mesh_vault_disabled": self.mesh_vault_disabled,
         }
 
 
@@ -193,10 +217,24 @@ def _apply_layer(state: dict[str, Any], layer: dict[str, Any], where: str, path:
         _require(isinstance(hosts, list) and all(isinstance(h, str) and h.strip() for h in hosts),
                  path, "outbound.allowed_hosts must be a list of host names")
         state["outbound_allowed_hosts"] = [*state["outbound_allowed_hosts"], *(h.strip().lower() for h in hosts)]
+    providers = _check_section(layer.get("providers", {}), _PROVIDERS_KEYS, f"{where}providers", path)
+    if "mira_account" in providers:
+        state["mira_account"] = _bool(providers["mira_account"], "providers.mira_account", path)
     vault = _check_section(layer.get("vault", {}), _VAULT_KEYS, f"{where}vault", path)
     if "allowed_roots" in vault:
         state["vault_allowed_roots"] = [*state["vault_allowed_roots"],
                                         *_paths(vault["allowed_roots"], "vault.allowed_roots", path)]
+    mesh = _check_section(layer.get("mesh", {}), _MESH_KEYS, f"{where}mesh", path)
+    if "enabled" in mesh:
+        state["mesh_enabled"] = _bool(mesh["enabled"], "mesh.enabled", path)
+    if "allow_inbound_tools" in mesh:
+        state["mesh_allow_inbound_tools"] = _bool(
+            mesh["allow_inbound_tools"], "mesh.allow_inbound_tools", path
+        )
+    if "allow_vault_access" in mesh:
+        state["mesh_allow_vault_access"] = _bool(
+            mesh["allow_vault_access"], "mesh.allow_vault_access", path
+        )
 
 
 def _user_groups() -> set[str]:
@@ -224,7 +262,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise HostPolicyError(f"{path}: {exc}") from None
-    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "vault", "groups"})
+    unknown = sorted(set(data) - {"tools", "sandbox", "outbound", "providers", "vault", "mesh", "groups"})
     _require(not unknown, path, f"unknown section(s): {', '.join(unknown)}")
     state: dict[str, Any] = {"read_only_paths": [], "read_write_paths": [], "outbound_allowed_hosts": [],
                              "sandbox_allowed_hosts": [], "vault_allowed_roots": []}
@@ -235,7 +273,7 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
     matched: list[str] = []
     for index, entry in enumerate(entries):
         _require(isinstance(entry, dict), path, f"groups[{index}] must be a table")
-        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "vault"})
+        unknown = sorted(set(entry) - {"name", "tools", "sandbox", "outbound", "providers", "vault", "mesh"})
         _require(not unknown, path, f"unknown key(s) in groups[{index}]: {', '.join(unknown)}")
         name = entry.get("name")
         _require(isinstance(name, str) and bool(name), path, f"groups[{index}].name must be a group name")
@@ -261,7 +299,11 @@ def parse_policy(text: str, path: Path, *, groups: set[str] | None = None) -> Ho
         read_write_paths=tuple(dict.fromkeys(state["read_write_paths"])),
         outbound_strict=state.get("outbound_mode") == "strict",
         outbound_allowed_hosts=tuple(dict.fromkeys(state["outbound_allowed_hosts"])),
+        mira_account_disabled=state.get("mira_account") is False,
         vault_allowed_roots=tuple(dict.fromkeys(state["vault_allowed_roots"])),
+        mesh_disabled=state.get("mesh_enabled") is False,
+        mesh_inbound_disabled=state.get("mesh_allow_inbound_tools") is False,
+        mesh_vault_disabled=state.get("mesh_allow_vault_access") is False,
     )
 
 
@@ -338,6 +380,24 @@ def enforce(config: "Config", policy: HostPolicy | None = None) -> HostPolicy:
               lambda v: setattr(tools.exec, "sandbox_network", v))
     if policy.mcp_disabled:
         force(MCP_SERVERS_PATH, tools.mcp_servers, {}, lambda v: setattr(tools, "mcp_servers", v))
+    mesh = config.mesh
+    if policy.mesh_disabled:
+        force(MESH_ENABLED_PATH, mesh.enabled, False, lambda v: setattr(mesh, "enabled", v))
+        force(MESH_HUB_ENABLED_PATH, mesh.hub.enabled, False, lambda v: setattr(mesh.hub, "enabled", v))
+    if policy.mesh_inbound_disabled:
+        force(
+            MESH_INBOUND_PATH,
+            mesh.allow_inbound_tools,
+            False,
+            lambda v: setattr(mesh, "allow_inbound_tools", v),
+        )
+    if policy.mesh_vault_disabled:
+        force(
+            MESH_VAULT_PATH,
+            mesh.allow_vault_access,
+            False,
+            lambda v: setattr(mesh, "allow_vault_access", v),
+        )
     return policy
 
 

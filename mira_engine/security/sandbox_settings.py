@@ -11,7 +11,6 @@ enforces, writes config.json, and applies the change to the running engine.
 
 from __future__ import annotations
 
-import json
 import sys
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -93,9 +92,9 @@ async def update(*, enabled: bool | None = None, network: str | None = None,
                  hosts: list[object] | None = None, ask_outside: bool | None = None) -> "Config":
     """Validate, save and apply a change; raises :class:`SettingsError`."""
     from mira_engine.agent.tools.shell import private_sandbox_available
+    from mira_engine.config import loader
     from mira_engine.security import egress
     from mira_engine.security.host_policy import LOCKED_ERROR_CODE
-    from mira_engine.utils.locks import atomic_write_text
 
     updates: dict[str, Any] = {}
     if enabled is not None:
@@ -130,18 +129,16 @@ async def update(*, enabled: bool | None = None, network: str | None = None,
         return load()
 
     path = _config_path()
+
+    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
+        tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
+        exec_section = tools.get("exec") if isinstance(tools.get("exec"), dict) else {}
+        return {**data, "tools": {**tools, "exec": {**exec_section, **updates}}}
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, ValueError) as exc:
+        loader.locked_update_config_data(path, _mutate, allow_invalid_existing=False)
+    except ValueError as exc:
         raise SettingsError(f"cannot read {path}: {exc}", 500) from None
-    if not isinstance(data, dict):
-        data = {}
-    tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
-    exec_section = tools.get("exec") if isinstance(tools.get("exec"), dict) else {}
-    data["tools"] = {**tools, "exec": {**exec_section, **updates}}
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
     except OSError as exc:
         raise SettingsError(f"cannot save {path}: {exc}", 500) from None
     config = load()

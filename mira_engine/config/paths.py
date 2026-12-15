@@ -134,3 +134,16 @@ def get_legacy_sessions_dir() -> Path:
 def get_knowledge_dir() -> Path:
     """Return the root of the user's knowledge bases."""
     return get_runtime_subdir("knowledge")
+
+
+def get_mesh_dir(home: Path | None = None) -> Path:
+    """Return ``<MIRA_HOME>/mesh`` (mode 0700) for node IDs, paired credentials, and Hub state."""
+    base = Path(home).expanduser() if home is not None else get_home_dir()
+    path = base / "mesh"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+    return path

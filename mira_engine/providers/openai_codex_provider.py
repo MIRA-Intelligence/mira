@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ssl
 from typing import Any, AsyncGenerator
 
 import httpx
@@ -94,17 +95,9 @@ class OpenAICodexProvider(LLMProvider):
                 body["tool_choice"] = tool_choice if tool_choice is not None else "auto"
 
             url = DEFAULT_CODEX_URL
-            try:
-                content, tool_calls, finish_reason, usage = await _request_codex(
-                    url, headers, body, verify=True, proxy=self.proxy
-                )
-            except Exception as e:
-                if "CERTIFICATE_VERIFY_FAILED" not in str(e):
-                    raise
-                logger.warning("SSL certificate verification failed for Codex API; retrying with verify=False")
-                content, tool_calls, finish_reason, usage = await _request_codex(
-                    url, headers, body, verify=False, proxy=self.proxy
-                )
+            content, tool_calls, finish_reason, usage = await _request_codex(
+                url, headers, body, verify=True, proxy=self.proxy
+            )
             return LLMResponse(
                 content=content,
                 tool_calls=tool_calls,
@@ -119,6 +112,7 @@ class OpenAICodexProvider(LLMProvider):
                 error_status_code=getattr(e, "status_code", None),
                 error_kind=_error_kind(e),
                 error_retry_after_s=getattr(e, "retry_after", None),
+                error_should_retry=False if _is_tls_cert_error(e) else None,
             )
 
     def get_default_model(self) -> str:
@@ -468,9 +462,27 @@ def _event_error_message(event: dict[str, Any]) -> str:
     return ""
 
 
+def _is_tls_cert_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        if "CERTIFICATE_VERIFY_FAILED" in str(cur):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _format_exception(exc: Exception, proxy: str | None = None) -> str:
     message = str(exc).strip()
     message = message or type(exc).__name__
+    if _is_tls_cert_error(exc):
+        return (
+            f"{message} (TLS certificate verification failed; configure SSL_CERT_FILE "
+            "or SSL_CERT_DIR with your trusted CA bundle)"
+        )
     if isinstance(exc, httpx.ConnectTimeout):
         if proxy:
             return f"{message} while connecting via proxy {_redact_proxy_url(proxy)}"

@@ -158,3 +158,22 @@ async def test_native_catalogue_can_describe_a_new_underlying_model(monkeypatch)
     assert reasoning_capability("anthropic", "anthropic/claude-example-new") == (("high", "xhigh"), "provider")
     assert reasoning_capability("nvidia", "aws/anthropic/bedrock-claude-example-new") == (("high", "xhigh"), "model")
     assert reasoning_capability("nvidia", "aws/other/bedrock-claude-example-new").levels == ()
+
+
+async def test_custom_provider_prefixed_model_matches_advertised_catalogue_levels(monkeypatch):
+    from mira_engine.providers import model_fetch
+    from mira_engine.providers.reasoning import reasoning_capability
+
+    cfg = Config()
+    cfg.providers.custom.api_key = "test"
+    cfg.providers.custom.api_base = "https://gateway.example/v1"
+
+    async def list_models(url, headers, proxy):
+        return {"data": [{"id": "reasoning-model", "reasoning_effort_options": ["low", "medium", "high"]}]}
+
+    monkeypatch.setattr(model_fetch, "_get_json", list_models)
+    await model_fetch.fetch_models_to_cache(cfg, "custom")
+    assert reasoning_capability("custom", "custom/reasoning-model", "https://gateway.example/v1") == (
+        ("low", "medium", "high"),
+        "provider",
+    )

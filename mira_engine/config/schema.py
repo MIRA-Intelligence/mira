@@ -4,7 +4,15 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 from pydantic_settings import BaseSettings
 
@@ -162,7 +170,10 @@ class WhatsAppConfig(ChannelConfig):
 
 
 class DiscordConfig(ChannelConfig):
-    pass
+    token: str = ""
+    gateway_url: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+    intents: int = 37377  # GUILDS + GUILD_MESSAGES + DIRECT_MESSAGES + MESSAGE_CONTENT
+    group_policy: Literal["open", "mention"] = "mention"
 
 
 class FeishuConfig(ChannelConfig):
@@ -176,8 +187,35 @@ class FeishuConfig(ChannelConfig):
     streaming: bool = True
 
 
+class MochatMentionConfig(Base):
+    require_in_groups: bool = False
+
+
+class MochatGroupRule(Base):
+    require_mention: bool = False
+
+
 class MochatConfig(ChannelConfig):
-    pass
+    base_url: str = "https://mochat.io"
+    socket_url: str = ""
+    socket_path: str = "/socket.io"
+    socket_disable_msgpack: bool = False
+    socket_reconnect_delay_ms: int = 1000
+    socket_max_reconnect_delay_ms: int = 10000
+    socket_connect_timeout_ms: int = 10000
+    refresh_interval_ms: int = 30000
+    watch_timeout_ms: int = 25000
+    watch_limit: int = 100
+    retry_delay_ms: int = 500
+    max_retry_attempts: int = 0
+    claw_token: str = ""
+    agent_user_id: str = ""
+    sessions: list[str] = Field(default_factory=list)
+    panels: list[str] = Field(default_factory=list)
+    mention: MochatMentionConfig = Field(default_factory=MochatMentionConfig)
+    groups: dict[str, MochatGroupRule] = Field(default_factory=dict)
+    reply_delay_mode: Literal["off", "non-mention"] = "non-mention"
+    reply_delay_ms: int = 120000
 
 
 class DingTalkConfig(ChannelConfig):
@@ -537,9 +575,21 @@ class ProvidersConfig(Base):
     volcengine_agent_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # VolcEngine Agent Plan
     byteplus: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus (VolcEngine international)
     byteplus_coding_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus Coding Plan
-    openai_codex: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # OpenAI Codex (OAuth)
-    github_copilot: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # Github Copilot (OAuth)
+    openai_codex: ProviderConfig = Field(default_factory=ProviderConfig)  # OpenAI Codex (OAuth)
+    github_copilot: ProviderConfig = Field(default_factory=ProviderConfig)  # Github Copilot (OAuth)
+    mira_ai: ProviderConfig = Field(default_factory=ProviderConfig)  # Mira AI (Mira Account sign-in)
     qianfan: ProviderConfig = Field(default_factory=ProviderConfig)  # Qianfan (百度千帆)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_signin_providers(self, handler: Any) -> dict[str, Any]:
+        """Omit empty sign-in provider stubs, but preserve curated models/settings."""
+        data = handler(self)
+        default_provider = ProviderConfig()
+        for name in ("openai_codex", "github_copilot", "mira_ai"):
+            if getattr(self, name) == default_provider:
+                data.pop(name, None)
+                data.pop(to_camel(name), None)
+        return data
 
     def entry(self, name: str) -> ProviderConfig | None:
         """Return the config for a provider id, including additional custom providers."""
@@ -549,6 +599,35 @@ class ProvidersConfig(Base):
             return None
         value = getattr(self, name, None)
         return value if isinstance(value, ProviderConfig) else None
+
+
+DEFAULT_ACCOUNT_BASE = "https://account.mira-intelligence.com"
+DEFAULT_GATEWAY_BASE = "https://api.mira-intelligence.com/v1"
+
+
+class AccountConfig(Base):
+    """Mira Account sign-in and the Mira AI gateway (mira_engine/account).
+
+    The endpoints are for development and end-to-end tests
+    (``MIRA_ACCOUNT__ACCOUNT_BASE``, ``MIRA_ACCOUNT__GATEWAY_BASE``); hosts
+    outside mira-intelligence.com are ignored unless
+    ``MIRA_ACCOUNT_ALLOW_INSECURE_HOSTS=1`` (see account/store.py).
+    """
+
+    enabled: bool = True
+    account_base: str = DEFAULT_ACCOUNT_BASE
+    gateway_base: str = DEFAULT_GATEWAY_BASE
+
+    @model_serializer(mode="wrap")
+    def _omit_defaults(self, handler: Any) -> dict[str, Any]:
+        # Saving the defaults would pin them in config.json, where they beat
+        # the environment overrides and outlive a change of the defaults.
+        data = handler(self)
+        for name, info in type(self).model_fields.items():
+            if getattr(self, name) == info.default:
+                data.pop(name, None)
+                data.pop(info.alias or name, None)
+        return data
 
 
 class HeartbeatConfig(Base):
@@ -728,6 +807,52 @@ class VaultConfig(Base):
     paths: list[str] = Field(default_factory=list)
 
 
+DEFAULT_MESH_EXPOSED_TOOLS: tuple[str, ...] = (
+    "exec",
+    "bg",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "grep",
+    "glob",
+)
+
+
+class MeshHubConfig(Base):
+    """Embedded or standalone LAN Mesh Hub listener settings."""
+
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = Field(default=18795, ge=1, le=65535)
+    tls_cert: str = ""
+    tls_key: str = ""
+    pair_code_ttl_s: int = Field(default=300, ge=30, le=3600)
+
+
+class MeshConfig(Base):
+    """LAN Mesh networking configuration (symmetric peer tool execution)."""
+
+    enabled: bool = False
+    node_id: str = ""
+    display_name: str = ""
+    tags: list[str] = Field(default_factory=list)
+    hub_url: str = ""
+    token: str = ""
+    account_auto_join: bool = True
+    relay_url: str = ""
+    require_e2ee_on_relay: bool = True
+    allow_inbound_tools: bool = False
+    allow_vault_access: bool = False
+    exposed_tools: list[str] = Field(default_factory=lambda: list(DEFAULT_MESH_EXPOSED_TOOLS))
+    allowed_callers: list[str] = Field(default_factory=list)
+    max_concurrent_calls: int = Field(default=8, ge=1, le=64)
+    default_tool_timeout_s: int = Field(default=300, ge=5, le=3600)
+    max_transfer_mb: int = Field(default=20, ge=1, le=200)
+    tls_ca: str = ""
+    hub: MeshHubConfig = Field(default_factory=MeshHubConfig)
+
+
 class ToolsConfig(Base):
     """Tools configuration."""
 
@@ -749,7 +874,9 @@ class Config(BaseSettings):
     api: ApiConfig = Field(default_factory=ApiConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    account: AccountConfig = Field(default_factory=AccountConfig)
     vault: VaultConfig = Field(default_factory=VaultConfig)
+    mesh: MeshConfig = Field(default_factory=MeshConfig)
 
     # The user's own values of settings the host policy overrides
     # (security/host_policy.py), keyed by config.json path; save_config writes
@@ -897,4 +1024,4 @@ class Config(BaseSettings):
                 return spec.default_api_base
         return None
 
-    model_config = ConfigDict(env_prefix="MIRA_", env_nested_delimiter="__")
+    model_config = ConfigDict(env_prefix="MIRA_", env_nested_delimiter="__", extra="ignore")

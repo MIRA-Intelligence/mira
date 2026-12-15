@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any, Callable
 
 from loguru import logger
 
@@ -84,6 +85,7 @@ def load_config(config_path: Path | None = None) -> Config:
             enforce_host_policy(cfg)
             return cfg
         except (json.JSONDecodeError, ValueError) as e:
+            logger.warning("Failed to load config from {}: {}; using default configuration.", path, e)
             print(f"Warning: Failed to load config from {path}: {e}")
             print("Using default configuration.")
 
@@ -121,6 +123,33 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
     from mira_engine.utils.locks import locked_write_text
 
     locked_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def locked_update_config_data(
+    config_path: Path,
+    mutator: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    allow_invalid_existing: bool = False,
+) -> dict[str, Any]:
+    """Read the latest JSON config, apply ``mutator``, and replace atomically under one lock."""
+    from mira_engine.utils import locks
+
+    path = Path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with locks.interprocess_lock(path):
+        existing: dict[str, Any] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                if not allow_invalid_existing:
+                    raise
+                loaded = {}
+            if isinstance(loaded, dict):
+                existing = loaded
+        updated = mutator(existing)
+        locks.atomic_write_text(path, json.dumps(updated, indent=2, ensure_ascii=False))
+        return updated
 
 
 def resolve_config_env_vars(config: Config) -> Config:

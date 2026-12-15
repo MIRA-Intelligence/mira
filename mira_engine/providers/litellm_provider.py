@@ -66,12 +66,10 @@ class LiteLLMProvider(LLMProvider):
         # api_key / api_base are fallback for auto-detection.
         self._gateway = find_gateway(provider_name, api_key, api_base)
 
-        # Configure environment variables
+        # Configure environment variables (non-destructive; per-request api_key & api_base
+        # are passed directly in _build_request_kwargs to prevent cross-provider pollution).
         if api_key:
             self._setup_env(api_key, api_base, default_model)
-
-        if api_base:
-            litellm.api_base = api_base
 
         # Disable LiteLLM logging noise
         litellm.suppress_debug_info = True
@@ -88,7 +86,7 @@ class LiteLLMProvider(LLMProvider):
         )
 
     def _setup_env(self, api_key: str, api_base: str | None, model: str) -> None:
-        """Set environment variables based on detected provider."""
+        """Set fallback environment variables without clobbering existing keys."""
         spec = self._gateway or find_by_model(model)
         if not spec:
             return
@@ -96,11 +94,7 @@ class LiteLLMProvider(LLMProvider):
             # OAuth/provider-only specs (for example: openai_codex)
             return
 
-        # Gateway/local overrides existing env; standard provider doesn't
-        if self._gateway:
-            os.environ[spec.env_key] = api_key
-        else:
-            os.environ.setdefault(spec.env_key, api_key)
+        os.environ.setdefault(spec.env_key, api_key)
 
         # Resolve env_extras placeholders:
         #   {api_key}  → user's API key
@@ -332,6 +326,25 @@ class LiteLLMProvider(LLMProvider):
 
         return kwargs
 
+    @classmethod
+    def _error_response(cls, exc: Exception) -> LLMResponse:
+        status_code = getattr(exc, "status_code", None)
+        response = getattr(exc, "response", None)
+        if status_code is None and response is not None:
+            status_code = getattr(response, "status_code", None)
+        headers = getattr(response, "headers", None) if response is not None else None
+        msg = f"Error calling LLM: {str(exc)}"
+        retry_after = cls._extract_retry_after_from_headers(headers)
+        if retry_after is None:
+            retry_after = cls._extract_retry_after(msg)
+        return LLMResponse(
+            content=msg,
+            finish_reason="error",
+            error_status_code=status_code if isinstance(status_code, int) else None,
+            error_retry_after_s=retry_after,
+            retry_after=retry_after,
+        )
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -365,11 +378,7 @@ class LiteLLMProvider(LLMProvider):
             response = await acompletion(**kwargs)
             return self._parse_response(response)
         except Exception as e:
-            # Return error as content for graceful handling
-            return LLMResponse(
-                content=f"Error calling LLM: {str(e)}",
-                finish_reason="error",
-            )
+            return self._error_response(e)
 
     async def chat_stream(
         self,
@@ -429,7 +438,7 @@ class LiteLLMProvider(LLMProvider):
                     messages, tools=tools, tool_choice=tool_choice, model=model,
                     max_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort,
                 )
-            return LLMResponse(content=f"Error calling LLM: {str(e)}", finish_reason="error")
+            return self._error_response(e)
         if not chunks:
             return LLMResponse(content="Error calling LLM: empty stream", finish_reason="error")
         try:

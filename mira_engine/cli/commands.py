@@ -44,6 +44,7 @@ from mira_engine.cli.remote import remote_app
 from mira_engine.cli.workflow import workflow_app
 from mira_engine.config.paths import get_workspace_path
 from mira_engine.config.schema import Config
+from mira_engine.mesh.cli import mesh_app
 from mira_engine.providers.factory import make_provider, make_role_provider
 from mira_engine.providers.oauth_state import ensure_oauth_state_dirs_for_runtime
 from mira_engine.utils.helpers import sync_workspace_templates
@@ -55,6 +56,7 @@ app = typer.Typer(
 )
 app.add_typer(workflow_app, name="workflow")
 app.add_typer(remote_app, name="remote")
+app.add_typer(mesh_app, name="mesh")
 
 console = Console()
 EXIT_COMMANDS = {"exit", "quit", "/exit", "/quit", ":q"}
@@ -154,6 +156,7 @@ _PROVIDER_MODEL_EXAMPLES: dict[str, tuple[str, ...]] = {
     "ovms": ("meta-llama/Llama-3.1-8B-Instruct",),
     "github_copilot": ("gpt-4o", "gpt-5"),
     "openai_codex": ("gpt-5-codex", "gpt-5.1-codex"),
+    "mira_ai": ("deepseek-v3.2",),
 }
 
 
@@ -221,6 +224,16 @@ def _model_matches_provider(model: str, provider_name: str) -> bool:
 def _coerce_model_for_provider(model: str, provider_name: str) -> str:
     """Coerce obviously mismatched models to a safe provider-specific default."""
     value = model.strip()
+
+    if provider_name != "auto":
+        from mira_engine.providers.registry import find_by_name
+
+        spec = find_by_name(provider_name)
+        if spec and spec.is_account:
+            # Gateway ids may contain "/" themselves; config always stores mira_ai/<id>.
+            from mira_engine.providers.model_fetch import config_model_for_provider
+
+            return config_model_for_provider(value, provider_name)
 
     # Prepend provider prefix if missing
     if "/" not in value and provider_name != "auto":
@@ -503,19 +516,21 @@ class MiraCompleter(Completer):
         if self._file_cache is not None:
             return [p for p, _ in self._file_cache]
         entries: list[tuple[str, Path]] = []
-        for f in self.workspace.rglob("*"):
-            if not f.is_file() or f.name.startswith("."):
-                continue
-            rel = f.relative_to(self.workspace)
-            if any(
-                part.startswith(".") or part in _COMPLETER_IGNORE_DIRS
-                for part in rel.parts
-            ):
-                continue
-            # Emit POSIX-style separators so completions are consistent across
-            # platforms (Windows ``str(rel)`` would yield backslashes, breaking
-            # "@dir/file" matching and downstream "/"-style path references).
-            entries.append((rel.as_posix(), f))
+        for root_str, dirnames, filenames in os.walk(self.workspace):
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(".") and d not in _COMPLETER_IGNORE_DIRS
+            ]
+            root_path = Path(root_str)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                f = root_path / fname
+                rel = f.relative_to(self.workspace)
+                # Emit POSIX-style separators so completions are consistent across
+                # platforms (Windows ``str(rel)`` would yield backslashes, breaking
+                # "@dir/file" matching and downstream "/"-style path references).
+                entries.append((rel.as_posix(), f))
         entries.sort(key=lambda e: e[0])
         self._file_cache = entries
         return [p for p, _ in entries]
@@ -968,13 +983,19 @@ def onboard(
                     if not normalized_model:
                         console.print("[yellow]! Invalid model name (empty or contains spaces)[/yellow]")
                         continue
+                    user_confirmed_mismatch = False
                     if not _model_matches_provider(normalized_model, selected.name):
                         if not typer.confirm(
                             "Model name may not match selected provider. Continue anyway?",
                             default=False,
                         ):
                             continue
-                    cfg.agents.defaults.model = _coerce_model_for_provider(normalized_model, selected.name)
+                        user_confirmed_mismatch = True
+                    cfg.agents.defaults.model = (
+                        normalized_model
+                        if user_confirmed_mismatch
+                        else _coerce_model_for_provider(normalized_model, selected.name)
+                    )
                     if cfg.agents.defaults.model != normalized_model:
                         console.print(
                             f"[yellow]! Model '{normalized_model}' does not match provider '{selected.name}', "
@@ -1443,12 +1464,14 @@ def gateway(
     cron_store_path = _workspace_cron_store(config)
     cron = CronService(cron_store_path)
 
+    from mira_engine.mesh.runtime import MeshRuntime
     from mira_engine.security import egress, outbound, vault
 
     outbound.configure(config.tools.outbound)
     egress.configure(config)
     vault.configure(config.vault)
     vault.ensure_default_root()
+    mesh_runtime = MeshRuntime(config)
     # Create agent with cron service
     agent = AgentLoop(
         bus=bus,
@@ -1461,6 +1484,7 @@ def gateway(
         memory_window=int(getattr(config.agents.defaults, "memory_window", 100)),
         reasoning_effort=config.agents.defaults.reasoning_effort,
         brave_api_key=config.tools.web.search.api_key or None,
+        web_search_config=config.tools.web.search,
         web_proxy=config.tools.web.proxy or None,
         exec_config=config.tools.exec,
         knowledge_config=config.tools.knowledge,
@@ -1474,6 +1498,7 @@ def gateway(
         model_candidates=config.agents.defaults.default_model_candidates,
         role_provider_factory=lambda role: _make_gateway_role_provider(config, role),
         auto_max_rounds=config.agents.defaults.auto_max_rounds,
+        mesh_runtime=mesh_runtime,
     )
 
     # Dream folds the history into long-term memory on a fixed schedule.
@@ -1529,19 +1554,20 @@ def gateway(
         if isinstance(message_tool, MessageTool) and message_tool._sent_in_turn:
             return response
 
+        should_notify = True
         try:
             from mira_engine.utils.evaluator import evaluate_response
 
-            await evaluate_response(
-                response=response,
-                task_context=reminder_note,
-                provider_arg=provider,
-                model=agent.model,
+            should_notify = await evaluate_response(
+                response,
+                reminder_note,
+                provider,
+                agent.model,
             )
         except Exception:
-            pass
+            should_notify = True
 
-        if job.payload.deliver and job.payload.to and response:
+        if should_notify and job.payload.deliver and job.payload.to and response:
             from mira_engine.bus.events import OutboundMessage
             await bus.publish_outbound(OutboundMessage(
                 channel=job.payload.channel or "cli",
@@ -1634,6 +1660,7 @@ def gateway(
             auto_max_rounds=next_config.agents.defaults.auto_max_rounds,
             restrict_to_workspace=next_config.tools.restrict_to_workspace,
             brave_api_key=next_config.tools.web.search.api_key or None,
+            web_search_config=next_config.tools.web.search,
             web_proxy=next_config.tools.web.proxy or None,
             exec_config=next_config.tools.exec,
             knowledge_config=next_config.tools.knowledge,
@@ -1657,6 +1684,9 @@ def gateway(
         if ui_channel is not None and hasattr(ui_channel, "restrict_to_workspace"):
             ui_channel.restrict_to_workspace = next_config.tools.restrict_to_workspace
 
+        if next_config.mesh != config.mesh or next_workspace != config.workspace_path:
+            await mesh_runtime.reconfigure(next_config)
+
         config = next_config
         provider = next_provider
         provider_factory = next_provider_factory
@@ -1669,6 +1699,7 @@ def gateway(
         config,
         bus,
         on_ui_runtime_config_updated=on_ui_runtime_config_updated,
+        mesh_runtime=mesh_runtime,
     )
 
     if channels.enabled_channels:
@@ -1695,6 +1726,7 @@ def gateway(
         main: asyncio.Future | None = None
         stop_wait = asyncio.create_task(stop_requested.wait())
         try:
+            await mesh_runtime.start()
             await cron.start()
             await heartbeat.start()
             main = asyncio.gather(agent.run(), channels.start_all())
@@ -1712,6 +1744,7 @@ def gateway(
             deadline = loop.time() + max(1.0, shutdown.timeout_s - 2.0)
             # Stop accepting connections and close WebSockets first, so no new work arrives.
             await run_bounded("channels", channels.stop_all(), deadline)
+            await run_bounded("mesh", mesh_runtime.stop(), deadline)
             heartbeat.stop()
             cron.stop()
             agent.stop()
@@ -1826,6 +1859,12 @@ def serve(
 
     cfg = _load_runtime_config(config, workspace)
     from mira_engine.observability import configure_runtime_logging
+    from mira_engine.security import egress, outbound, vault
+
+    outbound.configure(cfg.tools.outbound)
+    egress.configure(cfg)
+    vault.configure(cfg.vault)
+    vault.ensure_default_root()
 
     diagnostics = configure_runtime_logging(mode="api")
     sync_workspace_templates(cfg.workspace_path)
@@ -1843,6 +1882,7 @@ def serve(
         memory_window=int(getattr(cfg.agents.defaults, "memory_window", 100)),
         reasoning_effort=cfg.agents.defaults.reasoning_effort,
         brave_api_key=cfg.tools.web.search.api_key or None,
+        web_search_config=cfg.tools.web.search,
         web_proxy=cfg.tools.web.proxy or None,
         exec_config=cfg.tools.exec,
         knowledge_config=cfg.tools.knowledge,
@@ -1875,6 +1915,11 @@ def serve(
         async def configure_api_diagnostics(_app):
             diagnostics.install_asyncio_handler(asyncio.get_running_loop())
         api_app.on_startup.append(configure_api_diagnostics)
+
+    async def _close_api_mcp(_app):
+        await agent_loop.close_mcp()
+
+    api_app.on_cleanup.append(_close_api_mcp)
     web.run_app(api_app, host=api_host, port=api_port, print=None)
 
 
@@ -1925,6 +1970,7 @@ def _build_agent_loop_kwargs(
         memory_window=int(getattr(config.agents.defaults, "memory_window", 100)),
         reasoning_effort=config.agents.defaults.reasoning_effort,
         brave_api_key=config.tools.web.search.api_key or None,
+        web_search_config=config.tools.web.search,
         web_proxy=config.tools.web.proxy or None,
         exec_config=config.tools.exec,
         knowledge_config=config.tools.knowledge,
@@ -2136,8 +2182,11 @@ def _run_cli_agent_session(
     if hasattr(signal, 'SIGTTIN'):
         signal.signal(signal.SIGTTIN, signal.SIG_IGN)
 
+    _main_interactive_task_ref: list[asyncio.Task | None] = [None]
+
     async def run_interactive():
         _loop_ref[0] = asyncio.get_running_loop()
+        _main_interactive_task_ref[0] = asyncio.current_task()
         bus_task = asyncio.create_task(agent_loop.run())
         turn_done = asyncio.Event()
         turn_interrupt_evt = asyncio.Event()
@@ -2195,6 +2244,10 @@ def _run_cli_agent_session(
             await _cancel_current_turn()
             _restore_terminal()
             console.print("\nGoodbye!")
+            main_task = _main_interactive_task_ref[0]
+            if main_task is not None and not main_task.done() and main_task is not asyncio.current_task():
+                main_task.cancel()
+                return
             raise _CliSessionExit()
 
         _shutdown_ref[0] = _shutdown_cli_session
@@ -2457,6 +2510,12 @@ def agent(
             workspace = os.getcwd()
 
     config = _load_runtime_config(config, workspace)
+    from mira_engine.security import egress, outbound, vault
+
+    outbound.configure(config.tools.outbound)
+    egress.configure(config)
+    vault.configure(config.vault)
+    vault.ensure_default_root()
 
     sync_workspace_templates(config.workspace_path)
 
@@ -2575,6 +2634,12 @@ def research(
             workspace = os.getcwd()
 
     config = _load_runtime_config(config, workspace)
+    from mira_engine.security import egress, outbound, vault
+
+    outbound.configure(config.tools.outbound)
+    egress.configure(config)
+    vault.configure(config.vault)
+    vault.ensure_default_root()
 
     sync_workspace_templates(config.workspace_path)
 
@@ -3055,6 +3120,146 @@ def runtime_project_gc(
 
 
 # ============================================================================
+# Mira Account Commands
+# ============================================================================
+
+
+account_app = typer.Typer(help="Sign in to your Mira account to use Mira AI")
+app.add_typer(account_app, name="account")
+
+
+def _account_label(me: dict | None) -> str | None:
+    user = me.get("user") if isinstance(me, dict) else None
+    if not isinstance(user, dict):
+        return None
+    return user.get("email") or user.get("display_name") or None
+
+
+def _format_credits(units: object) -> str:
+    """Balance units as 积分 (1 credit = 10,000 units), as the contract displays them."""
+    if not isinstance(units, int):
+        return "?"
+    credits = units / 10000
+    if units and abs(credits) < 0.01:
+        return "<0.01"
+    return f"{credits:,.2f}"
+
+
+def _login_mira_ai(open_browser: bool = True) -> None:
+    from mira_engine.account import client as account_client
+    from mira_engine.account import device_flow, store
+    from mira_engine.config.loader import load_config
+    from mira_engine.providers.factory import resolve_provider_proxy
+
+    config = load_config()
+    if (reason := store.disabled_reason(config)) is not None:
+        console.print(f"[red]{reason}[/red]")
+        raise typer.Exit(1)
+    base = store.account_base(config)
+    console.print("[cyan]Signing in to your Mira account...[/cyan]\n")
+    try:
+        result = device_flow.login(base, proxy=resolve_provider_proxy(config),
+                                   print_fn=lambda s: console.print(s), open_browser=open_browser)
+    except device_flow.DeviceFlowError as exc:
+        console.print(f"[red]Sign-in failed: {exc}[/red]")
+        raise typer.Exit(1)
+    if result.status != device_flow.AUTHORIZED or not result.access_token:
+        message = "The sign-in was denied." if result.status == device_flow.DENIED else (
+            "The code expired. Run `mira account login` again.")
+        console.print(f"[red]✗ {message}[/red]")
+        raise typer.Exit(1)
+    store.save_token(result.access_token, account_base=base, account=result.account)
+    account_client.forget_me()
+    account_client.clear_model_cache()
+    label = _account_label(result.account)
+    console.print(f"[green]✓ Signed in to Mira[/green]{f'  [dim]{label}[/dim]' if label else ''}")
+
+
+@account_app.command("login")
+def account_login(
+    no_browser: bool = typer.Option(False, "--no-browser", help="Only print the sign-in URL"),
+):
+    """Sign in: approve the shown code in a browser."""
+    _login_mira_ai(open_browser=not no_browser)
+
+
+@account_app.command("logout")
+def account_logout():
+    """Sign out: revoke this device's token and delete it."""
+    from mira_engine.account import client as account_client
+    from mira_engine.account import store
+    from mira_engine.config.loader import load_config
+
+    token = store.load_token()
+    if token is None:
+        console.print("[dim]Not signed in.[/dim]")
+        return
+    try:
+        asyncio.run(account_client.client_for(load_config(), token.access_token).revoke(timeout=5.0))
+    except account_client.AccountApiError as exc:
+        console.print(f"[yellow]! Could not revoke the token remotely ({exc.message}); deleting it here.[/yellow]")
+    account_client.signed_out_locally()
+    console.print("[green]✓ Signed out of Mira[/green]")
+
+
+@account_app.command("status")
+def account_status():
+    """Show the signed-in account, its plan and balance."""
+    from mira_engine.account import client as account_client
+    from mira_engine.config.loader import load_config
+
+    state = asyncio.run(account_client.account_state(load_config(), refresh=True))
+    if not state["enabled"]:
+        console.print("[yellow]Mira accounts are disabled on this engine.[/yellow]")
+        return
+    if not state["signed_in"]:
+        console.print("[dim]Not signed in. Run `mira account login`.[/dim]")
+        if state["error"]:
+            console.print(f"[yellow]{state['error']}[/yellow]")
+        return
+    me = state["me"] or {}
+    plan = me.get("plan") if isinstance(me.get("plan"), dict) else {}
+    balance = me.get("balance") if isinstance(me.get("balance"), dict) else {}
+    console.print(f"Account: [green]{_account_label(me) or 'signed in'}[/green]  [dim]{state['account_base']}[/dim]")
+    if plan:
+        console.print(f"Plan: {plan.get('name') or plan.get('id')}")
+    if balance:
+        console.print(f"Balance: {_format_credits(balance.get('units'))} credits")
+    if me.get("recommended_model"):
+        console.print(f"Recommended model: mira_ai/{me['recommended_model']}")
+    if state["stale"]:
+        console.print(f"[yellow]! Offline, showing the last known details ({state['error']})[/yellow]")
+
+
+@account_app.command("redeem")
+def account_redeem(code: str = typer.Argument(..., help="Redemption code, e.g. MIRA-XXXX-XXXX-XXXX-XXXX")):
+    """Redeem a code for credits or plan time."""
+    from mira_engine.account import client as account_client
+    from mira_engine.account import store
+    from mira_engine.config.loader import load_config
+
+    token = store.load_token()
+    if token is None:
+        console.print("[red]Not signed in. Run `mira account login` first.[/red]")
+        raise typer.Exit(1)
+    try:
+        result = asyncio.run(account_client.client_for(load_config(), token.access_token).redeem(code.strip()))
+    except account_client.AccountApiError as exc:
+        console.print(f"[red]✗ Could not redeem the code: {exc.message}[/red]")
+        raise typer.Exit(1)
+    account_client.forget_me()
+    account_client.clear_model_cache()
+    if result.get("kind") == "plan_days" and isinstance(result.get("plan"), dict):
+        plan = result["plan"]
+        console.print(f"[green]✓ Plan {plan.get('name') or plan.get('id')} until {plan.get('period_end')}[/green]")
+    else:
+        console.print(f"[green]✓ Added {_format_credits(result.get('credits_units'))} credits[/green]")
+    balance = result.get("balance")
+    if isinstance(balance, dict):
+        console.print(f"Balance: {_format_credits(balance.get('units'))} credits")
+
+
+# ============================================================================
 # Channel Commands
 # ============================================================================
 
@@ -3213,6 +3418,11 @@ def _oauth_login_status(provider_name: str) -> tuple[bool, str | None]:
             from mira_engine.providers.github_copilot_provider import get_github_copilot_login_status
 
             token = get_github_copilot_login_status()
+        elif provider_name == "mira_ai":
+            from mira_engine.account import store
+
+            stored = store.load_token()
+            return (True, _account_label(stored.account)) if stored else (False, None)
         else:
             return False, None
     except Exception:
@@ -3333,6 +3543,7 @@ def _login_github_copilot() -> None:
 _LOGIN_HANDLERS: dict[str, callable] = {
     "openai_codex": _login_openai_codex,
     "github_copilot": _login_github_copilot,
+    "mira_ai": _login_mira_ai,
 }
 
 

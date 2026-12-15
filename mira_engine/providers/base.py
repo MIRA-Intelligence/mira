@@ -510,11 +510,19 @@ class LLMProvider(ABC):
                 return True
             if status_code >= 500:
                 return True
+            # Any other 4xx (402 out of credits, 403 not allowed, ...) fails the
+            # same way again, whatever its body says (a "500" in a balance).
+            if 400 <= status_code < 500:
+                return False
 
         if response.error_kind and response.error_kind.lower() in cls._TRANSIENT_ERROR_KINDS:
             return True
 
         lower = (response.content or "").lower()
+        if any(marker in lower for marker in cls._NON_RETRYABLE_429_ERROR_TOKENS):
+            return False
+        if any(marker in lower for marker in cls._NON_RETRYABLE_429_TEXT_MARKERS):
+            return False
         return any(marker in lower for marker in cls._TRANSIENT_ERROR_MARKERS)
 
     async def _sleep_with_heartbeat(
