@@ -43,7 +43,7 @@ class NativeModuleRuntime:
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
         audit_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
-        metadata = dict(msg.metadata or {})
+        metadata = msg.metadata or {}
         run_id = metadata.get("workflow_run_id")
         project_ref = loop._project_ref_from_metadata(metadata)
         if not isinstance(run_id, str) or not run_id or project_ref is None:
@@ -60,13 +60,14 @@ class NativeModuleRuntime:
                 candidate
                 for candidate in reversed(run.attempts)
                 if candidate.attempt_id == run.attempt.current_attempt_id
+                and candidate.ended_at is None
             ),
             None,
         )
         project_document = repository.load_project_document()
         agent_profile = normalize_agent_profile(
             active_attempt.agent_profile
-            if active_attempt is not None
+            if not follow_up and active_attempt is not None
             else metadata.get("agent_profile", project_document.get("agent_profile"))
         )
         artifacts = tuple(repository.load_artifact(selected.artifact_id) for selected in run.inputs)
@@ -81,6 +82,19 @@ class NativeModuleRuntime:
         )
 
         async def invoke(invocation: ModuleInvocation):
+            # Update only routing metadata on the inbound message: the outer
+            # dispatcher streams from it. Keep executor instructions private to
+            # the prepared message and use the same speaker on all frames.
+            metadata["agent_profile"] = agent_profile
+            metadata["workflow_module_type"] = run.module_type
+            for field in ("team_group_chat", "speaker", "speaker_model", "message_kind", "stream_id"):
+                metadata.pop(field, None)
+            if agent_profile == "team":
+                loop._prepare_team_turn_metadata(
+                    msg,
+                    workflow_key=loop._scoped_session_key(project_ref, session_key or msg.session_key),
+                    follow_up=follow_up,
+                )
             clean_metadata = {
                 key: value
                 for key, value in metadata.items()
@@ -94,7 +108,6 @@ class NativeModuleRuntime:
                 }
             }
             clean_metadata["run_mode"] = "manual"
-            clean_metadata["agent_profile"] = agent_profile
             chat_instructions = metadata.get("_workflow_chat_instructions")
             clean_metadata["_ui_system_instructions"] = (
                 f"{invocation.system_instructions}\n\n{chat_instructions}"

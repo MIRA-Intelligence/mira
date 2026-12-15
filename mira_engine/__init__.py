@@ -2,9 +2,15 @@
 mira - A lightweight AI agent framework
 """
 
+import os
 from importlib import metadata as importlib_metadata
 
-from mira_engine.mira_engine import Mira, RunResult
+# LiteLLM downloads its model price table (and Anthropic beta headers) from
+# GitHub when imported; use the copies it ships so Mira calls nothing on its own.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+os.environ.setdefault("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", "True")
+
+from mira_engine.mira_engine import Mira, RunResult  # noqa: E402
 
 try:
     __version__ = importlib_metadata.version("mira-engine")

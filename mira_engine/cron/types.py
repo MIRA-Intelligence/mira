@@ -3,6 +3,9 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+# System job the gateway registers to run Dream; it cannot be removed.
+DREAM_JOB_ID = "dream"
+
 
 @dataclass
 class CronRunRecord:
@@ -39,6 +42,7 @@ class CronPayload:
     to: str | None = None  # e.g. phone number
     project_id: str | None = None
     project_dir: str | None = None
+    sensitivity: str = "normal"  # "sensitive": made in a private session, whose rules it keeps
 
 
 @dataclass

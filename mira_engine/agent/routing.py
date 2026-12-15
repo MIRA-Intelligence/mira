@@ -57,6 +57,11 @@ class RoutedProviderManager:
         self._successful_models: list[str] = []
         self._failed_models: set[str] = set()
 
+    @property
+    def default_model(self) -> str:
+        """The configured model for this route, including a Team role override."""
+        return self._default_model
+
     async def resolve(
         self, messages: list[dict[str, Any]], iteration: int = 1
     ) -> tuple[LLMProvider, RoutedModel]:
@@ -92,7 +97,7 @@ class RoutedProviderManager:
                     model=model,
                     max_tokens=max_tokens,
                     temperature=temperature,
-                    reasoning_effort=reasoning_effort,
+                    reasoning_effort=provider.effective_reasoning_effort(model, reasoning_effort),
                 )
             except Exception as exc:
                 last_error = exc
@@ -107,7 +112,10 @@ class RoutedProviderManager:
                     continue
                 raise
 
-            if response.finish_reason != "error" or not self._should_retry_with_fallback(response.content):
+            if response.finish_reason != "error" or not self._should_retry_with_fallback(
+                response.content,
+                status_code=response.error_status_code,
+            ):
                 if response.finish_reason == "error":
                     self._mark_model_failed(model)
                 else:
@@ -209,7 +217,10 @@ class RoutedProviderManager:
                     continue
                 raise
 
-            if response.finish_reason != "error" or not self._should_retry_with_fallback(response.content):
+            if response.finish_reason != "error" or not self._should_retry_with_fallback(
+                response.content,
+                status_code=response.error_status_code,
+            ):
                 if response.finish_reason == "error":
                     self._mark_model_failed(model)
                 else:
@@ -294,8 +305,18 @@ class RoutedProviderManager:
         self._successful_models.insert(0, model)
 
     @staticmethod
-    def _should_retry_with_fallback(error_text: str | None) -> bool:
+    def _should_retry_with_fallback(
+        error_text: str | None,
+        *,
+        status_code: int | None = None,
+    ) -> bool:
         """Return True when an error is likely transient or model-specific."""
+        if status_code is not None:
+            if status_code == 429 or status_code >= 500:
+                return True
+            if 400 <= status_code < 500:
+                return False
+
         if not error_text:
             return True
 
@@ -314,6 +335,12 @@ class RoutedProviderManager:
             "bad request",
             "tool schema",
             "does not support tools",
+            # Out of credits or outside the plan: another model on the same
+            # account fails the same way.
+            "insufficient_quota",
+            "insufficient quota",
+            "mira_insufficient_credits",
+            "mira_model_not_allowed",
         )
         if any(marker in error for marker in non_retryable_markers):
             return False

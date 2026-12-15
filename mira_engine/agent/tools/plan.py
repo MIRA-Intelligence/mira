@@ -11,6 +11,7 @@ user's response (delivered on a later turn).
 
 from __future__ import annotations
 
+import contextvars
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from mira_engine.agent.tools.base import Tool, tool_parameters
 PLAN_FILENAME = "task_plan.json"
 _VALID_PHASES = {"questions", "draft", "approved"}
 _VALID_KINDS = {"single", "multi", "text"}
+_UNSET = object()
 
 
 @tool_parameters({
@@ -85,10 +87,19 @@ class SetPlanTool(Tool):
 
     def __init__(self, project_dir: str | None = None) -> None:
         self._project_dir = project_dir
+        self._project_dir_var: contextvars.ContextVar[object] = contextvars.ContextVar(
+            f"mira_set_plan_project_dir_{id(self)}", default=_UNSET
+        )
 
     def set_project_dir(self, project_dir: str | None) -> None:
-        """Bind the tool to the current message's project directory."""
-        self._project_dir = project_dir
+        """Bind the tool to the current task's project directory (isolated per asyncio Task)."""
+        self._project_dir_var.set(project_dir)
+
+    def _current_project_dir(self) -> str | None:
+        bound = self._project_dir_var.get()
+        if bound is not _UNSET:
+            return bound if isinstance(bound, str) else None
+        return self._project_dir
 
     @property
     def name(self) -> str:
@@ -114,10 +125,11 @@ class SetPlanTool(Tool):
     ) -> str:
         if phase not in _VALID_PHASES:
             return f"Error: invalid phase '{phase}' (expected questions/draft/approved)"
-        if not self._project_dir:
+        project_dir = self._current_project_dir()
+        if not project_dir:
             return "Error: set_plan is only available inside a project"
 
-        plan_path = Path(self._project_dir) / PLAN_FILENAME
+        plan_path = Path(project_dir) / PLAN_FILENAME
         try:
             if plan_path.is_file():
                 data = json.loads(plan_path.read_text(encoding="utf-8"))

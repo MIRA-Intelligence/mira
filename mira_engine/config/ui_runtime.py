@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
+import copy
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
 from pydantic.alias_generators import to_camel
 
 from mira_engine.config import team_layer
@@ -17,10 +18,10 @@ from mira_engine.config.schema import (
     ProvidersConfig,
     is_custom_provider_id,
 )
+from mira_engine.providers.reasoning import EFFORT_LEVELS, reasoning_capability
 from mira_engine.providers.registry import find_by_name
 from mira_engine.security.host_policy import RESTRICT_PATH, check_runtime_change
 
-_ALLOWED_REASONING_EFFORTS = {"low", "medium", "high", "adaptive"}
 # ``team`` profile roles, each bindable to its own provider + model.
 _TEAM_ROLES = ("supervisor", "student", "critic")
 _BUNDLE_SETUP_PROVIDER = "custom"
@@ -87,6 +88,7 @@ def _provider_metadata(provider_name: str) -> dict[str, Any]:
             "is_oauth": False,
             "is_local": False,
             "is_subscription": False,
+            "is_account": False,
         }
 
     spec = find_by_name(provider_name)
@@ -99,6 +101,7 @@ def _provider_metadata(provider_name: str) -> dict[str, Any]:
             "is_oauth": False,
             "is_local": False,
             "is_subscription": False,
+            "is_account": False,
         }
 
     api_key_required = not (spec.is_oauth or spec.is_local or provider_name == "custom")
@@ -113,6 +116,7 @@ def _provider_metadata(provider_name: str) -> dict[str, Any]:
         "is_oauth": bool(spec.is_oauth),
         "is_local": bool(spec.is_local),
         "is_subscription": bool(spec.is_subscription),
+        "is_account": bool(spec.is_account),
     }
 
 
@@ -228,7 +232,50 @@ def _build_provider_payload(config: Config) -> dict[str, dict[str, Any]]:
             # The key is this engine's token for Mira Server's LLM proxy, not a team key.
             providers[provider_name]["api_key_preview"] = None
             providers[provider_name]["managed_by"] = "team"
+        if meta["is_account"]:
+            # Mira AI: configured means signed in (and Mira accounts allowed here).
+            signed_in = _account_signed_in(config)
+            providers[provider_name].update(
+                configured=signed_in,
+                enabled=signed_in if explicit_enabled is None else bool(explicit_enabled),
+                managed_by="account",
+            )
     return providers
+
+
+def _account_signed_in(config: Config) -> bool:
+    from mira_engine.account import store
+
+    return store.account_enabled(config) and store.is_signed_in()
+
+
+def _account_setup_status(config: Config) -> tuple[bool, str | None, str | None, str | None]:
+    from mira_engine.account import store
+
+    label = _provider_display_name("mira_ai")
+    reason = store.disabled_reason(config)
+    if reason is not None:
+        return True, f"{reason} Choose another provider in Settings > Local Runtime Config.", "account_disabled", label
+    return (
+        True,
+        f"{label} needs a Mira account. Sign in from Settings > Providers > {label} "
+        "(or run `mira account login`).",
+        "account_signed_out",
+        label,
+    )
+
+
+def _data_terms(config: Config) -> dict[str, Any] | None:
+    """The badge for the primary model's provider: what it does with what Mira sends."""
+    from mira_engine.providers.data_terms import terms_for
+
+    defaults = config.agents.defaults
+    if not defaults.model:
+        return None
+    try:
+        return terms_for(config, defaults.provider, defaults.model).to_dict()
+    except Exception:  # noqa: BLE001 - a badge must never break the settings payload
+        return None
 
 
 def _runtime_setup_status(
@@ -256,14 +303,34 @@ def _runtime_setup_status(
             provider_name,
         )
 
+    if provider_name == "auto":
+        # Auto-detection only counts when it finds a provider that can serve the
+        # model; a fresh engine (default model, no keys) must not look set up.
+        resolved = config.get_provider_name(model)
+        if resolved is None:
+            return (
+                True,
+                f"No configured provider serves the runtime model '{model}'. "
+                "Open Settings > Local Runtime Config and choose a provider.",
+                "missing_runtime",
+                None,
+            )
+        resolved_meta = providers_payload.get(resolved) or {}
+        if resolved_meta.get("is_account") and not resolved_meta.get("configured"):
+            return _account_setup_status(config)
+
+    if provider_meta and provider_meta.get("is_account") and not provider_meta.get("configured"):
+        return _account_setup_status(config)
+
     if provider_name == _BUNDLE_SETUP_PROVIDER:
         custom_base = providers_payload.get("custom", {}).get("api_base")
         normalized_base = custom_base.rstrip("/") if isinstance(custom_base, str) else ""
         if model == _BUNDLE_SETUP_MODEL or normalized_base == _BUNDLE_SETUP_API_BASE.rstrip("/"):
+            # The desktop bundle's placeholder runtime: nothing is set up yet.
             return (
                 True,
                 "Local engine is running, but model access is still unconfigured. Open Settings > Local Runtime Config and choose a provider before retrying.",
-                "missing_api_base",
+                "missing_runtime",
                 "Custom",
             )
         if not isinstance(custom_base, str) or not custom_base.strip():
@@ -297,6 +364,11 @@ def _runtime_setup_status(
     return False, None, None, None
 
 
+def runtime_setup_required(config: Config) -> bool:
+    """Whether the runtime still needs setup before a model can answer."""
+    return _runtime_setup_status(config, _build_provider_payload(config))[0]
+
+
 def build_ui_runtime_payload(
     config: Config,
     *,
@@ -310,12 +382,18 @@ def build_ui_runtime_payload(
     resolved_projects_root = projects_root.expanduser().resolve(strict=False)
     raw_workspace = _workspace_payload_value(defaults.workspace, resolved_projects_root)
 
+    capability = reasoning_capability(
+        config.get_provider_name(defaults.primary_model), defaults.primary_model,
+        config.get_api_base(defaults.primary_model), config_path,
+    )
     runtime: dict[str, Any] = {
         "workspace": raw_workspace,
         "workspace_resolved": str(resolved_projects_root),
         "provider": defaults.provider,
         "model": defaults.model,
         "reasoning_effort": defaults.reasoning_effort,
+        "reasoning_effort_options": list(capability.levels),
+        "reasoning_effort_source": capability.source,
         "temperature": defaults.temperature,
         "max_tool_iterations": defaults.max_tool_iterations,
         "auto_max_rounds": defaults.auto_max_rounds,
@@ -324,6 +402,7 @@ def build_ui_runtime_payload(
         "setup_message": setup_message,
         "setup_code": setup_code,
         "setup_subject": setup_subject,
+        "data_terms": _data_terms(config),
     }
     # ``team`` profile per-role bindings. ``*_provider`` is the explicit
     # provider override ("auto" to inherit), ``*_model`` is the raw configured
@@ -604,37 +683,58 @@ def save_ui_runtime_update(
     current_projects_root: Path,
     config_path: Path,
 ) -> None:
-    """Persist a UI settings update as a fully-resolved config.
+    """Persist a UI settings update as a fully-resolved config under one cross-process lock.
 
-    The base is the complete ``model_dump`` of the loaded config, so every
-    parameter (including schema defaults) is written to disk, giving users
-    full visibility over the effective configuration. The existing raw file is
-    deep-merged on top so authored forms the schema cannot round-trip (model
-    candidate lists) and any legacy/unknown keys are preserved verbatim.
+    The base is the complete ``model_dump`` of the loaded config (minus
+    unchanged default channel stubs and policy overrides), so every parameter
+    is visible on disk while existing raw JSON keys (candidate model lists,
+    ``${VAR}`` expressions, legacy/unknown keys, explicit channel sections, and
+    concurrent edits from other writers) are preserved verbatim.
     """
-    config_path.parent.mkdir(parents=True, exist_ok=True)
+    from mira_engine.config.loader import _migrate_config, locked_update_config_data
+    from mira_engine.security.host_policy import restore_user_values
 
-    # ``config`` is loaded from ``config_path`` at the call site, so this dump
-    # already reflects on-disk user values merged with schema defaults.
-    data = config.model_dump(by_alias=True)
-    if config_path.exists():
+    def _mutate(existing: dict[str, Any]) -> dict[str, Any]:
+        base = restore_user_values(config, config.model_dump(by_alias=True))
+        channels = base.get("channels")
+        if isinstance(channels, dict):
+            for name in config.channels.unchanged_defaults():
+                channels.pop(name, None)
+
+        data = _fill_missing_defaults(base, existing) if existing else copy.deepcopy(base)
+        apply_ui_runtime_update_to_raw_data(
+            data,
+            payload,
+            current_projects_root=current_projects_root,
+        )
+        restore_user_values(config, data)
+        team_layer.restore_team_values(config, data)
         try:
-            with open(config_path, encoding="utf-8") as f:
-                existing = json.load(f)
-            if isinstance(existing, dict):
-                data = _fill_missing_defaults(data, existing)
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+            Config.model_validate(_migrate_config(copy.deepcopy(data)))
+        except ValueError as exc:
+            # Existing on-disk JSON carried an invalid field that would cause
+            # load_config() to fall back to defaults on reload; rewrite cleanly
+            # from the validated base + update so saved UI settings persist.
+            logger.warning(
+                "Merged config for {} failed schema validation ({}); rewriting from validated base",
+                config_path,
+                exc,
+            )
+            data = copy.deepcopy(base)
+            apply_ui_runtime_update_to_raw_data(
+                data,
+                payload,
+                current_projects_root=current_projects_root,
+            )
+            restore_user_values(config, data)
+            team_layer.restore_team_values(config, data)
+        return data
 
-    apply_ui_runtime_update_to_raw_data(
-        data,
-        payload,
-        current_projects_root=current_projects_root,
+    locked_update_config_data(
+        config_path,
+        _mutate,
+        allow_invalid_existing=True,
     )
-    team_layer.restore_team_values(config, data)
-
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 def apply_ui_runtime_update(
@@ -642,6 +742,7 @@ def apply_ui_runtime_update(
     payload: dict[str, Any],
     *,
     current_projects_root: Path,
+    config_path: Path | None = None,
 ) -> tuple[Path, bool]:
     changed = False
     projects_root = current_projects_root.expanduser().resolve()
@@ -679,6 +780,12 @@ def apply_ui_runtime_update(
                 raise ValueError("runtime.provider must be a non-empty string")
             provider = provider.strip()
             if config.agents.defaults.provider != provider:
+                spec = find_by_name(provider)
+                if spec is not None and spec.is_account:
+                    from mira_engine.account import store
+
+                    if (reason := store.disabled_reason(config)) is not None:
+                        raise ValueError(reason)
                 config.agents.defaults.provider = provider
                 changed = True
 
@@ -701,10 +808,13 @@ def apply_ui_runtime_update(
             reasoning_effort = runtime_payload["reasoning_effort"]
             if reasoning_effort is None or reasoning_effort == "":
                 next_effort = None
-            elif isinstance(reasoning_effort, str) and reasoning_effort in _ALLOWED_REASONING_EFFORTS:
-                next_effort = reasoning_effort
             else:
-                raise ValueError("runtime.reasoning_effort must be one of: low, medium, high, adaptive")
+                model = config.agents.defaults.primary_model
+                allowed = reasoning_capability(config.get_provider_name(model), model,
+                                               config.get_api_base(model), config_path).levels
+                if not isinstance(reasoning_effort, str) or reasoning_effort not in (*EFFORT_LEVELS, *allowed):
+                    raise ValueError(f"Unknown runtime.reasoning_effort: {reasoning_effort!r}")
+                next_effort = reasoning_effort
             if config.agents.defaults.reasoning_effort != next_effort:
                 config.agents.defaults.reasoning_effort = next_effort
                 changed = True
@@ -725,7 +835,7 @@ def apply_ui_runtime_update(
 
         if "max_tool_iterations" in runtime_payload:
             max_tool_iterations = runtime_payload["max_tool_iterations"]
-            if not isinstance(max_tool_iterations, int) or max_tool_iterations < 1:
+            if isinstance(max_tool_iterations, bool) or not isinstance(max_tool_iterations, int) or max_tool_iterations < 1:
                 raise ValueError("runtime.max_tool_iterations must be a positive integer")
             if config.agents.defaults.max_tool_iterations != max_tool_iterations:
                 config.agents.defaults.max_tool_iterations = max_tool_iterations

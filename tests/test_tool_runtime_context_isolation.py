@@ -96,6 +96,29 @@ async def test_project_free_turn_does_not_inherit_other_sessions_project(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_quick_chat_delegation_keeps_turn_cwd_without_claiming_a_project(tmp_path: Path) -> None:
+    loop, manager, _, _ = _loop_with_tools()
+    ready = asyncio.Barrier(2)
+
+    async def delegate(chat: str) -> None:
+        folder = tmp_path / "chats" / chat
+        BaseAgentLoop._set_tool_context(loop, "ui", chat, chat_dir=folder)
+        await ready.wait()
+        await loop.tools.get("spawn").execute(task=chat)
+        await loop.tools.get("consult").execute(role="critic", task=chat)
+        BaseAgentLoop._set_tool_context(loop, "cli", "direct")
+        await loop.tools.get("spawn").execute(task="cli")
+        await loop.tools.get("consult").execute(role="critic", task="cli")
+
+    await asyncio.gather(delegate("chat-a"), delegate("chat-b"))
+    for jobs in (manager.spawned, manager.consulted):
+        assert len(jobs) == 4
+        for job in jobs:
+            assert job["workspace"] == (None if job["task"] == "cli" else tmp_path / "chats" / job["task"])
+            assert job.get("project_id") is None
+
+
+@pytest.mark.asyncio
 async def test_single_turn_and_out_of_turn_callers_keep_current_behaviour(tmp_path: Path) -> None:
     loop, manager, cron, sent = _loop_with_tools()
     project = ProjectRef(project_id="p1", project_dir=tmp_path / "p1", metadata={})

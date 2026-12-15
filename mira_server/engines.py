@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 
 STOPPED = "stopped"
 STARTING = "starting"
+STOPPING = "stopping"
 RUNNING = "running"
 ERROR = "error"
 CONFLICT = "conflict"
@@ -270,6 +271,8 @@ class EngineManager:
         if engine.task is not None and not engine.task.done():
             await asyncio.wait({engine.task})
         async with engine.lock:
+            engine.state = STOPPING
+            engine.handle = None
             try:
                 await self.spawner.stop(identity)
             except SpawnerError as exc:

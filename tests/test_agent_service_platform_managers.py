@@ -108,7 +108,9 @@ def test_launchd_manager_writes_bundle_environment(monkeypatch, tmp_path):
     assert payload["KeepAlive"] is True
     assert payload["StandardOutPath"] == str(tmp_path / ".mira" / "logs" / "agent-service.log")
     assert payload["StandardErrorPath"] == str(tmp_path / ".mira" / "logs" / "agent-service.log")
-    assert payload["EnvironmentVariables"] == {
+    env_vars = payload["EnvironmentVariables"]
+    assert env_vars.pop("PATH", "")
+    assert env_vars == {
         "HOME": str(tmp_path),
         "MIRA_CONFIG_PATH": str(config_path),
         "MIRA_HOME": str(tmp_path / ".mira"),

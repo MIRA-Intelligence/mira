@@ -274,11 +274,26 @@ class Store:
         self._db.execute("INSERT INTO audit(ts, event, username, client_ip, detail) VALUES (?, ?, ?, ?, ?)",
                          (self._now(), event, username, client_ip, payload))
 
-    def audit_events(self, event: str | None = None) -> list[dict[str, Any]]:
-        if event is None:
-            rows = self._db.execute("SELECT * FROM audit ORDER BY id").fetchall()
-        else:
-            rows = self._db.execute("SELECT * FROM audit WHERE event = ? ORDER BY id", (event,)).fetchall()
+    def audit_events(
+        self,
+        event: str | None = None,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM audit"
+        args: list[Any] = []
+        if event is not None:
+            sql += " WHERE event = ?"
+            args.append(event)
+        sql += " ORDER BY id"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            args.extend([max(0, int(limit)), max(0, int(offset))])
+        elif offset > 0:
+            sql += " LIMIT -1 OFFSET ?"
+            args.append(int(offset))
+        rows = self._db.execute(sql, args).fetchall()
         result = []
         for row in rows:
             data = dict(row)
@@ -306,6 +321,14 @@ class Store:
             (username, since_day),
         ).fetchone()
         return int(row[0])
+
+    def tokens_used_by_user(self, since_day: str) -> dict[str, int]:
+        rows = self._db.execute(
+            "SELECT username, COALESCE(SUM(total_tokens), 0) AS total "
+            "FROM usage WHERE day >= ? GROUP BY username",
+            (since_day,),
+        ).fetchall()
+        return {str(row["username"]): int(row["total"]) for row in rows}
 
     def usage_summary(self, *, since_day: str, until_day: str, group_by: list[str],
                       username: str | None = None) -> list[dict[str, Any]]:

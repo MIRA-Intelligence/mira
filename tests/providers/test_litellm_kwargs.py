@@ -647,6 +647,20 @@ def test_byteplus_no_extra_body_when_reasoning_effort_none() -> None:
     assert "extra_body" not in kw
 
 
+def test_explicit_none_disables_thinking_and_survives_responses_translation() -> None:
+    kwargs = _build_kwargs_for("deepseek", "deepseek-v4-pro", reasoning_effort="none")
+    assert kwargs["reasoning_effort"] == "none"
+    assert kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+    with patch("mira_engine.providers.openai_compat_provider.AsyncOpenAI"):
+        provider = OpenAICompatProvider(api_key="k", default_model="gpt-5.5", spec=find_by_name("openai"))
+    body = provider._build_responses_body(
+        messages=[{"role": "user", "content": "hi"}], tools=None, model=None,
+        max_tokens=1024, temperature=None, reasoning_effort="none", tool_choice=None,
+    )
+    assert body["reasoning"] == {"effort": "none"}
+    assert "include" not in body
+
+
 def test_openai_no_thinking_extra_body() -> None:
     """Non-thinking providers should never get extra_body for thinking."""
     kw = _build_kwargs_for("openai", "gpt-4o", reasoning_effort="medium")

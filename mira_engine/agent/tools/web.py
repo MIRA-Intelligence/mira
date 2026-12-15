@@ -13,11 +13,20 @@ import httpx
 
 from mira_engine.agent.tools.base import Tool
 from mira_engine.config.schema import WebSearchConfig
+from mira_engine.security import outbound
 from mira_engine.security.network import validate_resolved_url, validate_url_target
+from mira_engine.security.outbound import OutboundRequest, url_host
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/537.36"
 MAX_REDIRECTS = 5
+MAX_FETCH_BYTES = 10 * 1024 * 1024
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
+_SEARCH_HOSTS = {
+    "brave": "api.search.brave.com",
+    "tavily": "api.tavily.com",
+    "jina": "s.jina.ai",
+    "duckduckgo": "html.duckduckgo.com",
+}
 
 
 def _strip_tags(text: str) -> str:
@@ -100,6 +109,16 @@ class WebSearchTool(Tool):
     def api_key(self) -> str:
         return self._init_api_key or self.config.api_key
 
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        provider = (self.config.provider or "brave").strip().lower() or "brave"
+        if provider == "searxng" and self.config.base_url:
+            host = url_host(self.config.base_url)
+        elif provider == "brave" and not self.api_key and not self._strict_brave_no_key:
+            host = _SEARCH_HOSTS["duckduckgo"]
+        else:
+            host = _SEARCH_HOSTS.get(provider, provider)
+        return OutboundRequest(tool=self.name, kind="network", target=host, summary=str(params.get("query", "")))
+
     async def execute(self, query: str, count: int | None = None, **kwargs: Any) -> str:
         provider = (self.config.provider or "brave").strip().lower()
         n = min(max(count or self.config.max_results, 1), 10)
@@ -111,6 +130,8 @@ class WebSearchTool(Tool):
                 return "Error: Brave Search API key not configured"
             return await self._search_duckduckgo(query, n)
         if provider == "tavily":
+            if not self.api_key:
+                return await self._search_duckduckgo(query, n)
             return await self._search_tavily(query, n)
         if provider == "searxng":
             if not self.config.base_url:
@@ -120,6 +141,8 @@ class WebSearchTool(Tool):
                 return "Error: Invalid SearXNG base_url"
             return await self._search_searxng(query, n)
         if provider == "jina":
+            if not self.api_key:
+                return await self._search_duckduckgo(query, n)
             return await self._search_jina(query, n)
         if provider == "duckduckgo":
             return await self._search_duckduckgo(query, n)
@@ -210,7 +233,10 @@ class WebSearchTool(Tool):
                 raise RuntimeError(
                     "DuckDuckGo search requires 'ddgs'. Install dependencies and retry."
                 ) from None
-            client = DDGS()
+            kwargs: dict[str, Any] = {"timeout": max(1, int(self.config.timeout))}
+            if self.proxy:
+                kwargs["proxy"] = self.proxy
+            client = DDGS(**kwargs)
             return list(client.text(query, max_results=count))
 
         try:
@@ -219,6 +245,10 @@ class WebSearchTool(Tool):
             return self._format_results(query, rows)
         except Exception as e:
             return f"Error: {e}"
+
+
+class _RedirectRefusedError(Exception):
+    """A private session's fetch was redirected to a host nobody approved."""
 
 
 class WebFetchTool(Tool):
@@ -240,6 +270,10 @@ class WebFetchTool(Tool):
         self.max_chars = max_chars
         self.proxy = proxy
 
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        url = str(params.get("url", ""))
+        return OutboundRequest(tool=self.name, kind="network", target=url_host(url) or url, summary=url)
+
     async def execute(
         self,
         url: str,
@@ -255,12 +289,24 @@ class WebFetchTool(Tool):
         if not ok:
             return json.dumps({"error": reason, "url": url}, ensure_ascii=False)
 
+        hooks: dict[str, list[Any]] = {}
+        if outbound.get_turn().sensitive:
+            approved = url_host(url)
+
+            async def stay_on_approved_host(request: httpx.Request) -> None:
+                # The URL itself can carry data; a redirect must not pass it on.
+                host = (request.url.host or "").lower()
+                if host != approved and not outbound.host_allowed(host, outbound.effective_policy().allowed_hosts):
+                    raise _RedirectRefusedError(host)
+
+            hooks["request"] = [stay_on_approved_host]
         try:
             async with httpx.AsyncClient(
                 follow_redirects=True,
                 max_redirects=MAX_REDIRECTS,
                 timeout=30.0,
                 proxy=self.proxy,
+                event_hooks=hooks,
             ) as client:
                 parsed = urlparse(url)
                 should_stream = parsed.path.lower().endswith(_IMAGE_SUFFIXES)
@@ -270,11 +316,15 @@ class WebFetchTool(Tool):
                         blocked, blocked_reason = validate_resolved_url(str(r.url))
                         if not blocked:
                             return json.dumps({"error": f"Redirect blocked: {blocked_reason}", "url": url}, ensure_ascii=False)
-                        content = await r.aread()
                         ctype = r.headers.get("content-type", "")
                         if "image/" in ctype:
                             return json.dumps({"error": "redirect blocked before returning image", "url": url}, ensure_ascii=False)
-                        text = content.decode("utf-8", errors="replace")
+                        buf = bytearray()
+                        async for chunk in r.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > MAX_FETCH_BYTES:
+                                return json.dumps({"error": f"Response exceeds {MAX_FETCH_BYTES} bytes limit", "url": url}, ensure_ascii=False)
+                        text = bytes(buf).decode("utf-8", errors="replace")
                         final_url = str(r.url)
                         status = getattr(r, "status_code", 200)
                 else:
@@ -333,6 +383,10 @@ class WebFetchTool(Tool):
                 },
                 ensure_ascii=False,
             )
+        except _RedirectRefusedError as e:
+            return json.dumps({"error": f"The page redirected to {e}; in a private session fetch that "
+                                        "URL directly so the user can approve it.", "url": url},
+                              ensure_ascii=False)
         except httpx.ProxyError as e:
             return json.dumps({"error": f"Proxy error: {e}", "url": url}, ensure_ascii=False)
         except Exception as e:

@@ -4,11 +4,12 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any, Callable
 
 from loguru import logger
 
 from mira_engine.config import team_layer
-from mira_engine.config.schema import Config
+from mira_engine.config.schema import AgentDefaults, Config
 from mira_engine.providers.registry import set_user_model_param_rules
 from mira_engine.security.gateway_auth import ALLOWED_ORIGINS_ENV, DEFAULT_ALLOWED_ORIGINS
 from mira_engine.security.host_policy import enforce as enforce_host_policy
@@ -84,6 +85,7 @@ def load_config(config_path: Path | None = None) -> Config:
             enforce_host_policy(cfg)
             return cfg
         except (json.JSONDecodeError, ValueError) as e:
+            logger.warning("Failed to load config from {}: {}; using default configuration.", path, e)
             print(f"Warning: Failed to load config from {path}: {e}")
             print("Using default configuration.")
 
@@ -110,6 +112,10 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
 
     data = restore_user_values(config, config.model_dump(by_alias=True))
     data = team_layer.restore_team_values(config, data)
+    channels = data.get("channels")
+    if isinstance(channels, dict):
+        for name in config.channels.unchanged_defaults():
+            channels.pop(name, None)
 
     # config.json is shared across all instances; serialize concurrent writes
     # and replace atomically so a crashed/racing writer never leaves a partial
@@ -117,6 +123,33 @@ def save_config(config: Config, config_path: Path | None = None) -> None:
     from mira_engine.utils.locks import locked_write_text
 
     locked_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def locked_update_config_data(
+    config_path: Path,
+    mutator: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    allow_invalid_existing: bool = False,
+) -> dict[str, Any]:
+    """Read the latest JSON config, apply ``mutator``, and replace atomically under one lock."""
+    from mira_engine.utils import locks
+
+    path = Path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with locks.interprocess_lock(path):
+        existing: dict[str, Any] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                if not allow_invalid_existing:
+                    raise
+                loaded = {}
+            if isinstance(loaded, dict):
+                existing = loaded
+        updated = mutator(existing)
+        locks.atomic_write_text(path, json.dumps(updated, indent=2, ensure_ascii=False))
+        return updated
 
 
 def resolve_config_env_vars(config: Config) -> Config:
@@ -182,7 +215,22 @@ def _migrate_config(data: dict) -> dict:
             ui.pop("host", None)
             ui.pop("port", None)
             _migrate_legacy_cors_origins(ui)
+    _migrate_old_iteration_default(data)
     return data
+
+
+# Older versions saved the whole config, so the old default is not a choice.
+_OLD_MAX_TOOL_ITERATIONS = 200
+
+
+def _migrate_old_iteration_default(data: dict) -> None:
+    """Raise a saved step cap still at the old default to the current default."""
+    defaults = data.get("agents", {}).get("defaults")
+    if not isinstance(defaults, dict):
+        return
+    for key in ("maxToolIterations", "max_tool_iterations"):
+        if defaults.get(key) == _OLD_MAX_TOOL_ITERATIONS:
+            defaults[key] = AgentDefaults.model_fields["max_tool_iterations"].default
 
 
 def _migrate_legacy_cors_origins(ui: dict) -> None:

@@ -375,7 +375,7 @@ async def test_agent_loop_no_hooks_backward_compat(tmp_path):
 
     content, tools_used, _ = await loop._run_agent_loop([])
     assert content == (
-        "I stopped before finishing: this turn reached the limit of 2 tool calls. "
+        "I stopped before finishing: this turn reached the limit of 2 iterations. "
         "Reply \"continue\" and I will pick up where I left off, or break the task "
         "into smaller steps."
     )

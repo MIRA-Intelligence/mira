@@ -4,7 +4,15 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 from pydantic_settings import BaseSettings
 
@@ -66,6 +74,8 @@ class ChannelsConfig(Base):
     send_max_retries: int = Field(default=3, ge=0, le=10)  # Max delivery attempts (initial send included)
     transcription_provider: str = "groq"  # Voice transcription backend: "groq" or "openai"
     _enable_builtin_access: bool = False
+    # Built-in sections created only because code read them; see unchanged_defaults().
+    _filled_defaults: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     @classmethod
     def builtin_channel_names(cls) -> tuple[str, ...]:
@@ -106,9 +116,25 @@ class ChannelsConfig(Base):
         }
         value = defaults[name]
         extras[name] = value
+        self._filled_defaults[name] = value.model_dump(by_alias=True)
         return value
 
+    def unchanged_defaults(self) -> list[str]:
+        """Sections filled in by a read and never changed: they are not the user's to save.
+
+        An absent ``ui`` section means "on" to the gateway, while the filled-in
+        default says ``enabled: false``; writing it back would turn the UI off.
+        """
+        extras = self.model_extra or {}
+        return [
+            name
+            for name, dumped in self._filled_defaults.items()
+            if isinstance(extras.get(name), BaseModel) and extras[name].model_dump(by_alias=True) == dumped
+        ]
+
     def __getattr__(self, item: str) -> Any:
+        if item.startswith("_"):
+            return super().__getattr__(item)  # pydantic private attributes
         if item in self.builtin_channel_names() and object.__getattribute__(self, "_enable_builtin_access"):
             return self._ensure_builtin(item)
         extras = self.model_extra or {}
@@ -144,7 +170,10 @@ class WhatsAppConfig(ChannelConfig):
 
 
 class DiscordConfig(ChannelConfig):
-    pass
+    token: str = ""
+    gateway_url: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+    intents: int = 37377  # GUILDS + GUILD_MESSAGES + DIRECT_MESSAGES + MESSAGE_CONTENT
+    group_policy: Literal["open", "mention"] = "mention"
 
 
 class FeishuConfig(ChannelConfig):
@@ -158,8 +187,35 @@ class FeishuConfig(ChannelConfig):
     streaming: bool = True
 
 
+class MochatMentionConfig(Base):
+    require_in_groups: bool = False
+
+
+class MochatGroupRule(Base):
+    require_mention: bool = False
+
+
 class MochatConfig(ChannelConfig):
-    pass
+    base_url: str = "https://mochat.io"
+    socket_url: str = ""
+    socket_path: str = "/socket.io"
+    socket_disable_msgpack: bool = False
+    socket_reconnect_delay_ms: int = 1000
+    socket_max_reconnect_delay_ms: int = 10000
+    socket_connect_timeout_ms: int = 10000
+    refresh_interval_ms: int = 30000
+    watch_timeout_ms: int = 25000
+    watch_limit: int = 100
+    retry_delay_ms: int = 500
+    max_retry_attempts: int = 0
+    claw_token: str = ""
+    agent_user_id: str = ""
+    sessions: list[str] = Field(default_factory=list)
+    panels: list[str] = Field(default_factory=list)
+    mention: MochatMentionConfig = Field(default_factory=MochatMentionConfig)
+    groups: dict[str, MochatGroupRule] = Field(default_factory=dict)
+    reply_delay_mode: Literal["off", "non-mention"] = "non-mention"
+    reply_delay_ms: int = 120000
 
 
 class DingTalkConfig(ChannelConfig):
@@ -314,13 +370,13 @@ class AgentDefaults(Base):
     context_window_tokens: int = 65_536
     context_block_limit: int | None = None
     temperature: float | None = 0.1  # None => omit the parameter entirely
-    max_tool_iterations: int = 200
+    max_tool_iterations: int = 500
     # Hard cap on auto-mode continuation rounds before the research loop stops
     # itself. Guards against runaway auto-runs; surfaced/editable from the UI.
     auto_max_rounds: int = 100
     max_tool_result_chars: int = 16_000
     provider_retry_mode: Literal["standard", "persistent"] = "standard"
-    reasoning_effort: str | None = None  # low / medium / high / adaptive - enables LLM thinking mode
+    reasoning_effort: str | None = None  # Preferred level when supported by the actual model route.
     timezone: str = "UTC"  # IANA timezone, e.g. "Asia/Shanghai", "America/New_York"
     unified_session: bool = False  # Share one session across all channels (single-user multi-device)
     dream: DreamConfig = Field(default_factory=DreamConfig)
@@ -426,6 +482,15 @@ class AgentsConfig(Base):
     defaults: AgentDefaults = Field(default_factory=AgentDefaults)
 
 
+class DataTermsConfig(Base):
+    """What the provider does with what it is sent (providers/data_terms.py)."""
+
+    training: Literal["no", "yes", "depends", "unknown", "local"] = "unknown"
+    retention_days: int | None = Field(default=None, ge=0)  # 0: zero retention
+    note: str = ""  # e.g. the agreement this rests on
+    source: str = ""  # link to the terms
+
+
 class ProviderConfig(Base):
     """LLM provider configuration."""
 
@@ -441,6 +506,8 @@ class ProviderConfig(Base):
     # User-chosen display name. Only custom (OpenAI-compatible) providers use it;
     # names are labels, not identifiers, so two providers may share one.
     name: str | None = None
+    # Overrides Mira's built-in data terms for this provider (e.g. a zero-retention agreement).
+    data_terms: DataTermsConfig | None = None
 
 
 # Ids of additional custom providers under ``providers.customProviders``. The
@@ -508,9 +575,21 @@ class ProvidersConfig(Base):
     volcengine_agent_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # VolcEngine Agent Plan
     byteplus: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus (VolcEngine international)
     byteplus_coding_plan: ProviderConfig = Field(default_factory=ProviderConfig)  # BytePlus Coding Plan
-    openai_codex: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # OpenAI Codex (OAuth)
-    github_copilot: ProviderConfig = Field(default_factory=ProviderConfig, exclude=True)  # Github Copilot (OAuth)
+    openai_codex: ProviderConfig = Field(default_factory=ProviderConfig)  # OpenAI Codex (OAuth)
+    github_copilot: ProviderConfig = Field(default_factory=ProviderConfig)  # Github Copilot (OAuth)
+    mira_ai: ProviderConfig = Field(default_factory=ProviderConfig)  # Mira AI (Mira Account sign-in)
     qianfan: ProviderConfig = Field(default_factory=ProviderConfig)  # Qianfan (百度千帆)
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_signin_providers(self, handler: Any) -> dict[str, Any]:
+        """Omit empty sign-in provider stubs, but preserve curated models/settings."""
+        data = handler(self)
+        default_provider = ProviderConfig()
+        for name in ("openai_codex", "github_copilot", "mira_ai"):
+            if getattr(self, name) == default_provider:
+                data.pop(name, None)
+                data.pop(to_camel(name), None)
+        return data
 
     def entry(self, name: str) -> ProviderConfig | None:
         """Return the config for a provider id, including additional custom providers."""
@@ -520,6 +599,35 @@ class ProvidersConfig(Base):
             return None
         value = getattr(self, name, None)
         return value if isinstance(value, ProviderConfig) else None
+
+
+DEFAULT_ACCOUNT_BASE = "https://account.mira-intelligence.com"
+DEFAULT_GATEWAY_BASE = "https://api.mira-intelligence.com/v1"
+
+
+class AccountConfig(Base):
+    """Mira Account sign-in and the Mira AI gateway (mira_engine/account).
+
+    The endpoints are for development and end-to-end tests
+    (``MIRA_ACCOUNT__ACCOUNT_BASE``, ``MIRA_ACCOUNT__GATEWAY_BASE``); hosts
+    outside mira-intelligence.com are ignored unless
+    ``MIRA_ACCOUNT_ALLOW_INSECURE_HOSTS=1`` (see account/store.py).
+    """
+
+    enabled: bool = True
+    account_base: str = DEFAULT_ACCOUNT_BASE
+    gateway_base: str = DEFAULT_GATEWAY_BASE
+
+    @model_serializer(mode="wrap")
+    def _omit_defaults(self, handler: Any) -> dict[str, Any]:
+        # Saving the defaults would pin them in config.json, where they beat
+        # the environment overrides and outlive a change of the defaults.
+        data = handler(self)
+        for name, info in type(self).model_fields.items():
+            if getattr(self, name) == info.default:
+                data.pop(name, None)
+                data.pop(info.alias or name, None)
+        return data
 
 
 class HeartbeatConfig(Base):
@@ -633,10 +741,18 @@ class ExecToolConfig(Base):
     """Shell exec tool configuration."""
 
     enable: bool = True
-    timeout: int = 60
+    timeout: int = 120
     path_append: str = ""
-    sandbox: str = ""  # sandbox backend: "" (none) or "bwrap"
-    sandbox_network: Literal["full", "none"] = "full"  # "none": no network inside the sandbox
+    sandbox: str = ""  # sandbox backend: "" (none), "bwrap" (Linux) or "seatbelt" (macOS)
+    # "none": no network inside the sandbox; "proxy": only allowlisted hosts,
+    # through the engine's egress proxy (security/egress.py)
+    sandbox_network: Literal["full", "none", "proxy"] = "full"
+    # Hosts a "proxy" sandbox may reach besides the built-in research preset.
+    # Model provider hosts are refused even when listed.
+    sandbox_allowed_hosts: list[str] = Field(default_factory=list)
+    # When a sandbox the user turned on stops a command, ask in Mira whether to
+    # run it once outside the sandbox (never for one the host policy requires).
+    sandbox_ask_outside: bool = True
     # Extra host paths visible read-only inside the sandbox (e.g. a conda
     # install). Paths inside the Mira home (config, tokens) are never mounted.
     sandbox_read_only_paths: list[str] = Field(default_factory=list)
@@ -646,14 +762,22 @@ class ExecToolConfig(Base):
 class MCPServerConfig(Base):
     """MCP server connection configuration (stdio or HTTP)."""
 
+    enabled: bool = True  # False: keep the entry but do not connect
+    catalog_id: str = ""  # MCP catalog entry this server was installed from, if any
     type: Literal["stdio", "sse", "streamableHttp"] | None = None  # auto-detected if omitted
+    description: str = ""  # short user-facing summary shown on the MCP page
     command: str = ""  # Stdio: command to run (e.g. "npx")
     args: list[str] = Field(default_factory=list)  # Stdio: command arguments
     env: dict[str, str] = Field(default_factory=dict)  # Stdio: extra env vars
+    cwd: str = ""  # Stdio: working directory; empty = the engine's
+    bundle: str = ""  # Folder under MIRA_HOME/mcp/ this server was installed into from a bundle
     url: str = ""  # HTTP/SSE: endpoint URL
     headers: dict[str, str] = Field(default_factory=dict)  # HTTP/SSE: custom headers
     tool_timeout: int = 30  # seconds before a tool call is cancelled
     enabled_tools: list[str] = Field(default_factory=lambda: ["*"])  # Only register these tools; accepts raw MCP names or wrapped mcp_<server>_<tool> names; ["*"] = all tools; [] = no tools
+    permission: Literal["auto", "confirm", "blocked"] = "auto"  # auto: call directly; confirm: ask in the UI; blocked: never register
+    permission_overrides: dict[str, Literal["auto", "confirm", "blocked"]] = Field(default_factory=dict)  # raw or wrapped tool name -> policy
+    manifest: dict[str, Any] | str | None = None  # inline mira.ui.json, or a path to one
 
 class KnowledgeConfig(Base):
     """User-level knowledge bases (~/.mira/knowledge) searchable by the agent."""
@@ -662,6 +786,71 @@ class KnowledgeConfig(Base):
     max_upload_mb: int = 200  # per uploaded file
     max_code_files: int = 20000  # per code source (zip, directory or git repo)
     max_file_kb: int = 1024  # code files larger than this are skipped
+
+
+class OutboundConfig(Base):
+    """What a private session may send off the machine (security/outbound.py)."""
+
+    mode: Literal["confirm", "strict"] = "confirm"  # "strict": private sessions send nothing
+    allowed_hosts: list[str] = Field(default_factory=list)  # web_fetch hosts allowed without asking
+    confirm_timeout_seconds: int = Field(default=120, ge=10, le=3600)  # unanswered means deny
+    send_log_retention_days: int = Field(default=30, ge=1, le=3650)  # 发送记录 older than this is deleted
+
+
+class VaultConfig(Base):
+    """Folders of private files that only the ``vault`` tool reads (security/vault.py).
+
+    ``<MIRA_HOME>/vault`` is always a vault; ``paths`` adds more (e.g.
+    ``~/Documents/patients``). Only the user changes them, in Mira's settings.
+    """
+
+    paths: list[str] = Field(default_factory=list)
+
+
+DEFAULT_MESH_EXPOSED_TOOLS: tuple[str, ...] = (
+    "exec",
+    "bg",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "grep",
+    "glob",
+)
+
+
+class MeshHubConfig(Base):
+    """Embedded or standalone LAN Mesh Hub listener settings."""
+
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = Field(default=18795, ge=1, le=65535)
+    tls_cert: str = ""
+    tls_key: str = ""
+    pair_code_ttl_s: int = Field(default=300, ge=30, le=3600)
+
+
+class MeshConfig(Base):
+    """LAN Mesh networking configuration (symmetric peer tool execution)."""
+
+    enabled: bool = False
+    node_id: str = ""
+    display_name: str = ""
+    tags: list[str] = Field(default_factory=list)
+    hub_url: str = ""
+    token: str = ""
+    account_auto_join: bool = True
+    relay_url: str = ""
+    require_e2ee_on_relay: bool = True
+    allow_inbound_tools: bool = False
+    allow_vault_access: bool = False
+    exposed_tools: list[str] = Field(default_factory=lambda: list(DEFAULT_MESH_EXPOSED_TOOLS))
+    allowed_callers: list[str] = Field(default_factory=list)
+    max_concurrent_calls: int = Field(default=8, ge=1, le=64)
+    default_tool_timeout_s: int = Field(default=300, ge=5, le=3600)
+    max_transfer_mb: int = Field(default=20, ge=1, le=200)
+    tls_ca: str = ""
+    hub: MeshHubConfig = Field(default_factory=MeshHubConfig)
 
 
 class ToolsConfig(Base):
@@ -673,6 +862,7 @@ class ToolsConfig(Base):
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
     ssrf_whitelist: list[str] = Field(default_factory=list)  # CIDR ranges to exempt from SSRF blocking (e.g. ["100.64.0.0/10"] for Tailscale)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
+    outbound: OutboundConfig = Field(default_factory=OutboundConfig)
 
 
 class Config(BaseSettings):
@@ -684,6 +874,9 @@ class Config(BaseSettings):
     api: ApiConfig = Field(default_factory=ApiConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    account: AccountConfig = Field(default_factory=AccountConfig)
+    vault: VaultConfig = Field(default_factory=VaultConfig)
+    mesh: MeshConfig = Field(default_factory=MeshConfig)
 
     # The user's own values of settings the host policy overrides
     # (security/host_policy.py), keyed by config.json path; save_config writes
@@ -831,4 +1024,4 @@ class Config(BaseSettings):
                 return spec.default_api_base
         return None
 
-    model_config = ConfigDict(env_prefix="MIRA_", env_nested_delimiter="__")
+    model_config = ConfigDict(env_prefix="MIRA_", env_nested_delimiter="__", extra="ignore")

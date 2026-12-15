@@ -14,6 +14,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import shutil
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -33,12 +34,13 @@ from uuid import uuid4
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSCloseCode, web
 from loguru import logger
 
-from mira_engine import __version__
+from mira_engine import __version__, deliveries
 from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.sandbox import sandbox_status
+from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir
+from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
 from mira_engine.channels.base import BaseChannel
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
@@ -48,6 +50,9 @@ from mira_engine.config.schema import Config, KnowledgeConfig, UiChannelConfig, 
 from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
 from mira_engine.knowledge.api import KnowledgeHttpApi
 from mira_engine.knowledge.service import KnowledgeService
+from mira_engine.account.api import AccountHttpApi
+from mira_engine.mcp_hub.api import McpHttpApi
+from mira_engine.mesh.api import MeshHttpApi
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
 from mira_engine.config.ui_runtime import (
     apply_ui_runtime_update,
@@ -69,12 +74,13 @@ from mira_engine.projects import (
     slugify_project_id,
     validate_project_id,
 )
+from mira_engine.providers import subscription_quota
 from mira_engine.providers.model_fetch import (
     ModelCache,
     ModelFetchError,
+    cache_matches_route,
     fetch_models_to_cache,
     fetch_provider_models,
-    is_cache_stale,
     read_model_cache,
 )
 from mira_engine.providers.registry import find_by_name
@@ -93,6 +99,8 @@ from mira_engine.security.host_policy import (
     PolicyLockedError,
     load_host_policy,
 )
+from mira_engine.security.outbound import SENSITIVE, TurnScope, is_marked, mark_private, normalize_sensitivity
+from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
     get_task_plan_contract,
@@ -127,12 +135,31 @@ def host_policy_payload() -> dict[str, Any]:
         return {"source": None, "groups": [], "locked": [], "plugin_install": False, "error": str(exc)}
 
 
-def sandbox_status_payload() -> dict[str, Any]:
-    try:
-        exec_config = config_loader.load_config().tools.exec
-    except Exception as exc:  # noqa: BLE001 - status must not fail
-        return {"mode": None, "available": False, "reason": str(exc)}
+def sandbox_status_payload(exec_config: Any | None = None) -> dict[str, Any]:
+    if exec_config is None:
+        try:
+            exec_config = config_loader.load_config().tools.exec
+        except Exception as exc:  # noqa: BLE001 - status must not fail
+            return {"mode": None, "available": False, "reason": str(exc)}
     return sandbox_status(exec_config.sandbox, network=exec_config.sandbox_network)
+
+
+def vault_protection_payload(sandbox_mode: str | None = None) -> dict[str, Any]:
+    """Whether private sessions' commands run in a sandbox without network here.
+
+    Where they cannot (Windows, or no working sandbox), every command in a
+    private session needs the user's confirmation, or is refused in strict mode.
+    """
+    from mira_engine.agent.tools.shell import private_sandbox_available
+
+    if sys.platform == "win32":
+        return {"complete": False, "reason": "Windows has no command sandbox"}
+    try:
+        mode = config_loader.load_config().tools.exec.sandbox
+    except Exception:  # noqa: BLE001 - status must not fail
+        mode = ""
+    ok, reason = private_sandbox_available(mode)
+    return {"complete": ok, "reason": reason or None}
 
 
 def _knowledge_config() -> KnowledgeConfig:
@@ -162,7 +189,6 @@ def plugin_install_refusal() -> web.Response | None:
             status=403,
         )
     return None
-_ASSETS_DIR = Path(__file__).parent / "ui_assets"
 _PROJECT_AUDIT_REL_PATH = Path(".mira") / "logs" / "actions.jsonl"
 _GLOBAL_AUDIT_FILENAME = "project_actions.jsonl"
 _PROJECT_EXPERIMENT_SNAPSHOT_REL_DIR = Path(".mira") / "snapshots" / "experiments"
@@ -446,16 +472,6 @@ def _resolve_organization_path() -> Path:
     return _resolve_project_workspace_path().with_name(ORGANIZATION_FILENAME)
 
 
-def _load_ui_instructions() -> str:
-    """Load AGENTS_UI.md + SKILL_UI.md and return as a single system-prompt block."""
-    parts: list[str] = []
-    for name in ("AGENTS_UI.md", "SKILL_UI.md"):
-        fp = _ASSETS_DIR / name
-        if fp.is_file():
-            parts.append(fp.read_text(encoding="utf-8"))
-    return "\n\n---\n\n".join(parts)
-
-
 def _normalize_run_mode(value: Any) -> str:
     """Normalize UI run mode with a conservative fallback."""
     if isinstance(value, str):
@@ -475,12 +491,13 @@ def _normalize_loop_mode(value: Any) -> str:
 
 
 def _normalize_agent_profile(value: Any) -> str:
-    """Normalize UI agent profile with a conservative fallback."""
-    if isinstance(value, str):
-        profile = value.strip().lower()
-        if profile in {"engineer", "research", "team"}:
-            return profile
-    return "research"
+    """Normalize UI agent profile (built-in or ``custom:<slug>``)."""
+    from mira_engine.profiles import is_custom_profile_id, normalize_agent_profile_id, read_custom_profile_agents_md
+
+    profile = normalize_agent_profile_id(value)
+    if is_custom_profile_id(profile) and not read_custom_profile_agents_md(profile):
+        return "research"
+    return profile
 
 
 def _normalize_workflow_selection(value: Any) -> dict[str, Any] | None:
@@ -1027,12 +1044,18 @@ def _resolve_zip_member_path(extract_root: Path, member_name: str) -> Path | Non
     return candidate
 
 
+_MAX_UPLOAD_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_UPLOAD_FILES = 1000
+_MAX_REF_ZIP_ENTRIES = 5000
+_MAX_REF_ZIP_EXTRACTED_BYTES = 512 * 1024 * 1024
+
+
 def _extract_zip_into_references(
     archive_path: Path,
     references_dir: Path,
     project_dir: Path,
 ) -> list[dict[str, Any]]:
-    """Extract a ZIP archive into references/<zip_stem>/ with traversal checks."""
+    """Extract a ZIP archive into references/<zip_stem>/ with traversal, entry, and byte-budget checks."""
     stem = Path(archive_path.name).stem.strip() or "archive"
     extract_root = _next_available_dir(references_dir, stem)
     extracted: list[dict[str, Any]] = []
@@ -1040,22 +1063,40 @@ def _extract_zip_into_references(
 
     try:
         with zipfile.ZipFile(archive_path) as zf:
-            for member in zf.infolist():
+            infos = zf.infolist()
+            if len(infos) > _MAX_REF_ZIP_ENTRIES:
+                raise ValueError(f"zip archive exceeds {_MAX_REF_ZIP_ENTRIES} entries")
+            total_written = 0
+            for member in infos:
+                if (member.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError(f"zip archive contains symlink: {member.filename}")
                 if member.is_dir():
                     continue
                 target = _resolve_zip_member_path(extract_root, member.filename)
                 if target is None:
                     raise ValueError(f"unsafe zip entry: {member.filename}")
                 target.parent.mkdir(parents=True, exist_ok=True)
+                file_written = 0
                 with zf.open(member, "r") as src, target.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    while chunk := src.read(65536):
+                        total_written += len(chunk)
+                        if total_written > _MAX_REF_ZIP_EXTRACTED_BYTES:
+                            raise ValueError(
+                                f"zip archive exceeds extracted size limit ({_MAX_REF_ZIP_EXTRACTED_BYTES} bytes)"
+                            )
+                        dst.write(chunk)
+                        file_written += len(chunk)
                 extracted.append({
                     "archive": archive_rel,
                     "path": target.relative_to(project_dir).as_posix(),
-                    "size": target.stat().st_size,
+                    "size": file_written,
                 })
     except zipfile.BadZipFile as exc:
+        shutil.rmtree(extract_root, ignore_errors=True)
         raise ValueError("invalid zip archive") from exc
+    except BaseException:
+        shutil.rmtree(extract_root, ignore_errors=True)
+        raise
 
     return extracted
 
@@ -1103,6 +1144,7 @@ class UiChannel(BaseChannel):
         restrict_to_workspace: bool = True,
         on_runtime_config_updated: Callable[[Config, Path], Awaitable[None]] | None = None,
         auth_token: str | None = None,
+        mesh_runtime: Any = None,
     ):
         super().__init__(config, bus)
         self.config: UiChannelConfig = config
@@ -1118,6 +1160,11 @@ class UiChannel(BaseChannel):
         )
         self.restrict_to_workspace: bool = restrict_to_workspace
         self._on_runtime_config_updated = on_runtime_config_updated
+        if on_runtime_config_updated is not None:
+            from mira_engine.security import sandbox_settings
+
+            # /sandbox changes settings from a turn; they apply like the Settings page's.
+            sandbox_settings.set_applier(lambda config: on_runtime_config_updated(config, self.projects_root))
         # Resolved lazily when the app is built so constructing a channel never touches MIRA_HOME.
         self._configured_auth_token = auth_token
         self._auth_token: str | None = None
@@ -1151,17 +1198,21 @@ class UiChannel(BaseChannel):
         # ``/version`` would make the old, still-running engine appear to
         # match the new bundled identity and skip the reinstall flow.
         self._engine_identity: dict[str, Any] = _current_engine_identity()
-        self._ui_instructions: str = _load_ui_instructions()
         self._clients: dict[str, web.WebSocketResponse] = {}
         # Every open WebSocket, bound to a session or not, so shutdown can close them all.
         self._sockets: set[web.WebSocketResponse] = set()
         # Sockets whose client understands turn_started/turn_finished; older
         # clients would render them as empty messages.
+        self._interaction_sockets: set[web.WebSocketResponse] = set()
         self._turn_event_sockets: set[web.WebSocketResponse] = set()
         self._client_project_dirs: dict[str, Path | None] = {}
-        # Accumulates streamed assistant text per session so the final turn can
-        # be persisted to the UI history log on stream end.
-        self._stream_buffers: dict[str, str] = {}
+        # Accumulates streamed assistant text chunks per (session, stream_id)
+        # so multi-speaker group chats (supervisor / critic / student) never
+        # collide while persisting each completed turn on stream end.
+        self._stream_buffers: dict[tuple[str, str], list[str]] = {}
+        # Bounded cache of SessionManager instances per root to avoid repeated
+        # directory creation overhead on every UI event append.
+        self._session_managers: OrderedDict[Path, SessionManager] = OrderedDict()
         # Turns the agent has started and not yet finished, per session and
         # workflow run, so a reconnecting client can drop a stale "thinking".
         self._active_turns: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1172,6 +1223,16 @@ class UiChannel(BaseChannel):
             self._knowledge,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
+        self._mcp_api = McpHttpApi(
+            on_config_updated=self._apply_mcp_config,
+            audit=lambda action, details: self._audit(source="ui", action=action, details=details),
+            resolve_attachment=self._resolve_mcp_attachment,
+        )
+        self._account_api = AccountHttpApi(
+            apply_runtime=self._apply_account_runtime,
+            audit=lambda action, details: self._audit(source="ui", action=action, details=details),
+        )
+        self._mesh_api = MeshHttpApi(mesh_runtime)
         self._workflow_executor_id = uuid4().hex
         # Auto-mode experiment forms answer themselves with the recommended choice.
         self._auto_decider = AutoDecider(
@@ -1289,9 +1350,21 @@ class UiChannel(BaseChannel):
         except (FileNotFoundError, ValueError):
             return None
 
-    def _ensure_chat_dir(self, chat_id: str) -> Path | None:
+    @staticmethod
+    def _chat_is_private(chat_id: str) -> bool:
+        return is_marked(session_key=f"ui:{chat_id}")
+
+    def _chat_folder(self, chat_id: str) -> Path:
+        """A chat's folder: in MIRA_HOME/private once the chat is private."""
+        if self._chat_is_private(chat_id):
+            return private_chat_workdir(chat_id)
+        return chat_workdir(self.projects_root, chat_id)
+
+    def _ensure_chat_dir(self, chat_id: str, *, private: bool = False) -> Path | None:
         """Create the Quick Chat working directory; ``None`` if the id or disk refuses."""
         try:
+            if private or self._chat_is_private(chat_id):
+                return ensure_private_chat_workdir(chat_id)
             return ensure_chat_workdir(self.projects_root, chat_id)
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)
@@ -1381,15 +1454,14 @@ class UiChannel(BaseChannel):
     # ── migration ──────────────────────────────────────────────────
 
     def _migrate_global_to_project(self) -> None:
-        """One-time migration: move global sessions/memory into per-project dirs.
+        """One-time migration: move global sessions into per-project dirs.
 
         Scans workspace_root/sessions/ for files named web_PRJ-XXXX.jsonl and
-        moves them into PRJ-XXXX/sessions/.  Similarly moves global memory/ into
-        the first project that exists (as a best-effort fallback).
+        moves them into PRJ-XXXX/sessions/. Global memory is not a project's:
+        it lives in MIRA_HOME/mind.
         """
         root = self.projects_root
         global_sessions = root / "sessions"
-        global_memory = root / "memory"
 
         if global_sessions.is_dir():
             for f in list(global_sessions.iterdir()):
@@ -1414,28 +1486,6 @@ class UiChannel(BaseChannel):
                     global_sessions.rmdir()
                 except OSError:
                     pass
-
-        if global_memory.is_dir():
-            projects = [
-                d for d in sorted(root.iterdir())
-                if d.is_dir() and d.name.startswith("PRJ-")
-            ]
-            if len(projects) == 1:
-                dest_dir = projects[0] / "memory"
-                if not dest_dir.exists():
-                    try:
-                        shutil.move(str(global_memory), str(dest_dir))
-                        logger.info("Migrated global memory → {}", dest_dir)
-                    except OSError as e:
-                        logger.warning("Failed to migrate memory: {}", e)
-            elif not projects:
-                pass
-            else:
-                logger.info(
-                    "Multiple projects exist; skipping global memory migration. "
-                    "Manually move {} into the correct project.",
-                    global_memory,
-                )
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -1467,8 +1517,18 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/status", self._handle_status)
         self._app.router.add_get("/api/sessions", self._handle_sessions)
         self._app.router.add_get("/api/sessions/{session_id}/history", self._handle_history)
+        self._app.router.add_get("/api/sessions/{session_id}/attachments/{id}", self._handle_attachment)
         self._app.router.add_get("/api/sessions/{session_id}/skills", self._handle_skill_history)
         self._app.router.add_get("/api/sessions/{session_id}/usage", self._handle_token_usage)
+        self._app.router.add_get("/api/sessions/{session_id}/send-log", self._handle_send_log)
+        self._app.router.add_get("/api/sessions/{session_id}/send-log/{record_id}", self._handle_send_log_record)
+        self._app.router.add_get("/api/send-log/export", self._handle_send_log_export)
+        self._app.router.add_get("/api/vault", self._handle_get_vault)
+        self._app.router.add_put("/api/vault", self._handle_put_vault)
+        self._app.router.add_get("/api/sandbox/allowlist", self._handle_get_sandbox_allowlist)
+        self._app.router.add_put("/api/sandbox/allowlist", self._handle_put_sandbox_allowlist)
+        self._app.router.add_get("/api/private-memory", self._handle_private_memory)
+        self._app.router.add_post("/api/private-memory/promote", self._handle_promote_private_memory)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
@@ -1485,7 +1545,13 @@ class UiChannel(BaseChannel):
         self._app.router.add_post("/api/config", self._handle_config)
         self._app.router.add_get("/api/providers/{name}/models", self._handle_provider_models)
         self._app.router.add_post("/api/providers/{name}/test", self._handle_provider_test)
+        self._app.router.add_post("/api/chat/quick-ask", self._handle_quick_ask)
+        self._app.router.add_get("/api/profiles", self._handle_list_profiles)
+        self._app.router.add_post("/api/profiles", self._handle_create_profile)
+        self._app.router.add_put("/api/profiles/{slug}", self._handle_update_profile)
+        self._app.router.add_delete("/api/profiles/{slug}", self._handle_delete_profile)
         self._app.router.add_put("/api/team/layer", self._handle_team_layer)
+        self._app.router.add_get("/api/subscription/usage", self._handle_subscription_usage)
         self._app.router.add_get("/api/feedback/config", self._handle_feedback_config)
         self._app.router.add_post("/api/feedback", self._handle_feedback)
         self._app.router.add_get("/api/projects", self._handle_list_projects)
@@ -1521,13 +1587,27 @@ class UiChannel(BaseChannel):
         self._app.router.add_post("/api/projects/{session_id}/skill-plugins/state", self._handle_skill_plugins_state)
         self._app.router.add_delete("/api/projects/{session_id}/skill-plugins/{plugin_id}", self._handle_skill_plugins_uninstall)
         self._workflow_api.add_routes(self._app)
+        self._mcp_api.add_routes(self._app)
+        self._account_api.add_routes(self._app)
+        self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
+        self._mesh_api.add_routes(self._app)
         if _knowledge_config().enabled:
             self._knowledge_api.add_routes(self._app)
             self._app.router.add_get("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
             self._app.router.add_put("/api/projects/{session_id}/knowledge", self._handle_project_knowledge)
         return self._app
 
+    async def _send_outbound_confirm(self, turn: TurnScope, frame: dict[str, Any]) -> bool:
+        """Show an outbound confirmation in the session's window; False if none is open."""
+        ws = self._clients.get(turn.chat_id) if turn.channel == self.name else None
+        if ws is None or ws.closed:
+            return False
+        # Sent directly, not through send(): it is not part of the chat history.
+        await ws.send_json({"type": "outbound_confirm_request", "session_id": turn.chat_id, "content": "", **frame})
+        return True
+
     async def start(self) -> None:
+        outbound_broker.set_sender(self._send_outbound_confirm)
         self._free_port_from_stale_engine()
         self._build_app()
         if _knowledge_config().enabled:
@@ -1560,6 +1640,9 @@ class UiChannel(BaseChannel):
 
     async def stop(self) -> None:
         self._running = False
+        if outbound_broker.sender_is(self._send_outbound_confirm):
+            outbound_broker.set_sender(None)
+            outbound_broker.cancel_all()
 
         # Stop accepting connections first, then tell clients the engine is going away.
         if self._site:
@@ -1622,7 +1705,7 @@ class UiChannel(BaseChannel):
                 "seconds": AUTO_DECIDE_SECONDS,
             },
         }
-        SessionManager(project_dir).append_ui_event(
+        self._get_session_manager(project_dir).append_ui_event(
             key=session_key,
             role="user",
             content=content,
@@ -1659,6 +1742,8 @@ class UiChannel(BaseChannel):
                 "Auto mode: the user did not answer the form in time, so the recommended "
                 "choice was selected on their behalf. Treat it as their answer and continue."
             ),
+            # Started by a timer because nobody answered: nobody can confirm either.
+            "_unattended": True,
         }
         policy = _normalize_automation_policy(meta.get("automation_policy"))
         if policy:
@@ -1717,7 +1802,7 @@ class UiChannel(BaseChannel):
     # Inbound metadata is echoed on every outbound frame. These keys are
     # engine-internal prompt material (the UI instructions blob alone is
     # ~18 KB) and must not ride along on each token or into the session log.
-    _WIRE_METADATA_DROP: frozenset[str] = frozenset({"_ui_system_instructions"})
+    _WIRE_METADATA_DROP: frozenset[str] = frozenset({"_ui_system_instructions", "_unattended"})
 
     @classmethod
     def _wire_metadata(cls, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -1727,6 +1812,43 @@ class UiChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         metadata = msg.metadata or {}
+        if metadata.get("_user_interaction"):
+            # A blocking question/form from an agent tool. This is a control
+            # frame; the answer comes back over POST /api/interactions/{id}/answer.
+            ws = self._clients.get(msg.chat_id) if msg.chat_id else None
+            frame = metadata["_user_interaction"]
+            if ws in self._interaction_sockets and not ws.closed:
+                try:
+                    await ws.send_json({"type": "user_interaction", "session_id": msg.chat_id,
+                                        "content": "", "metadata": {"user_interaction": frame}})
+                    return
+                except ConnectionError:
+                    pass
+            INTERACTIONS.unavailable(frame["interaction_id"])
+            return
+        if "_vault_matches" in metadata:
+            # Only the currently bound local window gets these names. Do not add
+            # them to session history, workflow activity, audit details or model input.
+            ws = self._clients.get(msg.chat_id)
+            project = Path(metadata["project_dir"]) if metadata.get("project_dir") else None
+            if ws is None or ws.closed or project != self._client_project_dirs.get(msg.chat_id):
+                return
+            peer = ws.get_extra_info("peername")
+            if not isinstance(peer, tuple) or not peer:
+                return
+            try:
+                if not ipaddress.ip_address(peer[0]).is_loopback:
+                    return
+            except ValueError:
+                return
+            matches = metadata["_vault_matches"]
+            lines = [f"{ref}  {json.dumps(path, ensure_ascii=False)}" for ref, path in matches.items()]
+            try:
+                await ws.send_json({"type": "progress", "session_id": msg.chat_id,
+                                    "content": f"Vault · {len(lines)} filename matches\n" + "\n".join(lines)})
+            except ConnectionError:
+                pass  # Private filenames are never queued for replay.
+            return
         if metadata.get("_turn_event"):
             await self._send_turn_event(msg)
             return
@@ -1797,11 +1919,15 @@ class UiChannel(BaseChannel):
 
         metadata = self._wire_metadata(msg.metadata or {})
 
+        stream_id = str(metadata.get("stream_id") or "main")
+        stream_owner = self._ui_history_key(msg.chat_id, metadata) if workflow_run_id else msg.chat_id
+        stream_key = (stream_owner, stream_id) if msg.chat_id else None
+
         # A provider retry or model fallback restarted generation: withdraw the
         # partial reply (both the client's live bubble and our pending buffer).
         if metadata.get("_stream_reset"):
-            if msg.chat_id:
-                self._stream_buffers.pop(msg.chat_id, None)
+            if stream_key is not None:
+                self._stream_buffers.pop(stream_key, None)
                 ws = self._clients.get(msg.chat_id)
                 if ws is not None and not ws.closed:
                     try:
@@ -1819,10 +1945,8 @@ class UiChannel(BaseChannel):
         # the completed turn can be persisted on stream end. Deltas/end markers
         # are never written to the history log individually.
         if metadata.get("_stream_delta"):
-            if msg.chat_id and msg.content:
-                self._stream_buffers[msg.chat_id] = (
-                    self._stream_buffers.get(msg.chat_id, "") + msg.content
-                )
+            if stream_key is not None and msg.content:
+                self._stream_buffers.setdefault(stream_key, []).append(msg.content)
                 ws = self._clients.get(msg.chat_id)
                 if ws is not None and not ws.closed:
                     try:
@@ -1837,11 +1961,12 @@ class UiChannel(BaseChannel):
             return
 
         if metadata.get("_stream_end"):
-            joined = self._stream_buffers.pop(msg.chat_id, "") if msg.chat_id else ""
+            chunks = self._stream_buffers.pop(stream_key, None) if stream_key is not None else None
+            joined = "".join(chunks) if chunks else ""
             if joined and msg.chat_id:
                 history_dir = self._stream_history_dir(msg.chat_id, metadata)
                 if history_dir is not None:
-                    SessionManager(history_dir).append_ui_event(
+                    self._get_session_manager(history_dir).append_ui_event(
                         key=self._ui_history_key(msg.chat_id, metadata),
                         role="assistant",
                         content=joined,
@@ -1881,7 +2006,11 @@ class UiChannel(BaseChannel):
             else "response"
         )
         if is_stop_ack and msg.chat_id:
-            self._stream_buffers.pop(msg.chat_id, None)
+            for key in [
+                k for k in self._stream_buffers
+                if k == stream_owner or (isinstance(k, tuple) and k[0] == stream_owner)
+            ]:
+                self._stream_buffers.pop(key, None)
         common_details = {
             "type": msg_type,
             "tool_hint": bool(metadata.get("_tool_hint", False)),
@@ -1895,7 +2024,7 @@ class UiChannel(BaseChannel):
             # workspace-level session log so the chat history reloads.
             history_dir = self.workspace
         if history_dir is not None and not is_activity_ping and not is_stop_ack:
-            SessionManager(history_dir).append_ui_event(
+            self._get_session_manager(history_dir).append_ui_event(
                 key=self._ui_history_key(msg.chat_id, metadata),
                 role="assistant",
                 content=msg.content,
@@ -2001,11 +2130,51 @@ class UiChannel(BaseChannel):
         except OSError as exc:
             logger.warning("Failed to write experiment snapshot {}: {}", snapshot_path, exc)
 
-    def _recover_snapshot_from_git_history(
-        self, project_dir: Path, exp_id: str
-    ) -> dict[str, Any] | None:
-        if not (project_dir / ".git").is_dir():
+    @staticmethod
+    def _read_git_head_marker(project_dir: Path) -> str | None:
+        """Read current git HEAD hash without spawning a subprocess whenever possible."""
+        git_dir = project_dir / ".git"
+        if not git_dir.is_dir():
             return None
+        head_file = git_dir / "HEAD"
+        try:
+            head_text = head_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if head_text.startswith("ref: "):
+            ref_name = head_text[5:].strip()
+            ref_file = git_dir / ref_name
+            try:
+                if ref_file.is_file():
+                    return ref_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+            packed_refs = git_dir / "packed-refs"
+            try:
+                if packed_refs.is_file():
+                    for line in packed_refs.read_text(encoding="utf-8").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith(("#", "^")):
+                            continue
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1] == ref_name:
+                            return parts[0]
+            except OSError:
+                pass
+            return ref_name
+        return head_text or None
+
+    def _recover_snapshots_from_git_history(
+        self, project_dir: Path, exp_ids: list[str]
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """Recover snapshots for multiple experiments in one git-history pass.
+
+        Returns ``(recovered_by_exp_id, had_transient_error)``. Callers must not
+        negatively cache misses when ``had_transient_error`` is ``True``.
+        """
+        wanted = {eid for eid in exp_ids if eid}
+        if not wanted or not (project_dir / ".git").is_dir():
+            return {}, False
         try:
             log_result = subprocess.run(
                 ["git", "log", "--format=%H", "-n", "40", "--", PLAN_FILENAME],
@@ -2016,12 +2185,16 @@ class UiChannel(BaseChannel):
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired):
-            return None
+            return {}, True
         if log_result.returncode != 0:
-            return None
+            return {}, True
 
+        recovered: dict[str, dict[str, Any]] = {}
+        had_transient_error = False
         commits = [line.strip() for line in log_result.stdout.splitlines() if line.strip()]
         for commit in commits:
+            if not wanted:
+                break
             try:
                 show_result = subprocess.run(
                     ["git", "show", f"{commit}:{PLAN_FILENAME}"],
@@ -2032,6 +2205,7 @@ class UiChannel(BaseChannel):
                     check=False,
                 )
             except (OSError, subprocess.TimeoutExpired):
+                had_transient_error = True
                 continue
             if show_result.returncode != 0:
                 continue
@@ -2047,17 +2221,32 @@ class UiChannel(BaseChannel):
             for item in experiments:
                 if not isinstance(item, dict):
                     continue
-                if item.get("id") != exp_id:
+                exp_id = item.get("id")
+                if not isinstance(exp_id, str) or exp_id not in wanted:
                     continue
                 if _is_snapshot_candidate(item):
-                    return _snapshot_from_experiment(item, source=f"git:{commit[:7]}")
-        return None
+                    recovered[exp_id] = _snapshot_from_experiment(item, source=f"git:{commit[:7]}")
+                    wanted.discard(exp_id)
+        return recovered, had_transient_error
 
-    def _attach_experiment_snapshots(self, project_dir: Path, data: dict[str, Any]) -> None:
+    def _recover_snapshot_from_git_history(
+        self, project_dir: Path, exp_id: str
+    ) -> dict[str, Any] | None:
+        recovered, _ = self._recover_snapshots_from_git_history(project_dir, [exp_id])
+        return recovered.get(exp_id)
+
+    def _attach_experiment_snapshots(
+        self,
+        project_dir: Path,
+        data: dict[str, Any],
+        *,
+        plan_sig: tuple[int, int] | None = None,
+    ) -> None:
         experiments = data.get("experiments")
         if not isinstance(experiments, list):
             return
 
+        missing_items: list[tuple[str, dict[str, Any]]] = []
         for item in experiments:
             if not isinstance(item, dict):
                 continue
@@ -2071,11 +2260,51 @@ class UiChannel(BaseChannel):
                     snapshot = _snapshot_from_experiment(item, source="task_plan")
                     self._save_experiment_snapshot(project_dir, exp_id, snapshot)
                 elif item.get("status") == "completed":
-                    snapshot = self._recover_snapshot_from_git_history(project_dir, exp_id)
-                    if snapshot is not None:
-                        self._save_experiment_snapshot(project_dir, exp_id, snapshot)
+                    missing_items.append((exp_id, item))
+                    continue
             if snapshot is not None:
                 item["snapshot"] = snapshot
+
+        if not missing_items or not (project_dir / ".git").is_dir():
+            return
+
+        head_marker = self._read_git_head_marker(project_dir)
+        miss_cache: dict[tuple[str, str, tuple[int, int] | None, str], bool] = getattr(
+            self, "_git_snapshot_miss_cache", {}
+        )
+        if not hasattr(self, "_git_snapshot_miss_cache"):
+            self._git_snapshot_miss_cache = miss_cache
+        proj_key = str(project_dir.resolve())
+
+        uncached: list[tuple[str, dict[str, Any]]] = []
+        for exp_id, item in missing_items:
+            if head_marker is not None and (proj_key, head_marker, plan_sig, exp_id) in miss_cache:
+                continue
+            uncached.append((exp_id, item))
+
+        if not uncached:
+            return
+
+        if "_recover_snapshot_from_git_history" in self.__dict__:
+            recovered = {}
+            for exp_id, _ in uncached:
+                snap = self._recover_snapshot_from_git_history(project_dir, exp_id)
+                if snap is not None:
+                    recovered[exp_id] = snap
+            had_transient_error = False
+        else:
+            recovered, had_transient_error = self._recover_snapshots_from_git_history(
+                project_dir, [exp_id for exp_id, _ in uncached]
+            )
+        for exp_id, item in uncached:
+            snapshot = recovered.get(exp_id)
+            if snapshot is not None:
+                self._save_experiment_snapshot(project_dir, exp_id, snapshot)
+                item["snapshot"] = snapshot
+            elif head_marker is not None and not had_transient_error:
+                if len(miss_cache) >= 2048:
+                    miss_cache.clear()
+                miss_cache[(proj_key, head_marker, plan_sig, exp_id)] = True
 
     def _load_plan_data(self, session_id: str, *, reconcile: bool = True) -> dict[str, Any] | None:
         project_dir = self._resolve_project_dir(session_id)
@@ -2086,6 +2315,8 @@ class UiChannel(BaseChannel):
             return None
 
         try:
+            st = plan_path.stat()
+            before_sig = (st.st_mtime_ns, st.st_size)
             data = json.loads(plan_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError) as exc:
             raise ValueError(f"Failed to read {plan_path}: {exc}") from exc
@@ -2094,14 +2325,21 @@ class UiChannel(BaseChannel):
 
         if reconcile and self._reconcile_plan_data(project_dir, data):
             try:
-                plan_path.write_text(
-                    json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+                from mira_engine.utils.locks import atomic_write_text, interprocess_lock
+
+                with interprocess_lock(plan_path):
+                    cur_st = plan_path.stat()
+                    if (cur_st.st_mtime_ns, cur_st.st_size) == before_sig:
+                        atomic_write_text(
+                            plan_path,
+                            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                        )
+                        new_st = plan_path.stat()
+                        before_sig = (new_st.st_mtime_ns, new_st.st_size)
             except OSError as exc:
                 logger.warning("Failed to write reconciled {}: {}", plan_path, exc)
 
-        self._attach_experiment_snapshots(project_dir, data)
+        self._attach_experiment_snapshots(project_dir, data, plan_sig=before_sig)
         return data
 
     def _persist_plan_patch(self, project_dir: Path, patch: dict[str, Any]) -> None:
@@ -2161,6 +2399,20 @@ class UiChannel(BaseChannel):
             )
         return await handler(request)
 
+    def _apply_cors_headers(self, request: web.Request, resp: web.StreamResponse) -> None:
+        if resp.prepared:
+            return
+        origin = request.headers.get("Origin", "*")
+        allowed = self._allowed_origins()
+        if "*" in allowed:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+        elif origin in allowed:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+        resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Mira-Request-Id"
+        resp.headers["Access-Control-Expose-Headers"] = "X-Mira-Request-Id"
+
     @web.middleware
     async def _cors_middleware(
         self,
@@ -2168,7 +2420,7 @@ class UiChannel(BaseChannel):
         handler: Any,
     ) -> web.StreamResponse:
         if request.method == "OPTIONS":
-            resp = web.Response(status=204)
+            resp: web.StreamResponse = web.Response(status=204)
         else:
             try:
                 resp = await handler(request)
@@ -2178,16 +2430,7 @@ class UiChannel(BaseChannel):
                 # responses so browser clients can inspect the HTTP status.
                 resp = exc
 
-        origin = request.headers.get("Origin", "*")
-        allowed = self._allowed_origins()
-        if "*" in allowed:
-            resp.headers["Access-Control-Allow-Origin"] = origin
-        elif origin in allowed:
-            resp.headers["Access-Control-Allow-Origin"] = origin
-
-        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
-        resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Mira-Request-Id"
-        resp.headers["Access-Control-Expose-Headers"] = "X-Mira-Request-Id"
+        self._apply_cors_headers(request, resp)
         return resp
 
     # ── WebSocket handler ────────────────────────────────────────────
@@ -2200,6 +2443,8 @@ class UiChannel(BaseChannel):
         await ws.prepare(request)
         emit_event("websocket.connected", connection_id=connection_id)
         self._sockets.add(ws)
+        if request.query.get("interactions") == "1":
+            self._interaction_sockets.add(ws)
         if request.query.get("turn_events") == "1":
             self._turn_event_sockets.add(ws)
 
@@ -2223,8 +2468,20 @@ class UiChannel(BaseChannel):
                 data["request_id"] = correlation_id(data.get("request_id"))
                 emit_event("websocket.received", connection_id=connection_id,
                            request_id=data["request_id"], operation=msg_type if isinstance(msg_type, str) and msg_type in {
-                               "stop", "skill_fallback_response", "message", "user_input", "chat", "bind", "plan_decision", "plan_answers",
+                               "stop", "skill_fallback_response", "message", "user_input", "chat", "bind", "plan_decision", "plan_answer",
+                               "set_mode", "outbound_confirm_response",
                            } else "unknown")
+
+                if msg_type == "outbound_confirm_response":
+                    # Answered here, not as a turn: the turn that asked is still
+                    # running and holds the loop.
+                    confirmation_id = data.get("confirmation_id")
+                    answered_for = data.get("session_id")
+                    if (isinstance(confirmation_id, str) and isinstance(answered_for, str)
+                            and self._clients.get(answered_for) is ws):
+                        outbound_broker.resolve(confirmation_id, data.get("decision") == "allow",
+                                                chat_id=answered_for)
+                    continue
 
                 if msg_type == "stop":
                     session_id = data.get("session_id", session_id)
@@ -2232,6 +2489,10 @@ class UiChannel(BaseChannel):
                         await ws.send_json({"type": "error", "content": "session_id required"})
                         continue
                     loop_mode = _normalize_loop_mode(data.get("loop_mode"))
+                    run_id = data.get("workflow_run_id")
+                    if run_id is not None and (loop_mode != "project" or not isinstance(run_id, str) or not run_id):
+                        await ws.send_json({"type": "error", "content": "invalid workflow_run_id"})
+                        continue
                     project_dir_path = (
                         self._resolve_project_dir(session_id, create=False)
                         if loop_mode == "project"
@@ -2245,6 +2506,8 @@ class UiChannel(BaseChannel):
                         "_stop_request_id": data.get("request_id"),
                         "turn_id": data.get("turn_id"),
                     }
+                    if run_id:
+                        metadata["workflow_run_id"] = run_id
                     if project_dir_path is not None:
                         metadata.update({
                             "project_id": session_id,
@@ -2256,7 +2519,7 @@ class UiChannel(BaseChannel):
                         content="/stop",
                         media=[],
                         metadata={**metadata, "_diagnostic_request_id": data["request_id"]},
-                        session_key=f"ui:{session_id}",
+                        session_key=self._ui_history_key(session_id, metadata),
                     )
                 elif msg_type == "skill_fallback_response":
                     session_id = data.get("session_id", session_id)
@@ -2264,6 +2527,12 @@ class UiChannel(BaseChannel):
                         await ws.send_json({"type": "error", "content": "session_id required"})
                         continue
                     approved = bool(data.get("approved"))
+                    loop_mode = _normalize_loop_mode(data.get("loop_mode"))
+                    run_id = data.get("workflow_run_id")
+                    if run_id is not None and (loop_mode != "project" or not isinstance(run_id, str) or not run_id):
+                        await ws.send_json({"type": "error", "content": "invalid workflow_run_id"})
+                        continue
+                    run_scope = {"workflow_run_id": run_id} if run_id else {}
                     selected_skill_ids = data.get("selected_skill_ids")
                     if not isinstance(selected_skill_ids, list):
                         selected_skill_ids = []
@@ -2283,15 +2552,17 @@ class UiChannel(BaseChannel):
                             "type": "response",
                             "session_id": session_id,
                             "content": "Skill fallback cancelled.",
-                            "metadata": {"_skill_fallback_cancelled": True},
+                            "metadata": {"_skill_fallback_cancelled": True, **run_scope},
                         })
                         continue
-                    loop_mode = _normalize_loop_mode(data.get("loop_mode"))
                     project_dir_path = (
                         self._resolve_project_dir(session_id, create=False)
                         if loop_mode == "project"
                         else None
                     )
+                    if run_id and not project_dir_path:
+                        await ws.send_json({"type": "error", "content": "project not found", "metadata": run_scope})
+                        continue
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
                     self._audit(
@@ -2304,6 +2575,8 @@ class UiChannel(BaseChannel):
                     metadata = {
                         "source": "ui",
                         "loop_mode": loop_mode,
+                        "agent_profile": _normalize_agent_profile(data.get("agent_profile")),
+                        **run_scope,
                         "turn_id": data.get("turn_id"),
                         "selected_skill_ids": selected_skill_ids,
                         "_skill_fallback_approved": True,
@@ -2320,7 +2593,7 @@ class UiChannel(BaseChannel):
                         content="The user approved the proposed Skill fallback. Continue only with that fallback.",
                         media=[],
                         metadata={**metadata, "_diagnostic_request_id": data["request_id"]},
-                        session_key=f"ui:{session_id}",
+                        session_key=self._ui_history_key(session_id, metadata),
                     )
                 elif msg_type == "message":
                     session_id = data.get("session_id", session_id)
@@ -2341,6 +2614,14 @@ class UiChannel(BaseChannel):
                     chat_commands: list[str] = []
                     allow_result_write = bool(data.get("allow_result_write"))
                     turn_id = data.get("turn_id")
+                    busy_action = data.get("busy_action")
+                    target_turn_id = data.get("target_turn_id")
+                    if busy_action is not None and (
+                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue")
+                        or (target_turn_id is not None and not isinstance(target_turn_id, str))
+                    ):
+                        await ws.send_json({"type": "error", "content": "invalid busy action or target"})
+                        continue
                     selected_skill_ids = data.get("selected_skill_ids")
                     if not isinstance(selected_skill_ids, list):
                         selected_skill_ids = []
@@ -2375,6 +2656,10 @@ class UiChannel(BaseChannel):
                             )
                             continue
                         project_dir = str(project_dir_path)
+                        if "agent_profile" not in data:
+                            agent_profile = _normalize_agent_profile(
+                                self._ensure_project_meta(project_dir_path).get("agent_profile")
+                            )
                         meta = self._persist_project_runtime_preferences(
                             project_dir_path,
                             run_mode=run_mode,
@@ -2497,6 +2782,7 @@ class UiChannel(BaseChannel):
                                 meta.get("contract_version")
                             ),
                             "has_automation_policy": bool(effective_policy),
+                            "sensitive": normalize_sensitivity(data.get("sensitivity")) == SENSITIVE,
                             "goal_count": len(effective_policy.get("goals", [])) if effective_policy else 0,
                             "allow_result_write": allow_result_write,
                             "content_preview": self._preview(content),
@@ -2504,7 +2790,10 @@ class UiChannel(BaseChannel):
                         },
                     )
                     if project_dir_path:
-                        SessionManager(project_dir_path).append_ui_event(
+                        proj_user_meta: dict[str, Any] = {"_user": True}
+                        if agent_profile == "team":
+                            proj_user_meta["speaker"] = "user"
+                        self._get_session_manager(project_dir_path).append_ui_event(
                             key=(
                                 f"ui:{session_id}:run:{workflow_run_id}"
                                 if workflow_run is not None
@@ -2513,17 +2802,28 @@ class UiChannel(BaseChannel):
                             role="user",
                             content=content,
                             msg_type="response",
-                            metadata={"_user": True},
+                            metadata=proj_user_meta,
                         )
                     elif loop_mode == "normal" and self.workspace is not None:
                         # Quick-chat sessions have no project dir; persist the user
                         # turn under the workspace-level session log so history loads.
-                        SessionManager(self.workspace).append_ui_event(
+                        normal_sessions = self._get_session_manager(self.workspace)
+                        user_event_meta: dict[str, Any] = {"_user": True}
+                        if busy_action:
+                            user_event_meta.update(busy_action=busy_action, turn_id=turn_id)
+                        if agent_profile == "team":
+                            user_event_meta["speaker"] = "user"
+                        if "agent_profile" in data and not busy_action and not self._active_turns.get(session_id):
+                            sess = normal_sessions.get_or_create(f"ui:{session_id}")
+                            if sess.metadata.get("agent_profile") != agent_profile:
+                                sess.metadata["agent_profile"] = agent_profile
+                                normal_sessions.save(sess)
+                        normal_sessions.append_ui_event(
                             key=f"ui:{session_id}",
                             role="user",
                             content=content,
                             msg_type="response",
-                            metadata={"_user": True},
+                            metadata=user_event_meta,
                         )
                     metadata: dict[str, Any] = {
                         "source": "ui",
@@ -2537,16 +2837,27 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
+                    if busy_action:
+                        metadata["busy_action"] = busy_action
+                        if target_turn_id:
+                            metadata["target_turn_id"] = target_turn_id
+                    if agent_profile == "team":
+                        metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True
                     if isinstance(data.get("selected_kb_ids"), list):
                         # An explicit choice (even empty) overrides the project's bases.
                         metadata["selected_kb_ids"] = clean_kb_ids(data["selected_kb_ids"])
+                    if normalize_sensitivity(data.get("sensitivity")) == SENSITIVE:
+                        # Only ever raised: the engine keeps a private session private.
+                        metadata["sensitivity"] = SENSITIVE
                     if project_dir is not None:
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
                     elif loop_mode == "normal":
-                        chat_dir = self._ensure_chat_dir(session_id)
+                        chat_dir = self._ensure_chat_dir(
+                            session_id, private=metadata.get("sensitivity") == SENSITIVE,
+                        )
                         if chat_dir is not None:
                             metadata["chat_dir"] = str(chat_dir)
                     if workflow_run is not None:
@@ -2582,11 +2893,6 @@ class UiChannel(BaseChannel):
                                     chat_notes.append(revision)
                             if chat_notes:
                                 metadata["_workflow_chat_instructions"] = "\n\n".join(chat_notes)
-                        else:
-                            instruction_parts = (
-                                [self._ui_instructions] if self._ui_instructions else []
-                            )
-                        if instruction_parts:
                             metadata["_ui_system_instructions"] = "\n\n".join(instruction_parts)
                     if guard_notice:
                         metadata["_task_plan_guard_notice"] = guard_notice
@@ -2703,8 +3009,6 @@ class UiChannel(BaseChannel):
                     }
                     if effective_policy:
                         metadata["automation_policy"] = effective_policy
-                    if self._ui_instructions:
-                        metadata["_ui_system_instructions"] = self._ui_instructions
                     await self._handle_message(
                         sender_id=user_id,
                         chat_id=session_id,
@@ -2777,8 +3081,6 @@ class UiChannel(BaseChannel):
                         metadata["_plan_feedback"] = feedback
                     if effective_policy:
                         metadata["automation_policy"] = effective_policy
-                    if self._ui_instructions:
-                        metadata["_ui_system_instructions"] = self._ui_instructions
                     await self._handle_message(
                         sender_id=user_id,
                         chat_id=session_id,
@@ -2798,6 +3100,20 @@ class UiChannel(BaseChannel):
                     project_dir_path = self._resolve_project_dir(session_id)
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
+                    if data.get("include_privacy") is True and is_marked(
+                        session_key=f"ui:{session_id}", project_dir=project_dir_path
+                    ):
+                        await ws.send_json({"type": "session_private", "session_id": session_id, "content": ""})
+                    for pending in INTERACTIONS.pending_for_session(session_id):
+                        if ws in self._interaction_sockets:
+                            await ws.send_json({"type": "user_interaction", "session_id": session_id,
+                                                "content": "", "metadata": {"user_interaction": pending.payload}})
+                        else:
+                            INTERACTIONS.unavailable(pending.id)
+                    # A window opened while a turn waits for an answer gets the question too.
+                    for frame in outbound_broker.pending_frames(self.name, session_id):
+                        await ws.send_json({"type": "outbound_confirm_request", "session_id": session_id,
+                                            "content": "", **frame})
                     self._audit(
                         source="ui",
                         action="ws_bind_received",
@@ -2809,10 +3125,16 @@ class UiChannel(BaseChannel):
             # Runs on errors too, so a crashed loop cannot leave a stale client bound.
             emit_event("websocket.disconnected", connection_id=connection_id, code=getattr(ws, "close_code", None))
             self._sockets.discard(ws)
+            self._interaction_sockets.discard(ws)
+            for bound_session, client in self._clients.items():
+                if client is ws:
+                    for pending in INTERACTIONS.pending_for_session(bound_session):
+                        INTERACTIONS.unavailable(pending.id)
             self._turn_event_sockets.discard(ws)
             if session_id and self._clients.get(session_id) is ws:
                 del self._clients[session_id]
                 self._client_project_dirs.pop(session_id, None)
+                outbound_broker.cancel_chat(self.name, session_id)
                 logger.info("WebSocket client disconnected: {}", session_id)
 
         return ws
@@ -2855,7 +3177,26 @@ class UiChannel(BaseChannel):
             "feedback_config_sha256": _feedback_sidecar_sha256(),
         })
 
+    def _get_session_manager(self, root: Path) -> SessionManager:
+        resolved = root.resolve()
+        mgr = self._session_managers.get(resolved)
+        if mgr is not None:
+            self._session_managers.move_to_end(resolved)
+            return mgr
+        mgr = SessionManager(resolved)
+        self._session_managers[resolved] = mgr
+        while len(self._session_managers) > 64:
+            self._session_managers.popitem(last=False)
+        return mgr
+
     async def _handle_status(self, _request: web.Request) -> web.Response:
+        exec_config = None
+        sandbox_mode: str | None = None
+        try:
+            exec_config = config_loader.load_config().tools.exec
+            sandbox_mode = exec_config.sandbox
+        except Exception:  # noqa: BLE001 - status must not fail
+            exec_config = None
         return web.json_response({
             "channel": self.name,
             "running": self._running,
@@ -2863,7 +3204,8 @@ class UiChannel(BaseChannel):
             "uptime_host": f"{self.bind_host}:{self.bind_port}",
             "projects_root": str(self.projects_root),
             "policy": host_policy_payload(),
-            "sandbox": sandbox_status_payload(),
+            "sandbox": sandbox_status_payload(exec_config=exec_config),
+            "vault_protection": vault_protection_payload(sandbox_mode=sandbox_mode),
         })
 
     async def _handle_sessions(self, _request: web.Request) -> web.Response:
@@ -2954,6 +3296,18 @@ class UiChannel(BaseChannel):
         )
         session = manager.get_or_create(session_key)
         ui_entries = manager.get_ui_history(session_key)
+        for entry in ui_entries:
+            meta = entry.get("metadata") or {}
+            if "attachments" not in meta:
+                continue
+            entry["metadata"] = meta = dict(meta)
+            raw = meta.pop("attachments")
+            if not deliveries.enabled() or meta.get("_user") or not isinstance(raw, list):
+                continue
+            active = str(meta.get("turn_id")) in self._active_turns.get(session_id, {})
+            cards = [deliveries.describe(item, session.metadata, active) for item in raw[:deliveries.MAX_ATTACHMENTS]]
+            if any(cards):
+                meta["attachments"] = [card for card in cards if card]
         merged: list[dict[str, Any]] = list(ui_entries)
         seen_exact = {self._history_entry_key(entry) for entry in merged}
         seen_soft = {self._history_entry_soft_key(entry) for entry in merged}
@@ -2966,12 +3320,15 @@ class UiChannel(BaseChannel):
             for tool_idx, tool_call in enumerate(msg.get("tool_calls") or []):
                 if not isinstance(tool_call, dict):
                     continue
+                tool_meta: dict[str, Any] = {}
+                if isinstance(msg.get("speaker"), str) and msg.get("speaker"):
+                    tool_meta["speaker"] = msg["speaker"]
                 entry = {
                     "id": f"history-{session_id}-{idx}-tool-{tool_idx}",
                     "timestamp": timestamp,
                     "content": _format_tool_call(tool_call),
                     "type": "tool_call",
-                    "metadata": {},
+                    "metadata": tool_meta,
                 }
                 exact_key = self._history_entry_key(entry)
                 if exact_key in seen_exact:
@@ -3001,12 +3358,16 @@ class UiChannel(BaseChannel):
                     content = _stringify_history_content(msg.get("content"))
                     if not content:
                         continue
+                    assistant_meta: dict[str, Any] = {}
+                    for key in ("speaker", "speaker_model", "message_kind", "task_id", "task_label"):
+                        if key in msg and msg[key] is not None:
+                            assistant_meta[key] = msg[key]
                     entry = {
                         "id": f"history-{session_id}-{idx}-assistant",
                         "timestamp": timestamp,
                         "content": content,
                         "type": "response",
-                        "metadata": {},
+                        "metadata": assistant_meta,
                     }
                 else:
                     continue
@@ -3069,6 +3430,8 @@ class UiChannel(BaseChannel):
             "turn_id": turn_id,
             **({"workflow_run_id": run_id} if run_id else {}),
             **({"stop_reason": metadata["stop_reason"]} if metadata.get("stop_reason") else {}),
+            # Lets a client restore a private session's lock after a reload.
+            **({"sensitivity": metadata["sensitivity"]} if metadata.get("sensitivity") else {}),
         }
         ws = self._clients.get(msg.chat_id)
         if ws is not None and not ws.closed and ws in self._turn_event_sockets:
@@ -3104,6 +3467,176 @@ class UiChannel(BaseChannel):
         except Exception:
             return web.json_response({"error": "usage unavailable"}, status=503)
         return web.json_response(snapshot)
+
+    async def _handle_send_log(self, request: web.Request) -> web.Response:
+        """发送记录 of one conversation, newest first; payloads are fetched one by one."""
+        from mira_engine.security import send_log
+
+        session_id = request.match_info.get("session_id", "").strip()
+        if not session_id:
+            return web.json_response({"error": "session_id required"}, status=400)
+        try:
+            offset = int(request.query.get("offset", "0"))
+            limit = int(request.query.get("limit", "100"))
+            if offset < 0 or not 1 <= limit <= 500:
+                raise ValueError
+        except (ValueError, TypeError):
+            return web.json_response({"error": "invalid offset or limit"}, status=400)
+        page = await asyncio.to_thread(send_log.session_page, session_id, offset=offset, limit=limit)
+        return web.json_response({"session_id": session_id, **page})
+
+    async def _handle_send_log_record(self, request: web.Request) -> web.Response:
+        from mira_engine.security import send_log
+
+        session_id = request.match_info.get("session_id", "").strip()
+        record_id = request.match_info.get("record_id", "").strip()
+        record = await asyncio.to_thread(send_log.find, session_id, record_id) if session_id and record_id else None
+        if record is None:
+            return web.json_response({"error": "record not found"}, status=404)
+        return web.json_response(record)
+
+    async def _handle_send_log_export(self, request: web.Request) -> web.Response:
+        """All records for a day range, a conversation or a project, as JSONL or CSV."""
+        from datetime import date as _date
+
+        from mira_engine.security import send_log
+
+        query = request.query
+        fmt = query.get("format", "jsonl")
+        try:
+            since = _date.fromisoformat(query["from"]) if query.get("from") else None
+            until = _date.fromisoformat(query["to"]) if query.get("to") else None
+            if fmt not in {"jsonl", "csv"}:
+                raise ValueError
+        except ValueError:
+            return web.json_response({"error": "invalid format or date"}, status=400)
+
+        def build() -> str:
+            rows = send_log.records(since=since, until=until,
+                                    chat_id=query.get("session") or None,
+                                    project=query.get("project") or None)
+            return send_log.export_csv(rows) if fmt == "csv" else send_log.export_jsonl(rows)
+
+        text = await asyncio.to_thread(build)
+        stamp = "-".join(part for part in (query.get("from"), query.get("to")) if part) or "all"
+        return web.Response(
+            text=text,
+            content_type="text/csv" if fmt == "csv" else "application/x-ndjson",
+            charset="utf-8",
+            headers={"Content-Disposition": _attachment_disposition(f"mira-send-log-{stamp}.{fmt}")},
+        )
+
+    async def _handle_get_vault(self, request: web.Request) -> web.Response:
+        """The vault folders with what the settings page warns about."""
+        from mira_engine.security import vault
+
+        return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_put_vault(self, request: web.Request) -> web.Response:
+        """Replace ``vault.paths``; the only way they change (agents cannot write the config)."""
+        from mira_engine.config.schema import VaultConfig
+        from mira_engine.security import vault
+        from mira_engine.security.host_policy import HostPolicyError
+        from mira_engine.utils.locks import atomic_write_text
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        paths = body.get("paths") if isinstance(body, dict) else None
+        if not isinstance(paths, list):
+            return web.json_response({"error": "body must be {\"paths\": [folder, ...]}"}, status=400)
+        config_path = config_loader.get_config_path().expanduser().resolve()
+        try:
+            cleaned = vault.validate_paths(paths, config_loader.load_config(config_path))
+        except (ValueError, HostPolicyError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        except (OSError, ValueError) as exc:
+            return web.json_response({"error": f"cannot read {config_path}: {exc}"}, status=500)
+        if not isinstance(data, dict):
+            data = {}
+        data["vault"] = {**(data.get("vault") if isinstance(data.get("vault"), dict) else {}), "paths": cleaned}
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(config_path, json.dumps(data, indent=2, ensure_ascii=False))
+        except OSError as exc:
+            return web.json_response({"error": f"cannot save {config_path}: {exc}"}, status=500)
+        vault.configure(VaultConfig(paths=cleaned))
+        self._audit(source="ui", action="api_vault_updated", details={"paths": cleaned})
+        return web.json_response(await asyncio.to_thread(vault.status))
+
+    async def _handle_get_sandbox_allowlist(self, request: web.Request) -> web.Response:
+        """The command sandbox: on/off, its network and the hosts it may reach through the egress proxy."""
+        from mira_engine.security import sandbox_settings
+
+        return web.json_response(await asyncio.to_thread(sandbox_settings.status))
+
+    async def _handle_put_sandbox_allowlist(self, request: web.Request) -> web.Response:
+        """Change ``{enabled, network, hosts, askOutside}``; saved to config.json and applied at once."""
+        from mira_engine.security import sandbox_settings
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        keys = {"enabled", "network", "hosts", "askOutside"}
+        if not isinstance(body, dict) or not (keys & set(body)):
+            return web.json_response(
+                {"error": "body must have enabled, network, hosts and/or askOutside"}, status=400)
+        if "hosts" in body and not isinstance(body["hosts"], list):
+            return web.json_response({"error": "hosts must be a list"}, status=400)
+        for key in ("enabled", "askOutside"):
+            if key in body and not isinstance(body[key], bool):
+                return web.json_response({"error": f"{key} must be true or false"}, status=400)
+        try:
+            config = await sandbox_settings.update(
+                enabled=body.get("enabled"), network=body.get("network"),
+                hosts=body.get("hosts"), ask_outside=body.get("askOutside"))
+        except sandbox_settings.SettingsError as exc:
+            payload: dict[str, Any] = {"error": str(exc)}
+            if exc.code:
+                payload["code"] = exc.code
+            return web.json_response(payload, status=exc.status)
+        self._audit(source="ui", action="api_sandbox_settings_updated",
+                    details={key: body[key] for key in keys if key in body})
+        return web.json_response(await asyncio.to_thread(sandbox_settings.status, config))
+
+    async def _handle_private_memory(self, request: web.Request) -> web.Response:
+        """The private MEMORY.md (what the private Dream learned), for the user to review."""
+        from mira_engine.security.outbound import private_mind_dir
+
+        path = private_mind_dir() / "MEMORY.md"
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            content = ""
+        except OSError as exc:
+            return web.json_response({"error": str(exc)}, status=500)
+        facts = [line.strip() for line in content.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        return web.json_response({"content": content, "facts": facts})
+
+    async def _handle_promote_private_memory(self, request: web.Request) -> web.Response:
+        """Move one private fact into the shared memory. Only the user does this."""
+        from mira_engine.agent.memory import promote_private_fact
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON"}, status=400)
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            return web.json_response({"error": "body must be {\"text\": line}"}, status=400)
+        try:
+            await asyncio.to_thread(promote_private_fact, text)
+        except LookupError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        self._audit(source="ui", action="api_private_memory_promoted", details={"characters": len(text)})
+        return await self._handle_private_memory(request)
 
     async def _handle_skill_history(self, request: web.Request) -> web.Response:
         """Page backwards through persisted load facts, never infer success from old audits."""
@@ -3147,6 +3680,89 @@ class UiChannel(BaseChannel):
             return web.json_response({"error": "skill history unavailable"}, status=500)
         return web.json_response({"session_id": session_id, **page})
 
+    async def _attachment(self, session_id: str, attachment_id: str) -> tuple[Path, dict]:
+        """Resolve by recorded assistant message, never by a path supplied by a card."""
+        missing = web.HTTPNotFound(text='{"error":"Attachment not found"}', content_type="application/json")
+        if not deliveries.enabled():
+            raise missing
+        try:
+            if validate_project_id(session_id) != session_id:
+                raise ValueError
+            project = self._resolve_project_dir(session_id)
+            root = project or self._chat_folder(session_id)
+        except (ValueError, OSError, RuntimeError):
+            raise missing from None
+        history = project or self.workspace
+        if not history:
+            raise missing
+        # The coordinator commits gate results after sending the message. Never
+        # resolve an installation against the UI writer's pre-gate cache.
+        session = await asyncio.to_thread(lambda: SessionManager(history).get_or_create(f"ui:{session_id}"))
+        for entry in reversed(session.ui_events):
+            if entry.get("role") != "assistant" or entry.get("type") != "response":
+                continue
+            meta = entry.get("metadata")
+            if not isinstance(meta, dict) or meta.get("_user") or not isinstance(meta.get("attachments"), list):
+                continue
+            for raw in meta["attachments"][:deliveries.MAX_ATTACHMENTS]:
+                if not isinstance(raw, dict) or raw.get("id") != attachment_id:
+                    continue
+                active = str(meta.get("turn_id")) in self._active_turns.get(session_id, {})
+                card = deliveries.describe(raw, session.metadata, active)
+                if card:
+                    return root, card
+        raise missing
+
+    async def _resolve_mcp_attachment(self, session_id: str, attachment_id: str) -> tuple[Path, str]:
+        root, card = await self._attachment(session_id, attachment_id)
+        if (card["kind"] != "mcp_bundle" or card["verification"] != "verified"
+                or self._chat_is_private(session_id) or is_marked(project_dir=root)):
+            raise web.HTTPForbidden(text='{"error":"No verified MCP delivery for this session"}',
+                                    content_type="application/json")
+        try:
+            path = deliveries.local_file(root, card["path"])
+        except (OSError, ValueError, RuntimeError):
+            raise web.HTTPConflict(text='{"error":"Attachment changed or missing"}',
+                                   content_type="application/json") from None
+        # The installer verifies the digest while copying into its private staging area.
+        return path, card["sha256"]
+
+    async def _handle_attachment(self, request: web.Request) -> web.StreamResponse:
+        root, card = await self._attachment(request.match_info["session_id"], request.match_info["id"])
+        stream, status = await asyncio.to_thread(deliveries.checked_file, root, card)
+        download = request.query.get("download") == "1"
+        contents = request.query.get("contents") == "1"
+        headers = {"Cache-Control": "no-store"}
+        if not stream:
+            return web.json_response(status, headers=headers, status=409 if download or contents else 200)
+        with stream:
+            if contents:
+                if card["kind"] != "mcp_bundle" or download:
+                    return web.json_response({"error": "Not a bundle preview"}, status=400)
+                try:
+                    listing = await asyncio.to_thread(deliveries.archive_contents, stream)
+                except (OSError, ValueError, zipfile.BadZipFile):
+                    return web.json_response({"error": "Cannot read archive"}, status=409)
+                return web.json_response(listing, headers=headers)
+            if not download:
+                if status["kind"] == "mcp_bundle" and status["verification"] == "verified":
+                    job = self._mcp_api.attachment_job(request.match_info["session_id"], status["id"])
+                    if job:
+                        status["install_job_id"] = job
+                return web.json_response(status, headers=headers)
+            # Send the same open file that was hashed, even if its path is replaced.
+            response = web.StreamResponse(headers={
+                **headers, "Content-Disposition": _attachment_disposition(card["name"]),
+                "Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
+                "Content-Length": str(card["size"]),
+            })
+            await response.prepare(request)
+            if request.method != "HEAD":
+                while chunk := await asyncio.to_thread(stream.read, 256 * 1024):
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
+
     async def _handle_history(self, request: web.Request) -> web.Response:
         session_id = request.match_info.get("session_id", "").strip()
         if not session_id:
@@ -3164,7 +3780,7 @@ class UiChannel(BaseChannel):
                 return web.json_response({"error": str(exc)}, status=404)
             if run.project_id != session_id:
                 return web.json_response({"error": "Run belongs to another Project"}, status=409)
-        response_payload = {
+        response_payload: dict[str, Any] = {
             "session_id": session_id,
             "entries": self._load_history_entries(
                 session_id, workflow_run_id=workflow_run_id
@@ -3172,6 +3788,12 @@ class UiChannel(BaseChannel):
         }
         if workflow_run_id:
             response_payload["workflow_run_id"] = workflow_run_id
+        elif self.workspace is not None and self._resolve_project_dir(session_id) is None:
+            session_meta = self._get_session_manager(self.workspace).get_or_create(
+                f"ui:{session_id}"
+            ).metadata
+            if isinstance(session_meta.get("agent_profile"), str):
+                response_payload["agent_profile"] = _normalize_agent_profile(session_meta["agent_profile"])
         return web.json_response(response_payload)
 
     async def _handle_chat_context_preview(self, request: web.Request) -> web.Response:
@@ -3224,6 +3846,22 @@ class UiChannel(BaseChannel):
         if not isinstance(body, dict):
             return web.json_response({"error": "config payload must be an object"}, status=400)
 
+        payload, status = await self._apply_config_update(body)
+        return web.json_response(payload, status=status)
+
+    async def _apply_account_runtime(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """A runtime switch from the account API, answered in the ``GET /api/config`` shape."""
+        payload, status = await self._apply_config_update(body)
+        if status == 200:
+            payload["policy"] = host_policy_payload()
+        return payload, status
+
+    async def _apply_config_update(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Validate, save and apply a ``POST /api/config`` body; returns (payload, HTTP status).
+
+        Every runtime change goes through here (settings saves, switching to
+        Mira AI on sign-in), so host policy and team locks always apply.
+        """
         config_path = config_loader.get_config_path().expanduser().resolve()
         runtime_config = config_loader.load_config(config_path)
         previous_root = self.projects_root.expanduser().resolve()
@@ -3233,10 +3871,7 @@ class UiChannel(BaseChannel):
             isinstance(runtime_body, dict) and "workspace" in runtime_body
         )
         if requests_root_change and not self._custom_project_dirs_allowed():
-            return web.json_response(
-                {"error": "project root is managed by server configuration"},
-                status=400,
-            )
+            return {"error": "project root is managed by server configuration"}, 400
 
         try:
             next_root, changed = apply_ui_runtime_update(
@@ -3245,9 +3880,9 @@ class UiChannel(BaseChannel):
                 current_projects_root=previous_root,
             )
         except PolicyLockedError as exc:
-            return web.json_response({"error": str(exc), "code": exc.code}, status=403)
+            return {"error": str(exc), "code": exc.code}, 403
         except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
+            return {"error": str(exc)}, 400
 
         if next_root != previous_root:
             await self._close_active_clients()
@@ -3279,28 +3914,22 @@ class UiChannel(BaseChannel):
                     config_path,
                     exc,
                 )
-                return web.json_response(
-                    {
-                        "error": f"failed to persist workspace config: {exc}",
-                        "projects_root": str(self.projects_root),
-                        "config_path": str(config_path),
-                    },
-                    status=500,
-                )
+                return {
+                    "error": f"failed to persist workspace config: {exc}",
+                    "projects_root": str(self.projects_root),
+                    "config_path": str(config_path),
+                }, 500
 
             if self._on_runtime_config_updated is not None:
                 try:
                     await self._on_runtime_config_updated(runtime_config, self.projects_root)
                 except Exception as exc:
                     logger.exception("Failed to apply runtime config update")
-                    return web.json_response(
-                        {
-                            "error": f"failed to apply runtime config: {exc}",
-                            "projects_root": str(self.projects_root),
-                            "config_path": str(config_path),
-                        },
-                        status=500,
-                    )
+                    return {
+                        "error": f"failed to apply runtime config: {exc}",
+                        "projects_root": str(self.projects_root),
+                        "config_path": str(config_path),
+                    }, 500
 
         payload = build_ui_runtime_payload(
             runtime_config,
@@ -3309,7 +3938,27 @@ class UiChannel(BaseChannel):
             persisted=persisted,
         )
         payload["project_location"] = self._project_location_payload()
-        return web.json_response(payload)
+        return payload, 200
+
+    async def _handle_interaction_answer(self, request: web.Request) -> web.Response:
+        """Resolve one pending ask_user / MCP form / confirmation."""
+        interaction_id = request.match_info.get("interaction_id", "").strip()
+        if not interaction_id:
+            return web.json_response({"error": "interaction_id is required"}, status=400)
+        body = await McpHttpApi._json(request)
+        if "response" not in body:
+            return web.json_response({"error": "response is required"}, status=400)
+        if not INTERACTIONS.resolve(interaction_id, body["response"]):
+            return web.json_response(
+                {"error": "interaction is not pending (expired or already answered)"},
+                status=404,
+            )
+        return web.json_response({"ok": True, "interaction_id": interaction_id})
+
+    async def _apply_mcp_config(self, config: Config) -> None:
+        """Hand an MCP server change to the live agent, like a settings save does."""
+        if self._on_runtime_config_updated is not None:
+            await self._on_runtime_config_updated(config, self.projects_root)
 
     async def _handle_team_layer(self, request: web.Request) -> web.Response:
         """Mira Server pushes the team layer (config/team_layer.py) here."""
@@ -3336,6 +3985,10 @@ class UiChannel(BaseChannel):
                     return web.json_response({"error": f"failed to apply the team layer: {exc}"}, status=500)
         return web.json_response({"ok": True, "revision": layer.revision})
 
+    async def _handle_subscription_usage(self, _request: web.Request) -> web.Response:
+        """Subscription plans' reported usage windows and the team caps on them."""
+        return web.json_response(subscription_quota.status())
+
     @staticmethod
     def _provider_models_response(cache: ModelCache) -> dict[str, Any]:
         return {
@@ -3345,6 +3998,8 @@ class UiChannel(BaseChannel):
             "models": [model.config_model for model in cache.models],
             "model_details": [
                 {
+                    # Provider extras first (Mira AI: family, tier, allowed, recommended, pricing).
+                    **model.metadata,
                     "id": model.id,
                     "config_model": model.config_model,
                     "display_name": model.display_name,
@@ -3369,7 +4024,8 @@ class UiChannel(BaseChannel):
 
         if not refresh:
             cache = read_model_cache(provider_name, config_path)
-            if cache is not None and not is_cache_stale(cache):
+            provider_cfg = runtime_config.providers.entry(provider_name)
+            if cache_matches_route(cache, provider_name, provider_cfg.api_base if provider_cfg else None):
                 payload = self._provider_models_response(cache)
                 payload["cached"] = True
                 return web.json_response(payload)
@@ -3429,6 +4085,266 @@ class UiChannel(BaseChannel):
             }
         )
 
+    async def _handle_quick_ask(self, request: web.Request) -> web.StreamResponse:
+        """Ephemeral side-question chat that never touches session history, memory, or tools."""
+        from mira_engine.providers.factory import make_provider
+        from mira_engine.security import outbound
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+
+        raw_messages = body.get("messages")
+        if not isinstance(raw_messages, list) or not raw_messages:
+            return web.json_response({"error": "messages must be a non-empty list"}, status=400)
+        if len(raw_messages) > 16:
+            return web.json_response({"error": "too many messages (max 16)"}, status=400)
+
+        cleaned_messages: list[dict[str, str]] = []
+        for item in raw_messages:
+            if not isinstance(item, dict):
+                return web.json_response({"error": "each message must be an object"}, status=400)
+            role = item.get("role")
+            content = item.get("content")
+            if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
+                return web.json_response(
+                    {"error": "each message needs role ('user'|'assistant') and non-empty content"},
+                    status=400,
+                )
+            cleaned_messages.append({"role": role, "content": content.strip()[:8000]})
+
+        if cleaned_messages[-1]["role"] != "user":
+            return web.json_response({"error": "last message must be from user"}, status=400)
+
+        lang = "zh" if str(body.get("lang") or "").lower().startswith("zh") else "en"
+        selected_text = str(body.get("selected_text") or "").strip()[:2000]
+        context_excerpt = str(body.get("context_excerpt") or "").strip()[:1500]
+        stream = bool(body.get("stream", True))
+        sensitive = normalize_sensitivity(body.get("sensitivity")) == SENSITIVE
+
+        if lang == "zh":
+            system_lines = [
+                "你是 Mira 的轻量侧边快捷问答助手。",
+                "请直接、清晰、简洁地回答用户对选中片段的疑问（使用中文，除非用户另行指定）。",
+                "本次问答与主会话完全隔离，不会修改任何文件或调用工具。",
+            ]
+            if selected_text:
+                system_lines.append(f"\n用户选中的原文片段：\n\"\"\"\n{selected_text}\n\"\"\"")
+            if context_excerpt and context_excerpt != selected_text:
+                system_lines.append(f"\n所在局部上下文（仅供参考）：\n\"\"\"\n{context_excerpt}\n\"\"\"")
+        else:
+            system_lines = [
+                "You are Mira's lightweight side-question assistant.",
+                "Give a direct, clear, concise answer to the user's question about their selected text.",
+                "This side chat is completely isolated from the main conversation and uses no tools.",
+            ]
+            if selected_text:
+                system_lines.append(f"\nSelected text:\n\"\"\"\n{selected_text}\n\"\"\"")
+            if context_excerpt and context_excerpt != selected_text:
+                system_lines.append(f"\nSurrounding excerpt (for context):\n\"\"\"\n{context_excerpt}\n\"\"\"")
+
+        llm_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "\n".join(system_lines)},
+            *cleaned_messages,
+        ]
+
+        config_path = config_loader.get_config_path().expanduser().resolve()
+        runtime_config = config_loader.load_config(config_path)
+        model = runtime_config.agents.defaults.primary_model
+        try:
+            provider = make_provider(runtime_config, model)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": str(exc)}, status=503)
+
+        turn_token = outbound.set_turn(
+            TurnScope(
+                channel=self.name,
+                chat_id="quick-ask",
+                sensitivity=SENSITIVE if sensitive else "normal",
+            )
+        )
+        try:
+            if not stream:
+                resp = await provider.chat(
+                    messages=llm_messages,
+                    tools=None,
+                    model=model,
+                    max_tokens=1536,
+                    temperature=0.3,
+                )
+                if resp.finish_reason == "error":
+                    return web.json_response({"ok": False, "error": resp.content or "Model request failed"}, status=502)
+                return web.json_response({"ok": True, "content": resp.content or "", "model": model})
+
+            sse = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+            self._apply_cors_headers(request, sse)
+            await sse.prepare(request)
+
+            async def _send_event(payload: dict[str, Any]) -> None:
+                chunk = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                await sse.write(chunk)
+
+            streamed_parts: list[str] = []
+
+            async def _on_delta(delta: str) -> None:
+                if not delta:
+                    return
+                streamed_parts.append(delta)
+                await _send_event({"delta": delta})
+
+            try:
+                if hasattr(provider, "chat_stream"):
+                    resp = await provider.chat_stream(
+                        messages=llm_messages,
+                        tools=None,
+                        model=model,
+                        max_tokens=1536,
+                        temperature=0.3,
+                        on_content_delta=_on_delta,
+                    )
+                else:
+                    resp = await provider.chat(
+                        messages=llm_messages,
+                        tools=None,
+                        model=model,
+                        max_tokens=1536,
+                        temperature=0.3,
+                    )
+                if resp.finish_reason == "error":
+                    await _send_event({"error": resp.content or "Model request failed"})
+                else:
+                    final_text = resp.content or "".join(streamed_parts)
+                    if not streamed_parts and final_text:
+                        await _send_event({"delta": final_text})
+                    await _send_event({"done": True, "content": final_text, "model": model})
+            except (asyncio.CancelledError, ConnectionResetError):
+                pass
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    await _send_event({"error": str(exc)})
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                try:
+                    await sse.write_eof()
+                except Exception:  # noqa: BLE001
+                    pass
+            return sse
+        finally:
+            outbound.current_turn.reset(turn_token)
+
+    async def _handle_list_profiles(self, _request: web.Request) -> web.Response:
+        from mira_engine.profiles import (
+            BUILTIN_PROFILES,
+            DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
+            DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
+            list_custom_profiles,
+        )
+
+        return web.json_response(
+            {
+                "builtin": list(BUILTIN_PROFILES),
+                "custom": await asyncio.to_thread(list_custom_profiles),
+                "templates": {
+                    "zh": DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
+                    "en": DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
+                },
+            }
+        )
+
+    async def _handle_create_profile(self, request: web.Request) -> web.Response:
+        from mira_engine.profiles import save_custom_profile
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+
+        name = body.get("name")
+        content = body.get("content")
+        description = body.get("description", "")
+        slug = body.get("slug")
+        if not isinstance(name, str) or not isinstance(content, str):
+            return web.json_response({"error": "name and content are required strings"}, status=400)
+        if not isinstance(description, str):
+            return web.json_response({"error": "description must be a string"}, status=400)
+        if slug is not None and not isinstance(slug, str):
+            return web.json_response({"error": "slug must be a string"}, status=400)
+
+        try:
+            profile = save_custom_profile(
+                name=name,
+                content=content,
+                slug=slug,
+                description=description,
+                allow_overwrite=False,
+            )
+        except FileExistsError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        return web.json_response({"profile": profile}, status=201)
+
+    async def _handle_update_profile(self, request: web.Request) -> web.Response:
+        from mira_engine.profiles import get_custom_profile, save_custom_profile
+
+        slug = request.match_info.get("slug", "").strip()
+        existing = get_custom_profile(slug)
+        if existing is None:
+            return web.json_response({"error": f"profile '{slug}' not found"}, status=404)
+
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, TypeError):
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+
+        name = body.get("name", existing["name"])
+        content = body.get("content", existing["content"])
+        description = body.get("description", existing.get("description", ""))
+        if not isinstance(name, str) or not isinstance(content, str) or not isinstance(description, str):
+            return web.json_response({"error": "name, content, and description must be strings"}, status=400)
+
+        try:
+            profile = save_custom_profile(
+                name=name,
+                content=content,
+                slug=existing["slug"],
+                description=description,
+                allow_overwrite=True,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        return web.json_response({"profile": profile})
+
+    async def _handle_delete_profile(self, request: web.Request) -> web.Response:
+        from mira_engine.profiles import CUSTOM_PROFILE_PREFIX, delete_custom_profile
+
+        slug = request.match_info.get("slug", "").strip()
+        try:
+            deleted = delete_custom_profile(slug)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if not deleted:
+            return web.json_response({"error": f"profile '{slug}' not found"}, status=404)
+        return web.json_response({"ok": True, "id": f"{CUSTOM_PROFILE_PREFIX}{slug}"})
+
     async def _handle_feedback_config(self, _request: web.Request) -> web.Response:
         relay = _resolve_feedback_config(self.config)
         return web.json_response({
@@ -3463,37 +4379,19 @@ class UiChannel(BaseChannel):
             body["timestamp"] = timestamp_sec
             body["sign"] = _feishu_sign(timestamp_sec, relay.feishu_secret)
 
+        # Feedback carries what the user wrote: never send it without verifying the server.
         try:
             await self._post_feishu_webhook_once(relay, body)
-        except ClientError as exc:
-            if "CERTIFICATE_VERIFY_FAILED" not in str(exc) and "certificate verify failed" not in str(exc):
-                raise RuntimeError(f"feishu webhook request failed: {exc}") from exc
-            logger.warning("SSL certificate verification failed for Feishu feedback webhook; retrying with ssl=False")
-            try:
-                await self._post_feishu_webhook_once(relay, body, ssl=False)
-            except (ClientError, asyncio.TimeoutError) as retry_exc:
-                raise RuntimeError(f"feishu webhook request failed: {retry_exc}") from retry_exc
-        except asyncio.TimeoutError as exc:
+        except (ClientError, asyncio.TimeoutError) as exc:
             raise RuntimeError(f"feishu webhook request failed: {exc}") from exc
 
-    async def _post_feishu_webhook_once(
-        self,
-        relay: _FeedbackRelayConfig,
-        body: dict[str, Any],
-        *,
-        ssl: bool | None = None,
-    ) -> None:
+    async def _post_feishu_webhook_once(self, relay: _FeedbackRelayConfig, body: dict[str, Any]) -> None:
         timeout = ClientTimeout(total=_FEEDBACK_TIMEOUT_SECONDS)
-        request_kwargs: dict[str, Any] = {
-            "json": body,
-            "headers": {"Content-Type": "application/json"},
-        }
-        if ssl is not None:
-            request_kwargs["ssl"] = ssl
         async with ClientSession(timeout=timeout, trust_env=True) as session:
             async with session.post(
                 relay.feishu_webhook_url,
-                **request_kwargs,
+                json=body,
+                headers={"Content-Type": "application/json"},
             ) as resp:
                 text = await resp.text()
                 if not 200 <= resp.status < 300:
@@ -3653,16 +4551,26 @@ class UiChannel(BaseChannel):
             return web.json_response(None)
 
         try:
-            data = self._load_plan_data(session_id)
+            data = await asyncio.to_thread(self._load_plan_data, session_id)
         except ValueError as exc:
             logger.warning(str(exc))
             return web.json_response({"error": str(exc)}, status=500)
         project_dir = self._resolve_project_dir(session_id)
         if project_dir is not None:
-            from mira_engine.workflows import JsonWorkflowRepository
-            from mira_engine.workflows.experiments import project_experiments
+            def _load_workflow_records() -> list[dict[str, Any]]:
+                from mira_engine.workflows import JsonWorkflowRepository
+                from mira_engine.workflows.experiments import project_experiments
+                from mira_engine.workflows.legacy import LegacyProjectImporter, link_legacy_experiments
 
-            records = project_experiments(JsonWorkflowRepository(project_dir, session_id))
+                repository = JsonWorkflowRepository(project_dir, session_id)
+                LegacyProjectImporter(repository).import_if_needed()
+                records = project_experiments(repository)
+                if data is not None:
+                    # Old experiments stay as served from task_plan.json; imported Runs only link to them.
+                    records = link_legacy_experiments(data, records)
+                return records
+
+            records = await asyncio.to_thread(_load_workflow_records)
             if records:
                 data = {**(data or {}), "experiments": [*(data or {}).get("experiments", []), *records]}
         if data is None:
@@ -3946,7 +4854,7 @@ class UiChannel(BaseChannel):
         if request.query.get("delete_files") == "1":
             # Files go first: if that fails the chat stays listed and the user can retry.
             try:
-                folder = chat_workdir(self.projects_root, chat_id)
+                folder = self._chat_folder(chat_id)
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             if self.project_registry.project_id_for_dir(folder) is not None:
@@ -4004,6 +4912,28 @@ class UiChannel(BaseChannel):
             if project_parent_dir is not None and not isinstance(project_parent_dir, str):
                 return web.json_response({"error": "project_parent_dir must be a string"}, status=400)
 
+        # A project folder in the vault becomes read-write and private, so the
+        # user has to agree first; the rest of the vault stays closed.
+        from mira_engine.security import vault
+
+        target = None
+        if project_dir:
+            target = vault.resolve(project_dir)
+        elif project_parent_dir:
+            target = vault.resolve(Path(project_parent_dir) / project_id)
+        vault_root = vault.root_of(target) if target is not None else None
+        if vault_root is not None:
+            if target == vault_root:
+                return web.json_response({"error": f"{vault_root} is a whole vault folder; choose a folder inside it"},
+                                         status=400)
+            if body.get("vault_consent") is not True:
+                return web.json_response({
+                    "error": f"{target} is in the vault {vault_root}",
+                    "code": "vault_consent_required",
+                    "vault": str(vault_root),
+                    "project_dir": str(target),
+                }, status=409)
+
         try:
             ref = self.project_registry.create_project(
                 project_id=project_id,
@@ -4023,8 +4953,17 @@ class UiChannel(BaseChannel):
         except (OSError, ValueError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+        if vault_root is not None:
+            from mira_engine.security.outbound import grant_vault_project
+
+            grant_vault_project(ref.project_dir)
+            self._audit(source="ui", action="api_vault_project_granted", project_dir=ref.project_dir,
+                        details={"vault": str(vault_root)})
         meta = self._ensure_project_meta(ref.project_dir)
         changed = False
+        if vault_root is not None:
+            meta["sensitivity"] = SENSITIVE
+            changed = True
         run_mode = body.get("run_mode")
         if isinstance(run_mode, str):
             meta["run_mode"] = _normalize_run_mode(run_mode)
@@ -4080,22 +5019,27 @@ class UiChannel(BaseChannel):
         has_agent_profile = "agent_profile" in body
         has_contract_version = "contract_version" in body
         has_automation_policy = "automation_policy" in body
+        has_sensitivity = "sensitivity" in body
         if not any((
             has_display_name,
             has_run_mode,
             has_agent_profile,
             has_contract_version,
             has_automation_policy,
+            has_sensitivity,
         )):
             return web.json_response(
                 {
                     "error": (
                         "at least one of display_name/run_mode/agent_profile/"
-                        "contract_version/automation_policy is required"
+                        "contract_version/automation_policy/sensitivity is required"
                     )
                 },
                 status=400,
             )
+        if has_sensitivity and body.get("sensitivity") != SENSITIVE:
+            # A private project stays private; there is no way back.
+            return web.json_response({"error": "sensitivity can only be set to \"sensitive\""}, status=400)
 
         display_name = body.get("display_name")
         if has_display_name and not isinstance(display_name, str):
@@ -4136,6 +5080,9 @@ class UiChannel(BaseChannel):
             meta["contract_version"] = _normalize_contract_version(contract_version)
         if has_automation_policy:
             meta["automation_policy"] = _normalize_automation_policy(automation_policy)
+        if has_sensitivity:
+            meta["sensitivity"] = SENSITIVE
+            mark_private(project_dir=project_dir)  # the engine's own record; project.json is the agent's to edit
         meta["updated_at"] = f"{datetime.utcnow().isoformat()}Z"
         self._write_project_meta(project_dir, meta)
 
@@ -4187,7 +5134,8 @@ class UiChannel(BaseChannel):
                 session_id=session_id,
                 project_dir=project_dir,
             )
-            shutil.rmtree(project_dir)
+            await asyncio.to_thread(shutil.rmtree, project_dir)
+            self._session_managers.pop(project_dir.resolve(), None)
             self._drop_project_dir_registration(session_id)
             try:
                 self.organization_store.remove_project(session_id)
@@ -4281,6 +5229,13 @@ class UiChannel(BaseChannel):
         except Exception:
             return [], web.json_response({"error": "expected multipart/form-data"}, status=400)
         uploaded: list[dict[str, Any]] = []
+        created_paths: list[Path] = []
+        total_bytes = 0
+
+        def _cleanup_created() -> None:
+            for p in reversed(created_paths):
+                p.unlink(missing_ok=True)
+
         while True:
             part = await multipart.next()
             if part is None:
@@ -4288,18 +5243,34 @@ class UiChannel(BaseChannel):
             if part.name != "files" or not part.filename:
                 await part.release()
                 continue
+            if len(uploaded) >= _MAX_UPLOAD_FILES:
+                await part.release()
+                _cleanup_created()
+                return [], web.json_response({"error": f"too many files (limit {_MAX_UPLOAD_FILES})"}, status=400)
             destination = _resolve_upload_destination(upload_dir, part.filename, preserve_relative_path=True)
             if destination is None:
                 await part.release()
+                _cleanup_created()
                 return [], web.json_response({"error": f"unsafe upload path: {part.filename}"}, status=400)
             size = 0
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with destination.open("wb") as f:
+                    created_paths.append(destination)
                     while chunk := await part.read_chunk():
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_UPLOAD_TOTAL_BYTES:
+                            f.close()
+                            await part.release()
+                            _cleanup_created()
+                            return [], web.json_response(
+                                {"error": f"upload exceeds size limit ({_MAX_UPLOAD_TOTAL_BYTES} bytes)"},
+                                status=413,
+                            )
                         f.write(chunk)
                         size += len(chunk)
             except OSError as exc:
+                _cleanup_created()
                 logger.warning("Failed to write uploaded file {}: {}", destination, exc)
                 return [], web.json_response({"error": str(exc)}, status=500)
             uploaded.append({
@@ -4406,6 +5377,12 @@ class UiChannel(BaseChannel):
 
         uploaded: list[dict[str, Any]] = []
         extracted: list[dict[str, Any]] = []
+        created_paths: list[Path] = []
+        total_bytes = 0
+
+        def _cleanup_created() -> None:
+            for p in reversed(created_paths):
+                p.unlink(missing_ok=True)
 
         while True:
             part = await multipart.next()
@@ -4417,6 +5394,13 @@ class UiChannel(BaseChannel):
             if not part.filename:
                 await part.release()
                 continue
+            if len(uploaded) >= _MAX_UPLOAD_FILES:
+                await part.release()
+                _cleanup_created()
+                return web.json_response(
+                    {"error": f"too many files (limit {_MAX_UPLOAD_FILES})"},
+                    status=400,
+                )
 
             preserve_relative_path = target == "data"
             destination = _resolve_upload_destination(
@@ -4427,6 +5411,7 @@ class UiChannel(BaseChannel):
             if destination is None:
                 await part.release()
                 if preserve_relative_path:
+                    _cleanup_created()
                     return web.json_response(
                         {"error": f"unsafe upload path: {part.filename}"},
                         status=400,
@@ -4435,6 +5420,8 @@ class UiChannel(BaseChannel):
             if target == "references":
                 suffix = destination.suffix.lower()
                 if suffix not in {".pdf", ".zip"}:
+                    await part.release()
+                    _cleanup_created()
                     return web.json_response(
                         {
                             "error": (
@@ -4448,13 +5435,24 @@ class UiChannel(BaseChannel):
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with destination.open("wb") as f:
+                    created_paths.append(destination)
                     while True:
                         chunk = await part.read_chunk()
                         if not chunk:
                             break
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_UPLOAD_TOTAL_BYTES:
+                            f.close()
+                            await part.release()
+                            _cleanup_created()
+                            return web.json_response(
+                                {"error": f"upload exceeds size limit ({_MAX_UPLOAD_TOTAL_BYTES} bytes)"},
+                                status=413,
+                            )
                         f.write(chunk)
                         size += len(chunk)
             except OSError as exc:
+                _cleanup_created()
                 logger.warning("Failed to write uploaded file {}: {}", destination, exc)
                 return web.json_response({"error": str(exc)}, status=500)
 
@@ -4466,11 +5464,15 @@ class UiChannel(BaseChannel):
             if target == "references" and destination.suffix.lower() == ".zip":
                 try:
                     extracted.extend(
-                        _extract_zip_into_references(destination, upload_dir, project_dir)
+                        await asyncio.to_thread(
+                            _extract_zip_into_references, destination, upload_dir, project_dir
+                        )
                     )
                 except ValueError as exc:
+                    _cleanup_created()
                     return web.json_response({"error": str(exc)}, status=400)
                 except OSError as exc:
+                    _cleanup_created()
                     logger.warning(
                         "Failed to extract reference archive {}: {}",
                         destination,
@@ -4636,7 +5638,7 @@ class UiChannel(BaseChannel):
         """Where a Quick Chat keeps its files; the folder may not exist before the first turn."""
         chat_id = request.match_info.get("chat_id", "")
         try:
-            path = chat_workdir(self.projects_root, chat_id)
+            path = self._chat_folder(chat_id)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({

@@ -69,6 +69,11 @@ def get_runtime_dir(home: Path | None = None) -> Path:
     return ensure_dir(home / "runtime")
 
 
+def legacy_private_sandbox_dirs(home: Path) -> tuple[Path, Path]:
+    """Keep pre-isolation scratch private in place, even on an upgraded installation."""
+    return home / "sandbox" / "home-private", home / "sandbox" / "tmp-private"
+
+
 def get_media_dir(channel: str | None = None) -> Path:
     """Return the media directory, optionally namespaced per channel."""
     base = get_runtime_subdir("media")
@@ -89,6 +94,15 @@ def get_workspace_path(workspace: str | None = None) -> Path:
     """Resolve and ensure the agent workspace path."""
     path = Path(workspace).expanduser() if workspace else get_home_dir() / "workspace"
     return ensure_dir(path)
+
+
+def get_mind_dir() -> Path:
+    """Return the assistant's long-term mind: MEMORY.md, USER.md, SOUL.md, history.
+
+    It lives in MIRA_HOME rather than the workspace so it follows the user,
+    not whichever directory the agent happens to work in. Only Dream edits it.
+    """
+    return ensure_dir(get_home_dir() / "mind")
 
 
 def is_default_workspace(workspace: str | Path | None) -> bool:
@@ -120,3 +134,16 @@ def get_legacy_sessions_dir() -> Path:
 def get_knowledge_dir() -> Path:
     """Return the root of the user's knowledge bases."""
     return get_runtime_subdir("knowledge")
+
+
+def get_mesh_dir(home: Path | None = None) -> Path:
+    """Return ``<MIRA_HOME>/mesh`` (mode 0700) for node IDs, paired credentials, and Hub state."""
+    base = Path(home).expanduser() if home is not None else get_home_dir()
+    path = base / "mesh"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+    return path

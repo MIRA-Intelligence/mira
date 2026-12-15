@@ -18,6 +18,14 @@ def isolate_runtime_home(tmp_path, monkeypatch):
 
     monkeypatch.setattr(host_policy, "POLICY_PATH", tmp_path / "etc-mira" / "policy.toml")
     host_policy.reset_cache()
+    from mira_engine.security import vault
+
+    monkeypatch.setattr(vault, "_configured", None)
+    from mira_engine.security import outbound
+
+    monkeypatch.setattr(outbound, "_upgraded", {})
+    monkeypatch.setattr(outbound, "_private_projects", set())
+    monkeypatch.setattr(outbound, "_write_grants", {})
     yield
     # Gateway tests that stop before the event loop leave their lease to atexit.
     from mira_engine.cli.engine_lease import release_all_leases

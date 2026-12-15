@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import ssl
 from typing import Any, AsyncGenerator
 
 import httpx
 from loguru import logger
 from oauth_cli_kit import get_token as get_codex_token
 
+from mira_engine.providers import subscription_quota
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.oauth_state import ensure_oauth_state_dirs_for_runtime
 from mira_engine.providers.usage import extract_usage
+from mira_engine.security import send_log
 
 DEFAULT_CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 DEFAULT_ORIGINATOR = "mira"
@@ -32,6 +35,10 @@ class CodexAPIError(RuntimeError):
         super().__init__(message)
         self.status_code = status_code
         self.retry_after = retry_after
+
+
+class _CodexStreamProtocolError(httpx.ProtocolError):
+    """Protocol failure after Codex started sending its response."""
 
 
 class OpenAICodexProvider(LLMProvider):
@@ -66,6 +73,10 @@ class OpenAICodexProvider(LLMProvider):
                 raise RuntimeError(
                     "Codex OAuth account id is missing. Run `mira onboard --wizard` and log in again."
                 )
+            if refused := subscription_quota.refusal(subscription_quota.CODEX, token.account_id):
+                logger.info("Codex request refused: the team's subscription quota is used up")
+                return LLMResponse(content=refused, finish_reason="error", error_status_code=429,
+                                   error_should_retry=False)
 
             headers = _build_headers(token.account_id, token.access)
             body: dict[str, Any] = {
@@ -88,17 +99,9 @@ class OpenAICodexProvider(LLMProvider):
                 body["tool_choice"] = tool_choice if tool_choice is not None else "auto"
 
             url = DEFAULT_CODEX_URL
-            try:
-                content, tool_calls, finish_reason, usage = await _request_codex(
-                    url, headers, body, verify=True, proxy=self.proxy
-                )
-            except Exception as e:
-                if "CERTIFICATE_VERIFY_FAILED" not in str(e):
-                    raise
-                logger.warning("SSL certificate verification failed for Codex API; retrying with verify=False")
-                content, tool_calls, finish_reason, usage = await _request_codex(
-                    url, headers, body, verify=False, proxy=self.proxy
-                )
+            content, tool_calls, finish_reason, usage = await _request_codex(
+                url, headers, body, verify=True, proxy=self.proxy
+            )
             return LLMResponse(
                 content=content,
                 tool_calls=tool_calls,
@@ -107,12 +110,16 @@ class OpenAICodexProvider(LLMProvider):
             )
         except Exception as e:
             logger.exception("Codex request failed: {}", _format_exception(e, self.proxy))
+            kind = _error_kind(e)
+            # Truncated bodies can mention "connection", a generic retry marker.
+            no_retry = _is_tls_cert_error(e) or (isinstance(e, httpx.ProtocolError) and kind is None)
             return LLMResponse(
                 content=f"Error calling Codex: {_format_exception(e, self.proxy)}",
                 finish_reason="error",
                 error_status_code=getattr(e, "status_code", None),
-                error_kind=_error_kind(e),
+                error_kind=kind,
                 error_retry_after_s=getattr(e, "retry_after", None),
+                error_should_retry=False if no_retry else None,
             )
 
     def get_default_model(self) -> str:
@@ -185,16 +192,28 @@ async def _request_codex_once(
             ),
         }
 
+    send_log.llm_request("openai_codex", body.get("model"), url, body)
     async with httpx.AsyncClient(**client_kwargs) as client:
         async with client.stream("POST", url, headers=headers, json=body) as response:
-            if response.status_code != 200:
+            plan = subscription_quota.parse_codex_headers(
+                response.headers, account_id=headers.get("chatgpt-account-id", ""))
+            subscription_quota.record(subscription_quota.CODEX, plan)
+            try:
+                if response.status_code == 200:
+                    return await _consume_sse(response)
                 text = await response.aread()
-                raise CodexAPIError(
-                    response.status_code,
-                    _friendly_error(response.status_code, text.decode("utf-8", "ignore")),
-                    retry_after=LLMProvider._extract_retry_after_from_headers(response.headers),
-                )
-            return await _consume_sse(response)
+            except httpx.RemoteProtocolError as exc:
+                # Headers arrived: this isn't a pre-response disconnect, even if
+                # the transport reports the same message after a tool call.
+                raise _CodexStreamProtocolError(str(exc)) from exc
+            message = _friendly_error(response.status_code, text.decode("utf-8", "ignore"))
+            if response.status_code == 429 and (detail := subscription_quota.plan_limit_message(plan)):
+                message = f"{message} {detail}"
+            raise CodexAPIError(
+                response.status_code,
+                message,
+                retry_after=LLMProvider._extract_retry_after_from_headers(response.headers),
+            )
 
 
 def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -455,9 +474,27 @@ def _event_error_message(event: dict[str, Any]) -> str:
     return ""
 
 
+def _is_tls_cert_error(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        if "CERTIFICATE_VERIFY_FAILED" in str(cur):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _format_exception(exc: Exception, proxy: str | None = None) -> str:
     message = str(exc).strip()
     message = message or type(exc).__name__
+    if _is_tls_cert_error(exc):
+        return (
+            f"{message} (TLS certificate verification failed; configure SSL_CERT_FILE "
+            "or SSL_CERT_DIR with your trusted CA bundle)"
+        )
     if isinstance(exc, httpx.ConnectTimeout):
         if proxy:
             return f"{message} while connecting via proxy {_redact_proxy_url(proxy)}"
@@ -469,6 +506,11 @@ def _error_kind(exc: Exception) -> str | None:
     if isinstance(exc, httpx.TimeoutException):
         return "timeout"
     if isinstance(exc, httpx.NetworkError):
+        return "connection"
+    if (
+        isinstance(exc, httpx.RemoteProtocolError)
+        and str(exc) == "Server disconnected without sending a response."
+    ):
         return "connection"
     return None
 

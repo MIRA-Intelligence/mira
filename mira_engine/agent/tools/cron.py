@@ -6,7 +6,8 @@ from typing import Any
 
 from mira_engine.agent.tools.base import UNSET, Tool, turn_value
 from mira_engine.cron.service import CronService
-from mira_engine.cron.types import CronSchedule
+from mira_engine.cron.types import DREAM_JOB_ID, CronSchedule
+from mira_engine.security import outbound
 
 
 class CronTool(Tool):
@@ -62,7 +63,12 @@ class CronTool(Tool):
 
     @property
     def description(self) -> str:
-        return "Schedule reminders and recurring tasks. Actions: add, list, remove."
+        return (
+            "Schedule reminders and recurring tasks. Actions: add, list, remove. "
+            "Use this tool for reminders, not `mira cron` via exec; a note in memory never fires. "
+            "For open-ended periodic checks, edit HEARTBEAT.md in the workspace instead "
+            "(it is read on every heartbeat): edit_file to add or remove a task."
+        )
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -179,6 +185,7 @@ class CronTool(Tool):
             project_id=project_id,
             project_dir=project_dir,
             delete_after_run=delete_after,
+            sensitivity=outbound.get_turn().sensitivity,
         )
         return f"Created job '{job.name}' (id: {job.id})"
 
@@ -228,7 +235,7 @@ class CronTool(Tool):
         lines: list[str] = []
         for j in jobs:
             lines.append(f"- {j.name} (id: {j.id}, {self._format_timing(j.schedule)})")
-            if j.id == "dream":
+            if j.id == DREAM_JOB_ID:
                 lines.append("  Dream memory consolidation for long-term memory.")
                 lines.append("  This job is protected and cannot be removed.")
             lines.extend(self._format_state(j.state, j.schedule))

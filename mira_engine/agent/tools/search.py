@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, TypeVar
 
-from mira_engine.agent.tools.filesystem import ListDirTool, _FsTool
+from mira_engine.agent.tools.filesystem import ListDirTool, _FsTool, _is_private_data
 
 _SEARCH_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "search_cancel_event", default=None,
@@ -145,8 +145,10 @@ class _SearchTool(_FsTool):
 
         for dirpath, dirnames, filenames in os.walk(root):
             _check_search_cancelled()
-            dirnames[:] = sorted(d for d in dirnames if d not in self._IGNORE_DIRS)
             current = Path(dirpath)
+            # Do not walk a vault or the private compartment at all.
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in self._IGNORE_DIRS and not _is_private_data(current / d))
             for filename in sorted(filenames):
                 _check_search_cancelled()
                 yield current / filename
@@ -166,8 +168,10 @@ class _SearchTool(_FsTool):
 
         for dirpath, dirnames, filenames in os.walk(root):
             _check_search_cancelled()
-            dirnames[:] = sorted(d for d in dirnames if d not in self._IGNORE_DIRS)
             current = Path(dirpath)
+            # Do not walk a vault or the private compartment at all.
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in self._IGNORE_DIRS and not _is_private_data(current / d))
             if include_dirs:
                 for dirname in dirnames:
                     _check_search_cancelled()

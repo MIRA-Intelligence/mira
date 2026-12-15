@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import mimetypes
+import os
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,16 +20,82 @@ from mira_engine.agent.tools.schema import (
     StringSchema,
     tool_parameters_schema,
 )
-from mira_engine.config.paths import get_media_dir
+from mira_engine.config.loader import get_config_path, get_home_dir
+from mira_engine.config.paths import (
+    get_media_dir,
+    get_mind_dir,
+    get_runtime_dir,
+    legacy_private_sandbox_dirs,
+)
+from mira_engine.security import outbound, vault
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
 
 def _is_under(path: Path, directory: Path) -> bool:
+    directory = directory.resolve()
+    if sys.platform in ("darwin", "win32"):
+        # APFS and NTFS are case-insensitive by default: ~/.MIRA/config.json is ~/.mira/config.json.
+        return vault.inside(path, directory)
     try:
-        path.relative_to(directory.resolve())
+        path.relative_to(directory)
         return True
     except ValueError:
         return False
+
+
+# Files directly in MIRA_HOME that hold engine state. Other files there (a
+# workspace that is MIRA_HOME itself) stay writable.
+_ENGINE_ROOT_FILES = ("organization.json", "workspace.json")
+
+
+def _is_engine_owned(path: Path) -> bool:
+    """Mira's own config, keys and runtime state, which no agent may write.
+
+    Writing them would let a prompt-injected agent switch protections off
+    (sandbox, policy-free providers) before exfiltrating. This holds even when
+    the tools are not restricted to the workspace.
+    """
+    home = get_home_dir().expanduser().resolve()
+    if _is_under(path, get_config_path().expanduser()):
+        return True
+    if _is_under(path.parent, home) and _is_under(home, path.parent):  # directly in MIRA_HOME
+        name = path.name.casefold()
+        # config.json and its backups, organization/workspace state, approval ledgers
+        if name.startswith("config") or name in _ENGINE_ROOT_FILES or name.endswith("approvals.jsonl"):
+            return True
+    # bin/ holds the launcher the desktop runs; .config holds OAuth state in containers;
+    # private/ records which sessions are private (a private chat's own folder is its to write);
+    # auth/ holds the Mira Account token; mesh/ holds LAN Mesh credentials and Hub state.
+    if (own := outbound.own_private_chat_dir()) is not None and _is_under(path, own):
+        return False
+    owned = (home / "runtime", get_runtime_dir(), home / "config", home / ".config", home / "bin",
+             home / "private", home / "auth", home / "mesh")
+    return any(_is_under(path, directory) for directory in owned)
+
+
+def _is_private_data(path: Path) -> bool:
+    """``MIRA_HOME/private`` (private chats, their history, the send log with full
+    payloads), ``MIRA_HOME/mesh`` (mesh credentials and Hub node ledger),
+    a vault folder, or a private conversation's log.
+
+    No file tool reads them: a normal session could otherwise pass them on.
+    Vault files are read only through the audited ``vault`` tool; a private turn
+    reads its own folder and the private mind.
+    """
+    home = get_home_dir().expanduser().resolve()
+    if _is_under(path, home / "mesh"):
+        return True
+    if any(vault.inside(path, old) for old in legacy_private_sandbox_dirs(home)):
+        return True
+    if _is_under(path, home / "private"):
+        return not outbound.private_readable(path)
+    return vault.is_vault(path) or outbound.is_private_record(path)
+
+
+def _private_data_error(path: Path) -> str:
+    if vault.is_vault(path):
+        return f"{path} is in the vault; file tools cannot open it. Use the vault tool to read vault files."
+    return f"{path} holds Mira's private records; agents may not open it."
 
 
 def _resolve_path(
@@ -64,8 +134,14 @@ class _FsTool(Tool):
         extra_allowed_dirs: list[Path] | None = None,
         supports_vision: bool = True,
         read_paths: tuple[Path, ...] = (),
+        protect_mind: bool = True,
+        private_root: Path | None = None,
     ):
         self._workspace = workspace
+        # Only Dream may change the long-term mind; agents get a refusal.
+        self._protect_mind = protect_mind
+        # The private Dream's tools work in the private mind, inside MIRA_HOME/private.
+        self._private_root = private_root.resolve() if private_root is not None else None
         self._allowed_dir = allowed_dir
         self._extra_allowed_dirs = extra_allowed_dirs
         self._read_paths: ContextVar[tuple[Path, ...]] = ContextVar(
@@ -130,12 +206,71 @@ class _FsTool(Tool):
         # must not silently expand the original grant.
         if self.name in {"read_file", "list_dir", "grep", "glob"} and (allowed_dir or self._allowed_dir):
             extra_allowed_dirs.extend(p for p in self._read_paths.get() if p.resolve() == p)
-        return _resolve_path(
+        resolved = _resolve_path(
             path,
             workspace=workspace,
             allowed_dir=allowed_dir if allowed_dir is not None else self._allowed_dir,
             extra_allowed_dirs=extra_allowed_dirs,
         )
+        if _is_private_data(resolved) and not self._in_private_root(resolved):
+            raise PermissionError(_private_data_error(resolved))
+        return resolved
+
+    def _in_private_root(self, path: Path) -> bool:
+        return self._private_root is not None and _is_under(path, self._private_root)
+
+    def _write_down_request(self, path: Any, content: Any) -> outbound.OutboundRequest | None:
+        """A private turn writing outside its own folder asks the user first (once per file)."""
+        if not isinstance(path, str) or not path or not outbound.get_turn().sensitive:
+            return None
+        try:
+            target = self._resolve(path)
+        except (OSError, PermissionError, RuntimeError, ValueError):
+            return None  # execute() reports why
+        if not outbound.needs_write_down(target):
+            return None
+        return outbound.OutboundRequest(tool=self.name, kind="write", target=str(target),
+                                        summary=str(content or ""))
+
+    def _resolve_writable(self, path: str) -> Path:
+        fp = self._resolve(path)
+        if self._protect_mind and _is_under(fp, get_mind_dir().resolve()):
+            raise PermissionError(
+                f"{fp} is long-term memory maintained by Dream; do not edit it. "
+                "Project facts belong in the project's memory/MEMORY.md."
+            )
+        if _is_engine_owned(fp) and not self._in_private_root(fp):
+            raise PermissionError(
+                f"{fp} is Mira's own configuration or runtime state; agents may not change it. "
+                "Ask the user to change settings in Mira."
+            )
+        if error := outbound.private_write_error(fp):
+            raise PermissionError(error)
+        return fp
+
+
+@dataclass(frozen=True, slots=True)
+class ReadFileSpan:
+    """In-memory provenance of a successful, untruncated text read."""
+
+    path: str
+    resolved: Path
+    version: tuple[int, ...]
+    offset: int
+    limit: int | None
+    end: int
+    whole: bool
+
+    @staticmethod
+    def fingerprint(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class ReadFileText(str):
+    """Identical string on the wire; summaries and persisted text lose the span."""
+
+    __slots__ = ("span",)
+    span: ReadFileSpan
 
 
 @tool_parameters(
@@ -155,10 +290,13 @@ class _FsTool(Tool):
     )
 )
 class ReadFileTool(_FsTool):
-    """Read file contents with optional line-based pagination."""
+    """Read file contents with bounded streaming line-based pagination."""
 
     _MAX_CHARS = 128_000
     _DEFAULT_LIMIT = 2000
+    _MAX_IMAGE_BYTES = 20 * 1024 * 1024
+    _MAX_LINE_BYTES = 256 * 1024
+    _FAST_FULL_READ_BYTES = 2 * 1024 * 1024
 
     @property
     def name(self) -> str:
@@ -175,6 +313,213 @@ class ReadFileTool(_FsTool):
     def read_only(self) -> bool:
         return True
 
+    @staticmethod
+    def _decode_utf8_prefix(raw: bytes) -> str:
+        """Decode UTF-8 bytes, trimming an incomplete trailing multi-byte sequence if sliced."""
+        for trim in range(4):
+            chunk = raw[:-trim] if trim else raw
+            try:
+                return chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                if trim == 3 or len(raw) <= trim + 1:
+                    raise
+        raise UnicodeDecodeError("utf-8", raw, 0, len(raw), "invalid utf-8")
+
+    def _read_bounded_line(self, handle: Any, *, max_bytes: int) -> tuple[bytes, bool, bool]:
+        """Read one line bounded to ``max_bytes``.
+
+        Returns ``(prefix_bytes, was_truncated, eof)``. When truncated, the
+        remainder of the line up to the next newline is discarded in fixed chunks.
+        """
+        data = handle.readline(max_bytes + 1)
+        if not data:
+            return b"", False, True
+        if len(data) <= max_bytes or data.endswith(b"\n"):
+            return data, False, False
+        # Drain the rest of the oversized line without unbounded buffering.
+        while True:
+            extra = handle.readline(65536)
+            if not extra or extra.endswith(b"\n"):
+                break
+        return data[:max_bytes], True, False
+
+    def _read_sync(self, fp: Path, path: str, offset: int, limit: int | None) -> Any:
+        before = fp.stat()
+        file_size = before.st_size
+        if file_size == 0:
+            return f"(Empty file: {path})"
+
+        with fp.open("rb") as f:
+            def verified_text(text: str, end: int, whole: bool) -> str:
+                # Bind the version to the open descriptor, not a later stat of
+                # the path (which may already point to a different file).
+                version = ReadFileSpan.fingerprint(before)
+                try:
+                    if not before.st_ino or version != ReadFileSpan.fingerprint(os.fstat(f.fileno())):
+                        return text
+                except OSError:
+                    return text
+                result = ReadFileText(text)
+                result.span = ReadFileSpan(path, fp, version, offset, limit, end, whole)
+                return result
+
+            head = f.read(64)
+            mime = detect_image_mime(head) or mimetypes.guess_type(path)[0]
+            if mime and mime.startswith("image/"):
+                if not self._supports_vision:
+                    return (
+                        f"(Image file: {path} — {file_size:,} bytes, {mime}. "
+                        "The current model has no vision support, so the image "
+                        "cannot be shown. Switch to a vision-capable model to "
+                        "view it.)"
+                    )
+                if file_size > self._MAX_IMAGE_BYTES:
+                    return (
+                        f"Error: Image file {path} is too large "
+                        f"({file_size:,} bytes; limit {self._MAX_IMAGE_BYTES:,} bytes)."
+                    )
+                raw = fp.read_bytes()
+                return build_image_content_blocks(raw, mime, str(fp), f"(Image file: {path})")
+
+            # Fast binary check on an initial bounded sample before streaming.
+            f.seek(0)
+            sample = f.read(min(8192, file_size))
+            if b"\x00" in sample:
+                return (
+                    f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                    "Only UTF-8 text and images are supported."
+                )
+            try:
+                self._decode_utf8_prefix(sample)
+            except UnicodeDecodeError:
+                return (
+                    f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                    "Only UTF-8 text and images are supported."
+                )
+
+            f.seek(0)
+            # Keep skill instructions on the numbered-text path even for a
+            # one-line file, so successful loads have an unambiguous signature.
+            if offset == 1 and limit is None and fp.name.lower() != "skill.md":
+                probe_limit = max(self._MAX_CHARS * 4 + 4, self._MAX_LINE_BYTES)
+                first_raw, first_trunc, _ = self._read_bounded_line(f, max_bytes=probe_limit)
+                if not first_trunc and b"\n" not in first_raw and not f.read(1):
+                    try:
+                        text_content = first_raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return (
+                            f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                            "Only UTF-8 text and images are supported."
+                        )
+                    if len(text_content) > self._MAX_CHARS:
+                        return (
+                            text_content[: self._MAX_CHARS]
+                            + f"\n\n... (truncated — file is {len(text_content):,} chars, limit {self._MAX_CHARS:,})"
+                            + "\n(File too large)"
+                        )
+                    return verified_text(text_content, 1, whole=len(first_raw) == file_size)
+                if first_trunc and b"\n" not in first_raw and not f.read(1):
+                    try:
+                        prefix_text = self._decode_utf8_prefix(first_raw)
+                    except UnicodeDecodeError:
+                        return (
+                            f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                            "Only UTF-8 text and images are supported."
+                        )
+                    return (
+                        prefix_text[: self._MAX_CHARS]
+                        + f"\n\n... (truncated — file is {file_size:,} bytes, limit {self._MAX_CHARS:,} chars)"
+                        + "\n(File too large)"
+                    )
+                f.seek(0)
+
+            if offset < 1:
+                offset = 1
+            effective_limit = limit or self._DEFAULT_LIMIT
+            line_no = 0
+            selected: list[str] = []
+            chars = 0
+            stopped_by_limit = False
+            truncated = False
+
+            while True:
+                raw_line, line_truncated, eof = self._read_bounded_line(f, max_bytes=self._MAX_LINE_BYTES)
+                if eof:
+                    break
+                line_no += 1
+                if line_no < offset:
+                    continue
+                try:
+                    decoded = (
+                        self._decode_utf8_prefix(raw_line)
+                        if line_truncated
+                        else raw_line.decode("utf-8")
+                    )
+                except UnicodeDecodeError:
+                    return (
+                        f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
+                        "Only UTF-8 text and images are supported."
+                    )
+                line_text = decoded.rstrip("\r\n")
+                if line_truncated:
+                    line_text += " ... (line truncated)"
+                    truncated = True
+                formatted = f"{line_no}| {line_text}"
+                if selected and chars + len(formatted) + 1 > self._MAX_CHARS:
+                    truncated = True
+                    stopped_by_limit = True
+                    break
+                if not selected and len(formatted) > self._MAX_CHARS:
+                    formatted = formatted[: self._MAX_CHARS] + " ... (line truncated)"
+                    truncated = True
+                selected.append(formatted)
+                chars += len(formatted) + 1
+                if len(selected) >= effective_limit:
+                    stopped_by_limit = True
+                    break
+
+            if not selected:
+                return f"Error: offset {offset} is beyond end of file ({line_no} lines)"
+
+            end = offset + len(selected) - 1
+            result = "\n".join(selected)
+            # Check before counting the remaining newlines for the footer: an
+            # unterminated last line can otherwise look like a complete read.
+            whole = offset == 1 and f.tell() == file_size
+
+            if file_size <= self._FAST_FULL_READ_BYTES:
+                total = line_no
+                if stopped_by_limit:
+                    # Count remaining lines cheaply for small/medium files.
+                    if end < line_no:
+                        # The line that tripped MAX_CHARS was already counted in line_no.
+                        pass
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        total += chunk.count(b"\n")
+                    # If the file does not end with a trailing newline, check last byte.
+                    if total == line_no and end == line_no:
+                        f.seek(file_size - 1)
+                        if f.read(1) != b"\n":
+                            pass
+                if end < total:
+                    result += (
+                        f"\n\n(Showing lines {offset}-{end} of {total}. "
+                        f"Use offset={end + 1} to continue.)"
+                    )
+                else:
+                    result += f"\n\n(End of file — {total} lines total)"
+            elif end < line_no or f.read(1):
+                result += (
+                    f"\n\n(Showing lines {offset}-{end} of {file_size:,}-byte file. "
+                    f"Use offset={end + 1} to continue.)"
+                )
+            else:
+                result += f"\n\n(End of file — {end} lines total)"
+            return result if truncated else verified_text(result, end, whole)
+
     async def execute(
         self,
         path: str | None = None,
@@ -190,73 +535,7 @@ class ReadFileTool(_FsTool):
                 return f"Error: File not found: {path}"
             if not fp.is_file():
                 return f"Error: Not a file: {path}"
-
-            raw = fp.read_bytes()
-            if not raw:
-                return f"(Empty file: {path})"
-
-            mime = detect_image_mime(raw) or mimetypes.guess_type(path)[0]
-            if mime and mime.startswith("image/"):
-                if not self._supports_vision:
-                    return (
-                        f"(Image file: {path} — {len(raw):,} bytes, {mime}. "
-                        "The current model has no vision support, so the image "
-                        "cannot be shown. Switch to a vision-capable model to "
-                        "view it.)"
-                    )
-                return build_image_content_blocks(raw, mime, str(fp), f"(Image file: {path})")
-
-            try:
-                text_content = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                return (
-                    f"Error: Cannot read binary file {path} (MIME: {mime or 'unknown'}). "
-                    "Only UTF-8 text and images are supported."
-                )
-
-            # Keep skill instructions on the numbered-text path even for a
-            # one-line file, so successful loads have an unambiguous signature.
-            if offset == 1 and limit is None and "\n" not in text_content and fp.name.lower() != "skill.md":
-                if len(text_content) > self._MAX_CHARS:
-                    return (
-                        text_content[: self._MAX_CHARS]
-                        + f"\n\n... (truncated — file is {len(text_content):,} chars, limit {self._MAX_CHARS:,})"
-                        + "\n(File too large)"
-                    )
-                return text_content
-
-            all_lines = text_content.splitlines()
-            total = len(all_lines)
-            if offset < 1:
-                offset = 1
-            if offset > total:
-                return f"Error: offset {offset} is beyond end of file ({total} lines)"
-
-            start = offset - 1
-            effective_limit = limit or self._DEFAULT_LIMIT
-            end = min(start + effective_limit, total)
-            numbered = [f"{start + i + 1}| {line}" for i, line in enumerate(all_lines[start:end])]
-            result = "\n".join(numbered)
-
-            if len(result) > self._MAX_CHARS:
-                trimmed: list[str] = []
-                chars = 0
-                for line in numbered:
-                    chars += len(line) + 1
-                    if chars > self._MAX_CHARS:
-                        break
-                    trimmed.append(line)
-                end = start + len(trimmed)
-                result = "\n".join(trimmed)
-
-            if end < total:
-                result += (
-                    f"\n\n(Showing lines {offset}-{end} of {total}. "
-                    f"Use offset={end + 1} to continue.)"
-                )
-            else:
-                result += f"\n\n(End of file — {total} lines total)"
-            return result
+            return await asyncio.to_thread(self._read_sync, fp, path, offset, limit)
         except PermissionError as e:
             return f"Error: {e}"
         except Exception as e:
@@ -281,6 +560,9 @@ class WriteFileTool(_FsTool):
     def description(self) -> str:
         return "Write content to a file. Creates parent directories as needed."
 
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        return self._write_down_request(params.get("path"), params.get("content"))
+
     async def execute(
         self,
         path: str | None = None,
@@ -292,7 +574,7 @@ class WriteFileTool(_FsTool):
                 raise ValueError("Unknown path")
             if content is None:
                 raise ValueError("Unknown content")
-            fp = self._resolve(path)
+            fp = self._resolve_writable(path)
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(content, encoding="utf-8")
             return f"Successfully wrote {len(content)} bytes to {fp}"
@@ -346,6 +628,9 @@ class EditFileTool(_FsTool):
             "Tolerates minor whitespace/indentation differences."
         )
 
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        return self._write_down_request(params.get("path"), params.get("new_text"))
+
     async def execute(
         self,
         path: str | None = None,
@@ -362,7 +647,7 @@ class EditFileTool(_FsTool):
             if new_text is None:
                 raise ValueError("Unknown new_text")
 
-            fp = self._resolve(path)
+            fp = self._resolve_writable(path)
             if not fp.exists():
                 return f"Error: File not found: {path}"
 
@@ -489,14 +774,27 @@ class ListDirTool(_FsTool):
 
             entries: list[str] = []
             if recursive:
-                for item in sorted(dir_path.rglob("*")):
-                    rel = item.relative_to(dir_path)
-                    if any(part in self._IGNORE_DIRS for part in rel.parts):
-                        continue
-                    entries.append(str(rel))
+                for root_str, dirnames, filenames in os.walk(dir_path):
+                    root_path = Path(root_str)
+                    pruned_dirs: list[str] = []
+                    for d in sorted(dirnames):
+                        if d in self._IGNORE_DIRS:
+                            continue
+                        sub = root_path / d
+                        if _is_private_data(sub.resolve()):
+                            continue
+                        pruned_dirs.append(d)
+                        entries.append(str(sub.relative_to(dir_path)))
+                    dirnames[:] = pruned_dirs
+                    for fname in sorted(filenames):
+                        file_path = root_path / fname
+                        if _is_private_data(file_path.resolve()):
+                            continue
+                        entries.append(str(file_path.relative_to(dir_path)))
+                entries.sort()
             else:
                 for item in sorted(dir_path.iterdir()):
-                    if item.name in self._IGNORE_DIRS:
+                    if item.name in self._IGNORE_DIRS or _is_private_data(item.resolve()):
                         continue
                     entries.append(f"{'📁' if item.is_dir() else '📄'} {item.name}")
 

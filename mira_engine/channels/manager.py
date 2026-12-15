@@ -29,10 +29,12 @@ class ChannelManager:
         bus: MessageBus,
         *,
         on_ui_runtime_config_updated: Callable[[Config, Path], Awaitable[None]] | None = None,
+        mesh_runtime: Any = None,
     ):
         self.config = config
         self.bus = bus
         self.on_ui_runtime_config_updated = on_ui_runtime_config_updated
+        self.mesh_runtime = mesh_runtime
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
         self._init_channels()
@@ -60,10 +62,22 @@ class ChannelManager:
         if d is not None:
             ns_dict: dict[str, Any] = {}
             for k, v in d.items():
-                ns_dict[k] = v
+                if isinstance(v, BaseModel):
+                    converted = ChannelManager._to_ns(v)
+                elif isinstance(v, dict):
+                    if k == "groups":
+                        converted = {
+                            gk: ChannelManager._to_ns(gv) if isinstance(gv, (dict, BaseModel)) else gv
+                            for gk, gv in v.items()
+                        }
+                    else:
+                        converted = ChannelManager._to_ns(v)
+                else:
+                    converted = v
+                ns_dict[k] = converted
                 snake_k = to_snake(k)
                 if snake_k != k:
-                    ns_dict.setdefault(snake_k, v)
+                    ns_dict.setdefault(snake_k, converted)
             return SimpleNamespace(**ns_dict)
 
         return value
@@ -97,20 +111,29 @@ class ChannelManager:
         return sections
 
     def _init_channels(self) -> None:
-        from mira_engine.channels.registry import discover_all
+        import mira_engine.channels.registry as channel_registry
 
-        providers = discover_all()
+        sections = self._iter_channel_sections()
+        enabled_sections = {
+            name: section
+            for name, section in sections.items()
+            if section is not None and bool(self._config_value(section, "enabled", False))
+        }
+        if channel_registry.discover_all is not channel_registry._DEFAULT_DISCOVER_ALL:
+            providers = channel_registry.discover_all()
+        else:
+            providers = channel_registry.discover_enabled(set(enabled_sections))
         for name, cls in providers.items():
-            section = self._iter_channel_sections().get(name)
+            section = enabled_sections.get(name)
             if section is None:
-                continue
-            enabled = bool(self._config_value(section, "enabled", False))
-            if not enabled:
                 continue
             try:
                 kwargs: dict[str, Any] = {}
                 if name in {"telegram", "feishu"}:
                     kwargs["groq_api_key"] = getattr(self.config.providers.groq, "api_key", "")
+                if name == "matrix":
+                    kwargs["workspace"] = self.config.workspace_path
+                    kwargs["restrict_to_workspace"] = self.config.tools.restrict_to_workspace
                 if name == "ui":
                     kwargs["workspace"] = self.config.workspace_path
                     kwargs["bind_host"] = self.config.gateway.host
@@ -118,6 +141,7 @@ class ChannelManager:
                     kwargs["restrict_to_workspace"] = self.config.tools.restrict_to_workspace
                     kwargs["on_runtime_config_updated"] = self.on_ui_runtime_config_updated
                     kwargs["auth_token"] = self.config.gateway.auth_token
+                    kwargs["mesh_runtime"] = self.mesh_runtime
                 self.channels[name] = cls(self._to_ns(section), self.bus, **kwargs)
                 logger.info("{} channel enabled", name)
             except ImportError as e:
@@ -273,6 +297,12 @@ class ChannelManager:
                         continue
                     elif not msg.metadata.get("_tool_hint") and not self.config.channels.send_progress:
                         continue
+
+                if msg.channel != "ui" and msg.metadata.get("sensitivity") == "sensitive":
+                    # A private session talks only to Mira's own window; a reply
+                    # or scheduled delivery bound elsewhere is dropped here.
+                    logger.warning("Dropped a private session's message to channel {}", msg.channel)
+                    continue
 
                 if msg.metadata.get("_stream_delta") and not msg.metadata.get("_stream_end"):
                     msg, extra_pending = self._coalesce_stream_deltas(msg)

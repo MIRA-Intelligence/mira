@@ -16,6 +16,7 @@ import httpx
 from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.base import Tool
 from mira_engine.security.host_policy import HostPolicyError, load_host_policy
+from mira_engine.security.outbound import OutboundRequest, url_host
 
 # Served from Tencent Cloud for mainland users; the GitHub Pages copy
 # (mira-intelligence.github.io/mira-hub/) stays up for older engines.
@@ -114,6 +115,16 @@ class HubSearchTool(Tool):
     def read_only(self) -> bool:
         return True
 
+    def outbound_request(self, params: dict[str, Any]):
+        from mira_engine.security import outbound
+
+        return outbound.OutboundRequest(
+            tool=self.name,
+            kind="network",
+            target=self.hub_url,
+            summary=f"Download MIRA Hub skill catalog index from {self.hub_url} (query matched locally)",
+        )
+
     async def execute(self, query: str, **kwargs: Any) -> str:
         try:
             async with httpx.AsyncClient(proxy=self.proxy, timeout=30.0, follow_redirects=True) as client:
@@ -158,6 +169,10 @@ class HubInstallTool(Tool):
             },
             "required": ["slug"],
         }
+
+    def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
+        return OutboundRequest(tool=self.name, kind="install", target=url_host(self.hub_url),
+                               summary=str(params.get("slug", "")))
 
     async def execute(self, slug: str, **kwargs: Any) -> str:
         try:

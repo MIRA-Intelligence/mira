@@ -19,27 +19,17 @@ import httpx
 import json_repair
 
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
-from mira_engine.providers.usage import extract_usage
+from mira_engine.providers.nvidia_gateway import normalize_api_base
+from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.providers.registry import find_by_name, model_overrides_for
+from mira_engine.providers.usage import extract_usage
 
-_DEFAULT_API_BASE = "https://inference-api.nvidia.com/v1"
-_CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name"})
 _DEFAULT_TIMEOUT_S = 120.0
 _DEFAULT_STREAM_IDLE_TIMEOUT_S = 90
 _DEFAULT_CONNECT_TIMEOUT_S = 30.0
 _DEFAULT_RATE_LIMIT_RETRIES = 2
 _DEFAULT_RATE_LIMIT_BACKOFF_S = 15.0
-
-
-def _normalize_base_url(value: str | None) -> str:
-    clean = (value or _DEFAULT_API_BASE).strip().rstrip("/")
-    if clean.endswith(_CHAT_COMPLETIONS_SUFFIX):
-        clean = clean[: -len(_CHAT_COMPLETIONS_SUFFIX)].rstrip("/")
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.netloc == "inference-api.nvidia.com" and parsed.path in {"", "/"}:
-        clean = clean.rstrip("/") + "/v1"
-    return clean or _DEFAULT_API_BASE
 
 
 def _chat_completions_url(api_base: str) -> str:
@@ -109,14 +99,31 @@ def _is_ssl_eof_error(exc: Exception) -> bool:
     return "EOF occurred in violation of protocol" in text or "SSLEOFError" in text
 
 
+def _curl_escape(value: str) -> str:
+    """Escape a string for safe inclusion inside a double-quoted curl config value."""
+    cleaned = value.replace("\r", " ").replace("\n", " ")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _secure_temp_file(content: bytes) -> str:
     fd, path = tempfile.mkstemp(prefix="mira-nvidia-")
+    fd_owned = True
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        fd_owned = False
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
     except Exception:
-        os.close(fd)
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
         raise
     return path
 
@@ -131,13 +138,13 @@ def _curl_json_post(
     body_file = _secure_temp_file(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     out_file = _secure_temp_file(b"")
     config_lines = [
-        f'url = "{endpoint}"',
+        f'url = "{_curl_escape(endpoint)}"',
         'request = "POST"',
-        f'header = "Authorization: Bearer {api_key}"',
+        f'header = "Authorization: Bearer {_curl_escape(api_key)}"',
         'header = "Content-Type: application/json"',
         'header = "Accept: application/json"',
-        f'data-binary = "@{body_file}"',
-        f'output = "{out_file}"',
+        f'data-binary = "@{_curl_escape(body_file)}"',
+        f'output = "{_curl_escape(out_file)}"',
         f'max-time = {timeout}',
         'write-out = "\\n%{http_code}\\n%{content_type}"',
         "silent",
@@ -146,7 +153,7 @@ def _curl_json_post(
     for key, value in headers.items():
         if key.lower() in {"authorization", "content-type", "accept"}:
             continue
-        config_lines.append(f'header = "{key}: {value}"')
+        config_lines.append(f'header = "{_curl_escape(key)}: {_curl_escape(value)}"')
     config_file = _secure_temp_file("\n".join(config_lines).encode("utf-8"))
     try:
         proc = subprocess.run(
@@ -183,7 +190,7 @@ class NvidiaProvider(LLMProvider):
     ):
         super().__init__(api_key, api_base)
         self.default_model = default_model
-        self.api_base = _normalize_base_url(api_base)
+        self.api_base = normalize_api_base(api_base)
         self.extra_headers = extra_headers or {}
         # Shared keep-alive client for the streaming path. The blocking
         # ``chat()`` path keeps urllib (one connection per call) as a fallback.
@@ -260,7 +267,9 @@ class NvidiaProvider(LLMProvider):
             "stream": False,
             "max_tokens": max(1, int(max_tokens)),
         }
-        if temperature is not None and self._supports_temperature(model_name, reasoning_effort):
+        if reasoning_effort and reasoning_effort in reasoning_options("nvidia", model_name, self.api_base):
+            payload["reasoning_effort"] = reasoning_effort
+        if temperature is not None and self._supports_temperature(model_name, payload.get("reasoning_effort")):
             payload["temperature"] = temperature
         if tools:
             payload["tools"] = tools
@@ -297,6 +306,7 @@ class NvidiaProvider(LLMProvider):
         )
         attempt = 0
         while True:
+            self._record_send(payload, endpoint)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw = resp.read().decode("utf-8", errors="replace")
@@ -311,6 +321,7 @@ class NvidiaProvider(LLMProvider):
                 return exc.code, dict(exc.headers.items()), parsed
             except Exception as exc:
                 if _is_ssl_eof_error(exc):
+                    self._record_send(payload, endpoint)  # sent again, through curl
                     status, curl_headers, raw = _curl_json_post(
                         endpoint,
                         payload,
@@ -568,6 +579,7 @@ class NvidiaProvider(LLMProvider):
         idle_timeout = _stream_idle_timeout_seconds()
         chunks: list[dict[str, Any]] = []
         try:
+            self._record_send(payload, endpoint)
             async with self._http_client().stream("POST", endpoint, json=payload, headers=headers) as response:
                 content_type = response.headers.get("content-type", "")
                 if response.status_code >= 300 or "text/event-stream" not in content_type:

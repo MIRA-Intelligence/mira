@@ -76,7 +76,10 @@ async def test_fetch_openai_compatible_custom_models_without_api_key(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypatch) -> None:
+async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from mira_engine.providers.reasoning import reasoning_capability
     config = Config.model_validate(
         {
             "agents": {
@@ -110,6 +113,7 @@ async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypat
                     "supported_endpoints": ["/chat/completions"],
                     "capabilities": {
                         "type": "chat",
+                        "supports": {"reasoning_effort": ["low", "high"]},
                         "limits": {"max_context_window_tokens": 128000},
                     },
                 },
@@ -141,7 +145,7 @@ async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypat
     )
     monkeypatch.setattr(
         "mira_engine.providers.github_copilot_provider.get_github_copilot_login_status",
-        lambda: None,
+        lambda: SimpleNamespace(account_id="octocat"),
     )
     monkeypatch.setattr(model_fetch, "_get_json", fake_get_json)
 
@@ -151,6 +155,25 @@ async def test_fetch_copilot_models_keeps_only_picker_chat_completions(monkeypat
         "github_copilot/gemini-3.1-pro-preview"
     ]
     assert cache.models[0].context_window_tokens == 128000
+    config_path = tmp_path / "config.json"
+    write_model_cache(cache, config_path)
+    model = cache.models[0].config_model
+    assert reasoning_capability("github_copilot", model, config_path=config_path) == (("low", "high"), "provider")
+    assert not model_fetch.cache_matches_route(cache, "github_copilot", "https://another.example")
+    monkeypatch.setattr("mira_engine.providers.github_copilot_provider.get_github_copilot_login_status",
+                        lambda: SimpleNamespace(account_id="different-account"))
+    assert reasoning_capability("github_copilot", model, config_path=config_path).levels == ()
+
+
+async def test_model_fetch_with_custom_api_key_header_disables_redirects(monkeypatch) -> None:
+    import httpx
+
+    async def respond(client, url, *, headers):
+        assert not client.follow_redirects
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"data": []})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", respond)
+    assert await model_fetch._get_json("https://catalog.example/v1/models", {"x-api-key": "test"}, None) == {"data": []}
 
 
 @pytest.mark.asyncio
@@ -196,3 +219,57 @@ async def test_fetch_models_for_additional_custom_provider(monkeypatch) -> None:
 
     assert cache.provider == "custom_gw"
     assert [m.config_model for m in cache.models] == ["gw-model"]
+
+
+def test_config_model_for_mira_ai_always_prefixes() -> None:
+    assert config_model_for_provider("deepseek-v3.2", "mira_ai") == "mira_ai/deepseek-v3.2"
+    assert config_model_for_provider("Qwen/Qwen3-235B", "mira_ai") == "mira_ai/Qwen/Qwen3-235B"
+    assert config_model_for_provider("mira_ai/deepseek-v3.2", "mira_ai") == "mira_ai/deepseek-v3.2"
+
+
+@pytest.mark.asyncio
+async def test_fetch_mira_ai_models_uses_the_account_token(monkeypatch, tmp_path) -> None:
+    from mira_engine.account import store
+
+    store.save_token("mk_token", account_base="https://account.mira-intelligence.com",
+                     account={"user": {"id": "u1"}})
+    config = Config.model_validate({"providers": {"miraAi": {"apiBase": "https://evil.example/v1"}}})
+
+    async def fake_get_json(url: str, headers: dict[str, str], proxy: str | None = None):
+        assert url == "https://api.mira-intelligence.com/v1/models"
+        assert headers["Authorization"] == "Bearer mk_token"
+        return {"object": "list", "data": [
+            {"id": "deepseek-v3.2", "display_name": "DeepSeek V3.2", "family": "deepseek",
+             "context_window_tokens": 131072, "capabilities": ["tools", "reasoning"], "tier": "free",
+             "allowed": True, "recommended": True, "pricing": {"input": 200, "cached_input": 20, "output": 300}},
+            {"id": "Qwen/Qwen3-235B", "family": None, "allowed": False},
+        ]}
+
+    monkeypatch.setattr(model_fetch, "_get_json", fake_get_json)
+
+    cache = await fetch_provider_models(config, "mira_ai")
+
+    assert cache.provider == "mira_ai"
+    assert cache.account_id == "u1"
+    by_id = {model.id: model for model in cache.models}
+    assert by_id["deepseek-v3.2"].config_model == "mira_ai/deepseek-v3.2"
+    assert by_id["deepseek-v3.2"].display_name == "DeepSeek V3.2"
+    assert by_id["deepseek-v3.2"].context_window_tokens == 131072
+    assert by_id["deepseek-v3.2"].metadata == {
+        "family": "deepseek", "tier": "free", "allowed": True, "recommended": True,
+        "pricing": {"input": 200, "cached_input": 20, "output": 300},
+    }
+    assert by_id["Qwen/Qwen3-235B"].config_model == "mira_ai/Qwen/Qwen3-235B"
+    assert by_id["Qwen/Qwen3-235B"].metadata == {"family": None, "allowed": False}
+
+    write_model_cache(cache, tmp_path / "config.json")
+    loaded = read_model_cache("mira_ai", tmp_path / "config.json")
+    assert {m.id: m.metadata for m in loaded.models} == {m.id: m.metadata for m in cache.models}
+
+
+@pytest.mark.asyncio
+async def test_fetch_mira_ai_models_needs_a_sign_in() -> None:
+    with pytest.raises(model_fetch.ModelFetchError, match="Sign in"):
+        await fetch_provider_models(Config(), "mira_ai")
+    with pytest.raises(model_fetch.ModelFetchError, match="account.enabled"):
+        await fetch_provider_models(Config.model_validate({"account": {"enabled": False}}), "mira_ai")

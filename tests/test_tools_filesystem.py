@@ -130,3 +130,53 @@ async def test_glob_display_paths_are_relative_to_runtime_project(tmp_path: Path
     tool.set_runtime_context(workspace=project_dir, allowed_dir=project_dir)
 
     assert await tool.execute("*.py", path="src") == "src/main.py"
+
+
+async def test_read_file_paginates_large_file_without_full_read(tmp_path: Path, monkeypatch) -> None:
+    """PR-08: Large multi-line files must paginate via streaming without calling read_bytes()."""
+    big = tmp_path / "big.log"
+    big.write_text("\n".join(f"line-{i:05d} payload" for i in range(1, 5001)) + "\n", encoding="utf-8")
+    tool = ReadFileTool(workspace=tmp_path)
+    tool._FAST_FULL_READ_BYTES = 1024  # force large-file streaming path
+
+    def _forbid_read_bytes(self):
+        raise AssertionError("ReadFileTool must not call Path.read_bytes() on text files")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    page1 = await tool.execute("big.log", offset=1, limit=5)
+    assert "1| line-00001 payload" in page1
+    assert "5| line-00005 payload" in page1
+    assert "Use offset=6 to continue" in page1
+
+    page2 = await tool.execute("big.log", offset=4999, limit=5)
+    assert "4999| line-04999 payload" in page2
+    assert "5000| line-05000 payload" in page2
+    assert "End of file" in page2
+
+
+async def test_read_file_caps_oversized_image_before_reading(tmp_path: Path, monkeypatch) -> None:
+    img = tmp_path / "huge.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 1024)
+    tool = ReadFileTool(workspace=tmp_path, supports_vision=True)
+    tool._MAX_IMAGE_BYTES = 128
+
+    def _forbid_read_bytes(self):
+        raise AssertionError("Oversized image must be rejected before read_bytes()")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    res = await tool.execute("huge.png")
+    assert "too large" in res.lower()
+
+
+async def test_read_file_rejects_binary_file_and_preserves_skill_md_numbering(tmp_path: Path) -> None:
+    binary = tmp_path / "weights.bin"
+    binary.write_bytes(b"\xff\xfe\x00\x01binary-data" * 100)
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("single line skill instruction", encoding="utf-8")
+
+    tool = ReadFileTool(workspace=tmp_path)
+    assert "Cannot read binary file" in await tool.execute("weights.bin")
+    assert "1| single line skill instruction" in await tool.execute("SKILL.md")
+

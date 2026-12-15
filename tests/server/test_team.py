@@ -22,6 +22,7 @@ class FakeProvider:
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.models = [{"id": "team-model-a"}, {"id": "team-model-b"}]
         self.server: TestServer | None = None
 
     async def start(self) -> str:
@@ -33,7 +34,7 @@ class FakeProvider:
 
         async def models(request: web.Request) -> web.Response:
             await record(request)
-            return web.json_response({"data": [{"id": "team-model-a"}, {"id": "team-model-b"}]})
+            return web.json_response({"data": self.models})
 
         async def chat(request: web.Request) -> web.StreamResponse:
             await record(request)
@@ -263,6 +264,44 @@ async def test_admin_tests_and_lists_models_with_the_team_key(harness: Harness, 
 
 
 # ── the layer engines get ────────────────────────────────────────────
+
+
+async def test_team_catalogue_effort_reaches_admin_and_user_engine(harness, provider, monkeypatch, tmp_path):
+    from mira_engine.config import team_layer
+    from mira_engine.config.loader import load_config
+    from mira_engine.config.ui_runtime import build_ui_runtime_payload
+    from mira_engine.providers.factory import make_provider
+
+    model = "team-reasoner"
+    provider.models = [{"id": model, "reasoning_effort_options": ["ultra"]}]
+    base = await provider.start()
+    admin = await harness.login("bob")
+    alice = await harness.login("alice")
+    await harness.wait_running(alice)
+    await _set_team_provider(harness, admin, base)
+    status, _ = await _team_config(harness, admin, {"runtime": {"provider": "custom", "model": model}})
+    assert status == 200
+    response = await harness.client.get("/api/providers/custom/models?refresh=1", headers=harness.bearer(admin))
+    assert response.status == 200
+    await harness.server.engines.drain()
+    refreshed = harness.spawner.logs["alice"].team_layers[-1]
+    assert refreshed["reasoning"]["custom"]["levels"][model] == ["ultra"]
+    status, result = await _team_config(harness, admin, {"runtime": {"reasoning_effort": "ultra"}})
+    assert status == 200, result
+    assert result["runtime"]["reasoning_effort_options"] == ["ultra"]
+    await harness.server.engines.drain()
+    pushed = harness.spawner.logs["alice"].team_layers[-1]
+    assert base not in json.dumps(pushed) and TEAM_KEY not in json.dumps(pushed)
+
+    layer = team_layer.parse_layer(pushed)
+    monkeypatch.setattr(team_layer, "get_team_layer", lambda: layer)
+    path = tmp_path / "separate-engine" / "config.json"
+    config = load_config(path)
+    runtime = build_ui_runtime_payload(config, projects_root=path.parent, config_path=path, persisted=False)["runtime"]
+    assert (runtime["reasoning_effort_options"], runtime["reasoning_effort_source"]) == (["ultra"], "provider")
+    assert make_provider(config).effective_reasoning_effort(model, runtime["reasoning_effort"]) == "ultra"
+    layer.reasoning["custom"].expires_at = 0
+    assert make_provider(config).effective_reasoning_effort(model, "ultra") is None
 
 
 async def test_engines_get_the_layer_on_start_and_on_every_change(harness: Harness) -> None:

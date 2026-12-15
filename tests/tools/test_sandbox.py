@@ -78,6 +78,22 @@ class TestBwrapArgv:
         masks = [i for i, token in enumerate(args) if token == "--tmpfs" and args[i + 1] == str(mira_home.resolve())]
         assert len(masks) == 2 and masks[-1] > workspace_bind
 
+    def test_the_mind_is_never_mounted(self, workspace: Path, tmp_path: Path) -> None:
+        mind = _mira_home() / "mind"
+        skills = tmp_path / "skills"
+        skills.mkdir()
+        spec = SandboxSpec.build(workspace, extra_read_only=[skills, mind])
+        assert spec.extra_read_only == (skills.resolve(),)
+        args = bwrap_argv(spec)
+        assert str(mind.resolve()) not in args
+        assert (str(skills.resolve()), str(skills.resolve())) in _pairs(args, "--ro-bind")
+
+    def test_paths_inside_the_mind_are_refused(self, workspace: Path) -> None:
+        with pytest.raises(ValueError, match="private"):
+            SandboxSpec.build(workspace, read_only_paths=[str(_mira_home() / "mind")])
+        with pytest.raises(ValueError, match="private"):
+            SandboxSpec.build(workspace, read_write_paths=[str(_mira_home() / "mind" / "history.jsonl")])
+
     def test_cwd_outside_workspace_falls_back(self, workspace: Path, tmp_path: Path) -> None:
         args = bwrap_argv(SandboxSpec.build(workspace), tmp_path)
         assert args[args.index("--chdir") + 1] == str(workspace)
@@ -130,6 +146,14 @@ class TestRealSandbox:
         assert "sk-test" not in result.stdout and "tok-test" not in result.stdout
         assert result.stdout.strip().endswith("done")
 
+    def test_mind_is_hidden_even_when_passed_as_an_extra_dir(self, workspace: Path) -> None:
+        mind = _mira_home() / "mind"
+        mind.mkdir(parents=True, exist_ok=True)
+        (mind / "USER.md").write_text("# User\n- Name: Ada")
+        result = _run(SandboxSpec.build(workspace, extra_read_only=[mind]), f"cat {mind}/USER.md")
+        assert result.returncode != 0
+        assert "Ada" not in result.stdout
+
     def test_other_directories_are_invisible(self, workspace: Path, tmp_path: Path) -> None:
         private = tmp_path / "private"
         private.mkdir()
@@ -160,6 +184,31 @@ class TestRealSandbox:
         assert result.returncode == 0, result.stderr
         interfaces = {line.split(":")[0].strip() for line in result.stdout.splitlines()[2:]}
         assert interfaces == {"lo"}
+
+    def test_private_bundle_home_and_media_are_scoped_to_workspace(self, workspace: Path) -> None:
+        from mira_engine.agent.tools.mcp_offline import _spec
+        from mira_engine.config.paths import get_media_dir
+
+        if not sandbox_available(network=False)[0]:
+            pytest.skip("bwrap cannot create a network namespace here")
+        bundle = _mira_home() / "mcp" / "test-bundle"
+        bundle.mkdir(parents=True)
+        attachment = get_media_dir("email") / "synthetic.txt"
+        attachment.write_text("synthetic attachment")
+        other = workspace.parent / "other"
+        other.mkdir()
+        first = _spec(workspace, bundle)
+        second = _spec(other, bundle)
+        env = {"PATH": "/usr/bin:/bin", "TEST_ATTACHMENT": str(attachment)}
+        initialize = _run(first, 'set -eu; test ! -r "$TEST_ATTACHMENT"; '
+                                  'echo first > "$HOME/cache"; touch "$TMPDIR/temporary"', env)
+        assert initialize.returncode == 0, initialize.stderr
+        reuse = _run(first, 'cat "$HOME/cache"', env)
+        assert reuse.returncode == 0 and reuse.stdout == "first\n", reuse.stderr
+        isolated = _run(second, 'set -eu; test ! -e "$HOME/cache"; test ! -e "$TMPDIR/temporary"; '
+                                 'test ! -r "$TEST_ATTACHMENT"; echo second > "$HOME/cache"', env)
+        assert isolated.returncode == 0, isolated.stderr
+        assert _run(first, 'cat "$HOME/cache"', env).stdout == "first\n"
 
     def test_home_persists_between_commands(self, workspace: Path) -> None:
         spec = SandboxSpec.build(workspace)

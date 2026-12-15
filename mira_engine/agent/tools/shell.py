@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,8 +20,18 @@ from mira_engine.agent.tools.bg import (
     cleanup_old_job_dirs,
     spawn_background_job,
 )
-from mira_engine.agent.tools.sandbox import SandboxSpec, bwrap_argv, sandbox_available
+from mira_engine.agent.tools.registry import ToolTimeout
+from mira_engine.agent.tools.sandbox import (
+    BWRAP,
+    PROXY_VARIABLES,
+    SEATBELT,
+    SandboxBackend,
+    SandboxSpec,
+    get_backend,
+    sandbox_available,
+)
 from mira_engine.config.paths import get_media_dir
+from mira_engine.security import egress, outbound, vault
 from mira_engine.security.network import contains_internal_url
 
 if TYPE_CHECKING:
@@ -122,6 +133,67 @@ def _is_python_command(command: str) -> bool:
     return False
 
 _IS_WINDOWS = sys.platform == "win32"
+# The sandbox a private turn's commands use when none is configured.
+_PLATFORM_SANDBOX = SEATBELT if sys.platform == "darwin" else BWRAP
+
+
+# What a command prints when the offline sandbox, not the command itself, made
+# it fail: no network (DNS, connect), or a path it may not read or write.
+_SANDBOX_DENIAL_RE = re.compile(
+    "|".join((
+        r"operation not permitted",
+        r"permission denied",
+        r"read-only file system",
+        r"permissionerror",
+        r"\[errno (?:1|13)\]",
+        r"sandbox",
+        r"deny\(1\)",
+        r"could not resolve host",
+        r"temporary failure in name resolution",
+        r"nodename nor servname",
+        r"name or service not known",
+        r"getaddrinfo",
+        r"failed to resolve",
+        r"network is unreachable",
+        r"no route to host",
+        r"failed to establish a new connection",
+        r"connectionerror",
+    )),
+    re.IGNORECASE,
+)
+_EXIT_CODE_RE = re.compile(r"\nExit code: (-?\d+)")
+# The tail of the failed output shown to the user when asking.
+_DENIAL_EXCERPT = 1500
+# Set while a command the user allowed outside the offline sandbox runs again.
+_outside_sandbox: ContextVar[bool] = ContextVar("mira_exec_outside_sandbox", default=False)
+
+
+def sandbox_denied(result: str) -> bool:
+    """Whether ``result`` (an exec tool result) looks like a failure caused by the sandbox.
+
+    A guess from the output; a wrong guess only costs the user one question.
+    """
+    codes = _EXIT_CODE_RE.findall(result)
+    return bool(codes) and codes[-1] != "0" and _SANDBOX_DENIAL_RE.search(result) is not None
+
+
+def _available(backend: SandboxBackend, network: bool) -> tuple[bool, str]:
+    # bwrap's probe is looked up in this module so it can be replaced in one place.
+    return sandbox_available(network) if backend.name == BWRAP else backend.available(network)
+
+
+def private_sandbox_available(mode: str | None) -> tuple[bool, str]:
+    """Whether a private session's commands can run sandboxed without network.
+
+    ``mode`` is ``tools.exec.sandbox``; without one, private sessions use the
+    platform's sandbox (Seatbelt on macOS, bwrap elsewhere).
+    """
+    backend = get_backend(mode or _PLATFORM_SANDBOX)
+    if backend is None:
+        return False, f"unknown sandbox backend {mode!r}"
+    return _available(backend, False)
+
+
 _SENSITIVE_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "COOKIE")
 
 # Runtime-relevant variables we transparently forward to subprocesses.
@@ -192,7 +264,7 @@ class ExecTool(Tool):
 
     def __init__(
         self,
-        timeout: int = 60,
+        timeout: int = 120,
         working_dir: str | None = None,
         deny_patterns: list[str] | None = None,
         allow_patterns: list[str] | None = None,
@@ -205,6 +277,7 @@ class ExecTool(Tool):
         sandbox_network: str = "full",
         sandbox_read_only_paths: list[str] | None = None,
         sandbox_extra_dirs: list[Path] | None = None,
+        sandbox_ask_outside: bool = True,
     ):
         self.timeout = timeout
         self.working_dir = working_dir
@@ -260,6 +333,7 @@ class ExecTool(Tool):
         self.restrict_to_workspace = restrict_to_workspace
         self.path_append = path_append
         self.sandbox = sandbox
+        self.sandbox_ask_outside = sandbox_ask_outside
         self.sandbox_network = sandbox_network
         self.sandbox_read_only_paths = list(sandbox_read_only_paths or [])
         # Directories commands may read besides the workspace (skills).
@@ -351,43 +425,166 @@ class ExecTool(Tool):
 
     def _working_dir_error(self, working_dir: str | None) -> str | None:
         """A model-supplied working_dir must stay in the workspace when access is restricted."""
-        if not working_dir or not (self.restrict_to_workspace or self.sandbox == "bwrap"):
+        offline = self._offline_for_turn()
+        if not working_dir or not (self.restrict_to_workspace or get_backend(self.sandbox) or offline):
             return None
         try:
             requested = Path(working_dir).expanduser()
             if not requested.is_absolute():
                 requested = Path(self._default_cwd()) / requested
             requested = requested.resolve()
-            workspace = Path(self._workspace()).resolve()
+            workspace = Path(self._private_root() if offline else self._workspace()).resolve()
         except (OSError, RuntimeError):
             return "Error: invalid working_dir"
         if requested == workspace or workspace in requested.parents:
             return None
         return "Error: Command blocked by safety guard (working_dir outside the workspace)"
 
-    def _sandbox_spec(self) -> SandboxSpec:
+    def _offline_for_turn(self) -> bool:
+        """A private session's commands run sandboxed with no network when they can.
+
+        That holds even when no sandbox is configured (bwrap on Linux, Seatbelt
+        on macOS): being private is the user's request that nothing leaves the
+        machine unseen.
+        """
+        if not outbound.get_turn().sensitive or _IS_WINDOWS or _outside_sandbox.get():
+            return False
+        backend = self._backend(offline=True)
+        return backend is not None and _available(backend, False)[0]
+
+    def outbound_request(self, params: dict[str, Any]) -> outbound.OutboundRequest | None:
+        if self._offline_for_turn():
+            return None
+        if params.get("background") and outbound.get_turn().sensitive:
+            return None  # execute() refuses it without the offline sandbox: do not ask first
+        if get_backend(self.sandbox) and self._sandbox_network_off():
+            return None
+        return outbound.OutboundRequest(tool=self.name, kind="network", target="shell command",
+                                        summary=str(params.get("command", "")))
+
+    def _sandbox_network_off(self) -> bool:
+        from mira_engine.security.host_policy import load_host_policy
+
+        return self.sandbox_network == "none" or load_host_policy().network_disabled
+
+    def _network_mode(self, offline: bool = False) -> str:
+        """``full``, ``none`` or ``proxy`` (only allowlisted hosts, through security/egress.py)."""
         from mira_engine.security.host_policy import load_host_policy
 
         policy = load_host_policy()
-        return SandboxSpec.build(
-            self._workspace(),
-            network="none" if policy.network_disabled else self.sandbox_network,
+        if offline or policy.network_disabled:
+            return "none"
+        if policy.network_proxy and self.sandbox_network == "full":
+            return "proxy"
+        return self.sandbox_network
+
+    def _sandbox_spec(self, *, offline: bool = False) -> SandboxSpec:
+        from mira_engine.security.host_policy import load_host_policy
+
+        policy = load_host_policy()
+        spec = SandboxSpec.build(
+            self._private_root() if offline else self._workspace(),
+            network=self._network_mode(offline),
             read_only_paths=[*self.sandbox_read_only_paths, *policy.read_only_paths],
-            read_write_paths=list(policy.read_write_paths),
+            # A private session writes only to its own folder.
+            read_write_paths=[] if offline else list(policy.read_write_paths),
             extra_read_only=self._runtime_extra_dirs.get() or self.sandbox_extra_dirs,
         )
+        if not offline:
+            return spec
+        protect = outbound.engine_state_in(spec.workspace)
+        for path in protect:
+            # Mounted read-only, so they must exist: a command must not create them.
+            if path.suffix:
+                path.touch(exist_ok=True)
+            else:
+                path.mkdir(exist_ok=True)
+        return replace(spec, private=True, protect=protect)
 
-    def _sandbox_error(self, spec: SandboxSpec) -> str | None:
+    def _private_root(self) -> str:
+        return outbound.get_turn().write_root or self._workspace()
+
+    def _backend(self, offline: bool = False) -> SandboxBackend | None:
+        """The configured sandbox; a private turn without one uses the platform's."""
+        if _outside_sandbox.get():
+            return None  # the user allowed this command outside the sandbox
+        return get_backend(self.sandbox or (_PLATFORM_SANDBOX if offline else ""))
+
+    def _sandbox_error(self, backend: SandboxBackend, spec: SandboxSpec) -> str | None:
         if _IS_WINDOWS:
-            return "Error: the bwrap sandbox is required (tools.exec.sandbox) but is not available on Windows"
-        ok, reason = sandbox_available(spec.network)
+            return f"Error: the {backend.name} sandbox is required (tools.exec.sandbox) but is not available on Windows"
+        ok, reason = _available(backend, spec.network)
         if ok:
             return None
-        return (f"Error: shell commands must run in the bwrap sandbox (tools.exec.sandbox), "
-                f"but it is unavailable on this host: {reason}. Ask an administrator to install "
-                "bubblewrap and allow unprivileged user namespaces.")
+        hint = (" Ask an administrator to install bubblewrap and allow unprivileged user namespaces."
+                if backend.name == BWRAP else "")
+        return (f"Error: shell commands must run in the {backend.name} sandbox (tools.exec.sandbox), "
+                f"but it is unavailable on this host: {reason}.{hint}")
 
     async def execute(self, command: str, working_dir: str | None = None, **kwargs: Any) -> str:
+        may_leave = self._may_leave_sandbox(bool(kwargs.get("background")))
+        tokens: list[str] = []
+        try:
+            result = await self._execute(command, working_dir, tokens, **kwargs)
+        finally:
+            # A background job keeps its proxy token while it runs.
+            denied = [] if kwargs.get("background") else [h for t in tokens for h in egress.proxy().close(t)]
+        note = egress.denied_note(list(dict.fromkeys(denied)))
+        if isinstance(result, ToolTimeout):
+            return ToolTimeout(result + note)
+        result += note
+        if may_leave and sandbox_denied(result):
+            return await self._offer_outside_sandbox(command, working_dir, result, **kwargs)
+        return result
+
+    def _may_leave_sandbox(self, background: bool) -> bool:
+        """Whether the user may be asked to run a foreground command the sandbox stopped outside it.
+
+        That holds for a private turn's offline sandbox and for a sandbox the
+        user turned on (unless ``sandboxAskOutside`` is off); a sandbox the host
+        policy requires is never left.
+        """
+        from mira_engine.security.host_policy import HostPolicyError, load_host_policy
+
+        if background or _IS_WINDOWS or _outside_sandbox.get():
+            return False
+        try:
+            if load_host_policy().sandbox:
+                return False
+        except HostPolicyError:
+            return False
+        if self.sandbox:
+            return self.sandbox_ask_outside and get_backend(self.sandbox) is not None
+        return self._offline_for_turn()
+
+    async def _offer_outside_sandbox(self, command: str, working_dir: str | None, result: str,
+                                     **kwargs: Any) -> str:
+        """Ask the user whether a command the sandbox stopped may run outside it.
+
+        Only an attended turn in the Mira window asks; unattended, strict-mode
+        and other channels' turns are refused without asking (outbound.decide).
+        Every answer is recorded in the send log.
+        """
+        excerpt = result[-_DENIAL_EXCERPT:]
+        req = outbound.OutboundRequest(
+            tool=self.name, kind="unsandboxed", target="outside the sandbox",
+            summary=f"{command}\n\n--- {'…' if len(result) > len(excerpt) else ''}output in the sandbox ---\n{excerpt}")
+        decision = await outbound.request(req, confirmed="confirmed by the user: run outside the sandbox")
+        if decision.action != "allow":
+            return (f"{result}\n\nNOTE: commands here run in a sandbox, which "
+                    f"looks like the reason this command failed. Running it outside the sandbox was not "
+                    f"allowed ({decision.reason}). Do not try to work around the sandbox; tell the user "
+                    "what failed and why.")
+        token = _outside_sandbox.set(True)
+        try:
+            rerun = await self.execute(command, working_dir, **kwargs)
+        finally:
+            _outside_sandbox.reset(token)
+        return (f"{rerun}\n\nNOTE: the user allowed this command to run outside the sandbox; it ran "
+                "with network access and access to all files.")
+
+    async def _execute(self, command: str, working_dir: str | None, egress_tokens: list[str],
+                       **kwargs: Any) -> str:
         if error := self._working_dir_error(working_dir):
             return error
         if working_dir and not Path(working_dir).expanduser().is_absolute():
@@ -404,6 +601,10 @@ class ExecTool(Tool):
         if guard_error:
             return guard_error
 
+        if background and outbound.get_turn().sensitive and not self._offline_for_turn():
+            # One approval would leave a networked job running after the turn.
+            return ("Error: a private session can only run background commands in the offline "
+                    "sandbox, which is not available here. Run it in the foreground instead.")
         if background:
             if not self.enable_background:
                 return (
@@ -413,18 +614,26 @@ class ExecTool(Tool):
                 )
 
         sandbox_spec: SandboxSpec | None = None
-        if self.sandbox == "bwrap":
+        offline = self._offline_for_turn()
+        backend = self._backend(offline)
+        if backend is not None:
             try:
-                sandbox_spec = self._sandbox_spec()
+                sandbox_spec = self._sandbox_spec(offline=offline)
             except Exception as exc:  # noqa: BLE001 - e.g. an invalid host policy
                 return f"Error: cannot prepare the sandbox: {exc}"
-            if error := self._sandbox_error(sandbox_spec):
+            if error := self._sandbox_error(backend, sandbox_spec):
                 return error
-        elif self.sandbox:
+            if self._network_mode(offline) == "proxy":
+                endpoint = await egress.proxy().open(outbound.get_turn())
+                egress_tokens.append(endpoint.token)
+                sandbox_spec = replace(sandbox_spec, proxy=endpoint)
+        elif self.sandbox and get_backend(self.sandbox) is None:
             return f"Error: unknown sandbox backend {self.sandbox!r} (tools.exec.sandbox)"
 
         # A chat's default folder shares the workspace venv instead of getting its own.
-        venv = await self._maybe_bootstrap_venv(command, working_dir or self._workspace(), sandbox_spec)
+        # Offline, a new venv could not install anything, so only an existing one is used.
+        venv = await self._maybe_bootstrap_venv(command, working_dir or self._workspace(), sandbox_spec,
+                                                bootstrap=not offline, backend=backend)
         env = self._build_env()
         if venv is not None:
             self._apply_venv_to_env(env, venv)
@@ -439,9 +648,13 @@ class ExecTool(Tool):
                 spawn_command = f'export PATH="$PATH:{self.path_append}" && {spawn_command}'
 
         argv: list[str] | None = None
-        if sandbox_spec is not None:
+        if backend is not None and sandbox_spec is not None:
             # The whole shell runs inside; no login profile, only the curated env.
-            argv = [*bwrap_argv(sandbox_spec, cwd), "bash", "-c", spawn_command]
+            try:
+                prefix, env = backend.argv(sandbox_spec, cwd, env)
+            except ValueError as exc:
+                return f"Error: cannot prepare the sandbox: {exc}"
+            argv = [*prefix, "bash", "-c", spawn_command]
             cwd = str(sandbox_spec.workspace)
 
         if background:
@@ -451,21 +664,8 @@ class ExecTool(Tool):
                 cwd=cwd,
                 env=env,
                 description=kwargs.get("description"),
+                egress_tokens=egress_tokens,
             )
-
-        create_shell = getattr(asyncio, "create_subprocess_shell", None)
-        if create_shell is not None and argv is None:
-            try:
-                await create_shell(
-                    "true" if not _IS_WINDOWS else "ver",
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=cwd,
-                    env=env,
-                )
-            except Exception as e:
-                return f"Error executing command: {str(e)}"
 
         try:
             if argv is not None:
@@ -488,7 +688,7 @@ class ExecTool(Tool):
                 )
             except asyncio.TimeoutError:
                 await self._terminate_process_tree(process)
-                return f"Error: Command timed out after {timeout} seconds"
+                return ToolTimeout(f"Error: Command timed out after {timeout} seconds")
             except asyncio.CancelledError:
                 # Cancelling the agent task must not leave its shell or any
                 # scientific worker processes running after the UI says stop.
@@ -542,6 +742,7 @@ class ExecTool(Tool):
         env: dict[str, str],
         description: str | None,
         argv: list[str] | None = None,
+        egress_tokens: list[str] | None = None,
     ) -> str:
         """Spawn a detached subprocess and register it with the bg registry.
 
@@ -553,6 +754,7 @@ class ExecTool(Tool):
         assert self.background_registry is not None  # guarded by enable_background
         jobs_root = Path(cwd) / ".mira" / "jobs"
         cleanup_old_job_dirs(jobs_root)
+        transferred = list(egress_tokens or [])
         try:
             job = await spawn_background_job(
                 registry=self.background_registry,
@@ -564,9 +766,16 @@ class ExecTool(Tool):
                 job_dir_root=jobs_root,
                 owner_session_id=self._runtime_session_id.get(),
                 owner_turn_id=self._runtime_turn_id.get(),
+                egress_tokens=transferred,
             )
         except Exception as e:
+            for tok in transferred:
+                egress.proxy().close(tok)
+            if egress_tokens is not None:
+                egress_tokens.clear()
             return f"Error launching background job: {e}"
+        if egress_tokens is not None:
+            egress_tokens.clear()
         return (
             f"Started background job {job.job_id} (pid={job.pid}).\n"
             f"Logs: {job.log_dir}\n"
@@ -575,7 +784,8 @@ class ExecTool(Tool):
         )
 
     async def _maybe_bootstrap_venv(
-        self, command: str, cwd: str, sandbox_spec: SandboxSpec | None = None
+        self, command: str, cwd: str, sandbox_spec: SandboxSpec | None = None, *, bootstrap: bool = True,
+        backend: SandboxBackend | None = None,
     ) -> Path | None:
         """Lazily provision a project-local venv before running ``command``.
 
@@ -594,11 +804,12 @@ class ExecTool(Tool):
             return None
 
         async with self._venv_cache_lock:
-            if cwd in self._venv_cache:
-                return self._venv_cache[cwd]
+            if cwd in self._venv_cache or not bootstrap:
+                return self._venv_cache.get(cwd)
 
             try:
-                venv = await asyncio.to_thread(self._bootstrap_venv_sync, cwd, runtime, sandbox_spec)
+                sandbox = () if sandbox_spec is None else (sandbox_spec, backend)
+                venv = await asyncio.to_thread(self._bootstrap_venv_sync, cwd, runtime, *sandbox)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Failed to bootstrap project venv at %s: %s; "
@@ -615,7 +826,8 @@ class ExecTool(Tool):
 
     @staticmethod
     def _bootstrap_venv_sync(
-        cwd: str, runtime: "PythonRuntimeConfig", sandbox_spec: SandboxSpec | None = None
+        cwd: str, runtime: "PythonRuntimeConfig", sandbox_spec: SandboxSpec | None = None,
+        backend: SandboxBackend | None = None,
     ) -> Path | None:
         """Synchronous bridge to :func:`ensure_project_venv`.
 
@@ -628,14 +840,18 @@ class ExecTool(Tool):
         wrap = None
         if sandbox_spec is not None:
             spec = sandbox_spec
+            sandbox = backend or get_backend(BWRAP)
+            assert sandbox is not None
 
             def wrap(args: list[str]) -> list[str]:
                 # uv sync runs build backends from the project and its
                 # dependencies, so it is sandboxed like any other command.
                 uv_binary = Path(args[0])
                 extra = spec.extra_read_only + ((uv_binary,) if uv_binary.is_absolute() else ())
-                return [*bwrap_argv(SandboxSpec(spec.workspace, spec.network, spec.read_only,
-                                                spec.read_write, extra), cwd), *args]
+                prefix, env = sandbox.argv(replace(spec, extra_read_only=extra), cwd, {})
+                # Downloads go through the egress proxy when the sandbox has one.
+                proxy = [f"{key}={env[key]}" for key in PROXY_VARIABLES if env and key in env]
+                return [*prefix, *(["/usr/bin/env", *proxy] if proxy else []), *args]
 
         return ensure_project_venv(cwd, runtime, wrap=wrap)
 
@@ -802,6 +1018,11 @@ class ExecTool(Tool):
 
         if contains_internal_url(cmd):
             return "Error: Command blocked by safety guard (internal/private URL detected)"
+
+        # Best effort where no sandbox hides the vault: naming it is refused.
+        if vault.is_vault(cwd) or any(vault.is_vault(raw.strip()) for raw in self._extract_absolute_paths(cmd)):
+            return ("Error: Command blocked: it uses a vault folder. Shell commands cannot touch the "
+                    "vault; use the vault tool (copy a file into a private chat to work on it).")
 
         if self.restrict_to_workspace:
             if re.search(r"(?:^|\s)\.\.(?:$|\s|/|\\)", cmd) or "..\\" in cmd or "../" in cmd:

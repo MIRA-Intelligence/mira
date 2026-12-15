@@ -6,6 +6,7 @@ import os
 import secrets
 import string
 from collections.abc import Awaitable, Callable
+from functools import cached_property
 from typing import Any
 
 import json_repair
@@ -13,9 +14,10 @@ import litellm
 from litellm import acompletion
 from loguru import logger
 
+from mira_engine.providers.anthropic_provider import AnthropicProvider
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
-from mira_engine.providers.usage import extract_usage
 from mira_engine.providers.registry import find_by_model, find_gateway, model_overrides_for
+from mira_engine.providers.usage import extract_usage
 
 # Standard chat-completion message keys.
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"})
@@ -51,30 +53,40 @@ class LiteLLMProvider(LLMProvider):
         default_model: str = "anthropic/claude-opus-4-5",
         extra_headers: dict[str, str] | None = None,
         provider_name: str | None = None,
+        proxy: str | None = None,
     ):
         super().__init__(api_key, api_base)
         self.default_model = default_model
         self.extra_headers = extra_headers or {}
+        self._provider_name = provider_name
+        self._proxy = proxy
 
         # Detect gateway / local deployment.
         # provider_name (from config key) is the primary signal;
         # api_key / api_base are fallback for auto-detection.
         self._gateway = find_gateway(provider_name, api_key, api_base)
 
-        # Configure environment variables
+        # Configure environment variables (non-destructive; per-request api_key & api_base
+        # are passed directly in _build_request_kwargs to prevent cross-provider pollution).
         if api_key:
             self._setup_env(api_key, api_base, default_model)
-
-        if api_base:
-            litellm.api_base = api_base
 
         # Disable LiteLLM logging noise
         litellm.suppress_debug_info = True
         # Drop unsupported parameters for providers (e.g., gpt-5 rejects some params)
         litellm.drop_params = True
 
+    @cached_property
+    def _anthropic(self) -> AnthropicProvider:
+        # LiteLLM drops or remaps effort using its bundled model table. For an
+        # explicit Anthropic effort, send the Messages API parameter verbatim.
+        return AnthropicProvider(
+            api_key=self.api_key, api_base=self.api_base, default_model=self.default_model,
+            extra_headers=self.extra_headers, proxy=self._proxy,
+        )
+
     def _setup_env(self, api_key: str, api_base: str | None, model: str) -> None:
-        """Set environment variables based on detected provider."""
+        """Set fallback environment variables without clobbering existing keys."""
         spec = self._gateway or find_by_model(model)
         if not spec:
             return
@@ -82,11 +94,7 @@ class LiteLLMProvider(LLMProvider):
             # OAuth/provider-only specs (for example: openai_codex)
             return
 
-        # Gateway/local overrides existing env; standard provider doesn't
-        if self._gateway:
-            os.environ[spec.env_key] = api_key
-        else:
-            os.environ.setdefault(spec.env_key, api_key)
+        os.environ.setdefault(spec.env_key, api_key)
 
         # Resolve env_extras placeholders:
         #   {api_key}  → user's API key
@@ -318,6 +326,25 @@ class LiteLLMProvider(LLMProvider):
 
         return kwargs
 
+    @classmethod
+    def _error_response(cls, exc: Exception) -> LLMResponse:
+        status_code = getattr(exc, "status_code", None)
+        response = getattr(exc, "response", None)
+        if status_code is None and response is not None:
+            status_code = getattr(response, "status_code", None)
+        headers = getattr(response, "headers", None) if response is not None else None
+        msg = f"Error calling LLM: {str(exc)}"
+        retry_after = cls._extract_retry_after_from_headers(headers)
+        if retry_after is None:
+            retry_after = cls._extract_retry_after(msg)
+        return LLMResponse(
+            content=msg,
+            finish_reason="error",
+            error_status_code=status_code if isinstance(status_code, int) else None,
+            error_retry_after_s=retry_after,
+            retry_after=retry_after,
+        )
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -341,18 +368,17 @@ class LiteLLMProvider(LLMProvider):
         Returns:
             LLMResponse with content and/or tool calls.
         """
+        if self._provider_name == "anthropic" and reasoning_effort:
+            return await self._anthropic.chat(messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice)
         kwargs = self._build_request_kwargs(
             messages, tools, tool_choice, model, max_tokens, temperature, reasoning_effort,
         )
         try:
+            self._record_send(kwargs)
             response = await acompletion(**kwargs)
             return self._parse_response(response)
         except Exception as e:
-            # Return error as content for graceful handling
-            return LLMResponse(
-                content=f"Error calling LLM: {str(e)}",
-                finish_reason="error",
-            )
+            return self._error_response(e)
 
     async def chat_stream(
         self,
@@ -372,6 +398,10 @@ class LiteLLMProvider(LLMProvider):
         reasoning fields behave the same on both paths. If the stream cannot be
         opened, the blocking ``chat()`` request is used instead.
         """
+        if self._provider_name == "anthropic" and reasoning_effort:
+            return await self._anthropic.chat_stream(
+                messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice, on_content_delta,
+            )
         kwargs = self._build_request_kwargs(
             messages, tools, tool_choice, model, max_tokens, temperature, reasoning_effort,
         )
@@ -381,6 +411,7 @@ class LiteLLMProvider(LLMProvider):
         idle_timeout = _stream_idle_timeout_seconds()
         chunks: list[Any] = []
         try:
+            self._record_send(kwargs)
             stream = await acompletion(**kwargs)
             stream_iter = stream.__aiter__()
             while True:
@@ -407,7 +438,7 @@ class LiteLLMProvider(LLMProvider):
                     messages, tools=tools, tool_choice=tool_choice, model=model,
                     max_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort,
                 )
-            return LLMResponse(content=f"Error calling LLM: {str(e)}", finish_reason="error")
+            return self._error_response(e)
         if not chunks:
             return LLMResponse(content="Error calling LLM: empty stream", finish_reason="error")
         try:

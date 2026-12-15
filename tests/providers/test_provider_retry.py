@@ -575,3 +575,35 @@ async def test_chat_stream_with_retry_does_not_reset_when_nothing_streamed(monke
     )
     assert response.content == "ok"
     assert resets == []
+
+
+@pytest.mark.asyncio
+async def test_chat_with_retry_never_retries_client_errors(monkeypatch) -> None:
+    # A 402 whose text mentions "500" or "connection" is still final.
+    provider = ScriptedProvider([
+        LLMResponse(
+            content="Error: not enough credits (balance 500 units); connection kept",
+            finish_reason="error",
+            error_status_code=402,
+            error_type="insufficient_quota",
+            error_code="mira_insufficient_credits",
+        ),
+    ])
+    delays: list[int] = []
+
+    async def _fake_sleep(delay: int) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("mira_engine.providers.base.asyncio.sleep", _fake_sleep)
+
+    response = await provider.chat_with_retry(messages=[{"role": "user", "content": "hello"}])
+
+    assert response.error_status_code == 402
+    assert provider.calls == 1
+    assert delays == []
+    assert LLMProvider._is_transient_response(LLMResponse(content="503", finish_reason="error",
+                                                          error_status_code=403)) is False
+    assert LLMProvider._is_transient_response(LLMResponse(content="x", finish_reason="error",
+                                                          error_status_code=408)) is True
+    assert LLMProvider._is_transient_response(LLMResponse(content="x", finish_reason="error",
+                                                          error_status_code=429)) is True

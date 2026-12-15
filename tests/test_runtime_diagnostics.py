@@ -58,7 +58,7 @@ async def test_concurrent_turns_do_not_mix_correlation_ids(runtime):
     await asyncio.gather(turn("req-A"), turn("req-B"))
     assert {(event["request_id"],event["run_id"]) for event in rows(runtime)
             if event["event"] == "turn.probe"} == {("req-A", "req-A"), ("req-B", "req-B")}
-    assert diagnostics._context.get() == {}
+    assert not diagnostics._context.get()
 
 
 def test_rotation_is_bounded_and_each_retained_line_is_json(tmp_path):

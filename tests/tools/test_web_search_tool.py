@@ -234,3 +234,48 @@ async def test_duckduckgo_timeout_returns_error(monkeypatch):
     assert "Error" in result
 
 
+@pytest.mark.asyncio
+async def test_duckduckgo_passes_proxy_and_timeout(monkeypatch):
+    captured = {}
+
+    class MockDDGS:
+        def __init__(self, **kw):
+            captured.update(kw)
+
+        def text(self, query, max_results=5):
+            return [{"title": "Proxied", "href": "https://ddg.example", "body": "ok"}]
+
+    _install_mock_ddgs(monkeypatch, MockDDGS)
+    tool = WebSearchTool(config=WebSearchConfig(provider="duckduckgo", timeout=15), proxy="http://127.0.0.1:7890")
+    result = await tool.execute(query="hello")
+    assert "Proxied" in result
+    assert captured["proxy"] == "http://127.0.0.1:7890"
+    assert captured["timeout"] == 15
+
+
+def test_base_loop_and_subagent_default_to_keyless_duckduckgo_web_search(tmp_path):
+    from mira_engine.agent.base_loop import BaseAgentLoop
+    from mira_engine.bus.queue import MessageBus
+    from mira_engine.providers.base import LLMProvider, LLMResponse
+
+    class _DummyProvider(LLMProvider):
+        def get_default_model(self) -> str:
+            return "dummy"
+
+        async def chat(self, *args, **kwargs):
+            return LLMResponse(content="ok")
+
+    loop = BaseAgentLoop(bus=MessageBus(), provider=_DummyProvider(), workspace=tmp_path)
+    main_tool = loop.tools.get("web_search")
+    assert isinstance(main_tool, WebSearchTool)
+    assert main_tool.config.provider == "duckduckgo"
+    assert main_tool._strict_brave_no_key is False
+
+    sub_tools = loop.subagents._build_tools(tmp_path, role="student")
+    sub_tool = sub_tools.get("web_search")
+    assert isinstance(sub_tool, WebSearchTool)
+    assert sub_tool.config.provider == "duckduckgo"
+    assert sub_tool._strict_brave_no_key is False
+
+
+

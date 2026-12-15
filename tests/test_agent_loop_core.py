@@ -58,6 +58,40 @@ class _EchoTool(Tool):
         return f"value={value}"
 
 
+class _CountingEchoTool(_EchoTool):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def execute(self, value: int, **kwargs: Any) -> str:
+        self.calls += 1
+        return f"value={value}"
+
+
+class _CounterTool(Tool):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "counter"
+
+    @property
+    def description(self) -> str:
+        return "return a changing value"
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {"value": {"type": "integer"}},
+            "required": ["value"],
+        }
+
+    async def execute(self, value: int, **kwargs: Any) -> str:
+        self.calls += 1
+        return f"value={value} call={self.calls}"
+
+
 class _SlowEchoTool(_EchoTool):
     @property
     def name(self) -> str:
@@ -66,6 +100,31 @@ class _SlowEchoTool(_EchoTool):
     async def execute(self, value: int, **kwargs: Any) -> str:
         await asyncio.sleep(0.05)
         return f"value={value}"
+
+
+class _CountingAskUserTool(Tool):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "ask_user"
+
+    @property
+    def description(self) -> str:
+        return "ask one question"
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {"questions": {"type": "array"}},
+            "required": ["questions"],
+        }
+
+    async def execute(self, questions: list[dict[str, Any]], **kwargs: Any) -> str:
+        self.calls += 1
+        return f"answered {questions[0]['question']}"
 
 
 class _RuntimeStub:
@@ -88,6 +147,7 @@ class _RuntimeStub:
 
     async def chat(self, route: RoutedModel, **kwargs: Any):
         self.chat_calls += 1
+        self.last_chat_messages = list(kwargs.get("messages", []))
         if self._responses:
             response = self._responses.pop(0)
         else:
@@ -126,6 +186,10 @@ def _make_loop(tmp_path: Path) -> BaseAgentLoop:
     loop.provider_factory = lambda _model: None
     loop._project_sessions = {}
     loop._TOOL_RESULT_MAX_CHARS = 20
+    loop._mcp_servers = {}
+    loop._mcp_holder = None
+    loop._mcp_connected = False
+    loop._mcp_connecting = False
     return loop
 
 
@@ -389,6 +453,207 @@ async def test_run_agent_loop_tool_call_and_finish(tmp_path: Path) -> None:
     assert any(m.get("role") == "tool" for m in messages)
 
 
+async def test_run_agent_loop_stops_after_repeated_identical_tool_results(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    echo = _CountingEchoTool()
+    loop.tools.register(echo)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(10)
+    ]
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "loop"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert "已停止本回合" in final
+    assert tools_used == ["echo", "echo", "echo", "echo"]
+    assert echo.calls == 2
+    assert _turn_stop_reason.get() == "stopped"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 4
+    assert "Tool loop guard" in tool_messages[-1]["content"]
+
+
+async def test_run_agent_loop_warns_on_second_identical_tool_result(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(2)
+    ]
+    responses.append(LLMResponse(content="final answer"))
+
+    runtime = _RuntimeStub(responses)
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "repeat twice"}],
+        model_runtime=runtime,
+    )
+
+    assert final == "final answer"
+    assert tools_used == ["echo", "echo"]
+    assert _turn_stop_reason.get() == "completed"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert [m["content"] for m in tool_messages] == ["value=1", "value=1"]
+    assert "Duplicate call warning" not in str(messages)
+    assert runtime.last_chat_messages[-1]["role"] == "user"
+    assert "Duplicate call warning" in runtime.last_chat_messages[-1]["content"]
+
+
+async def test_run_agent_loop_blocks_third_identical_call_before_execution(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    echo = _CountingEchoTool()
+    loop.tools.register(echo)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(3)
+    ]
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "repeat three times"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert echo.calls == 2
+    assert tools_used == ["echo", "echo", "echo"]
+    assert _turn_stop_reason.get() == "completed"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 3
+    assert "Duplicate tool call blocked" in tool_messages[-1]["content"]
+
+
+async def test_run_agent_loop_resets_after_a_different_call(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    echo = _CountingEchoTool()
+    loop.tools.register(echo)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"same-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(3)
+    ]
+    responses.append(
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id="different", name="echo", arguments={"value": 2})],
+        )
+    )
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "change strategy"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert echo.calls == 3
+    assert tools_used == ["echo", "echo", "echo", "echo"]
+    assert _turn_stop_reason.get() == "completed"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 4
+    assert "Duplicate tool call blocked" in tool_messages[2]["content"]
+    assert tool_messages[3]["content"].startswith("value=2")
+
+
+async def test_run_agent_loop_allows_repeated_calls_with_changing_results(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    loop.tools.register(_CounterTool())
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="counter", arguments={"value": 1})],
+        )
+        for index in range(5)
+    ]
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, _ = await loop._run_agent_loop(
+        [{"role": "user", "content": "poll"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert tools_used == ["counter"] * 5
+    assert _turn_stop_reason.get() == "completed"
+
+
+async def test_run_agent_loop_blocks_a_second_interactive_tool_in_one_batch(
+    tmp_path: Path,
+) -> None:
+    loop = _make_loop(tmp_path)
+    ask_user = _CountingAskUserTool()
+    loop.tools.register(ask_user)
+    runtime = _RuntimeStub(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="call-1",
+                        name="ask_user",
+                        arguments={"questions": [{"question": "First?"}]},
+                    ),
+                    ToolCallRequest(
+                        id="call-2",
+                        name="ask_user",
+                        arguments={"questions": [{"question": "Second?"}]},
+                    ),
+                ],
+            ),
+            LLMResponse(content="final answer"),
+        ]
+    )
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "hi"}],
+        model_runtime=runtime,
+    )
+
+    assert final == "final answer"
+    assert tools_used == ["ask_user", "ask_user"]
+    assert ask_user.calls == 1
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert tool_messages[0]["content"] == "answered First?"
+    assert "Only one interactive tool call is allowed per assistant turn" in tool_messages[1]["content"]
+
+
 async def test_run_agent_loop_streams_when_routed_runtime_is_active(tmp_path: Path) -> None:
     loop = _make_loop(tmp_path)
     runtime = _RuntimeStub([LLMResponse(content="Hello world")], stream_deltas=["Hel", "lo", " world"])
@@ -474,7 +739,7 @@ async def test_run_agent_loop_error_and_max_iterations(tmp_path: Path) -> None:
         [{"role": "user", "content": "go"}],
         model_runtime=runtime_max,
     )
-    assert "limit of 1 tool calls" in final2
+    assert "limit of 1 iteration." in final2
     # The transcript ends on the notice, not on a bare tool result.
     assert messages2[-1] == {"role": "assistant", "content": final2}
 
@@ -508,7 +773,7 @@ async def test_run_agent_loop_reports_whether_final_text_was_streamed(tmp_path: 
         on_stream=_noop,
         on_stream_end=_noop,
     )
-    assert "limit of 1 tool calls" in final2
+    assert "limit of 1 iteration." in final2
     assert _final_content_streamed.get() is False
 
 
@@ -727,6 +992,8 @@ def test_real_loop_initialization_registers_default_tools(tmp_path: Path) -> Non
         "message",
         "spawn",
     }.issubset(names)
+    assert {"ask_user", "present_mcp_form"}.issubset(names)
+    assert "open_segmentation_wizard" not in names
 
 
 async def test_connect_and_close_mcp_paths(monkeypatch, tmp_path: Path) -> None:
@@ -734,7 +1001,7 @@ async def test_connect_and_close_mcp_paths(monkeypatch, tmp_path: Path) -> None:
     loop._mcp_servers = {"s": {"type": "stdio", "command": "echo"}}
     called = {"count": 0}
 
-    async def _ok_connect(servers, tools, stack):
+    async def _ok_connect(servers, tools, stack, *, send_callback):
         called["count"] += 1
 
     monkeypatch.setattr("mira_engine.agent.tools.mcp.connect_mcp_servers", _ok_connect)
@@ -744,7 +1011,8 @@ async def test_connect_and_close_mcp_paths(monkeypatch, tmp_path: Path) -> None:
     assert called["count"] == 1
 
     await loop.close_mcp()
-    assert loop._mcp_stack is None
+    assert loop._mcp_holder is None
+    assert loop._mcp_connected is False
 
     loop2 = _make_real_loop(tmp_path)
     loop2._mcp_servers = {"s": {"type": "stdio", "command": "echo"}}
@@ -817,9 +1085,11 @@ async def test_skill_load_prompt_dedup_and_new_turn(monkeypatch, tmp_path: Path)
     path.write_text("# Follow these instructions")
     loop = _make_real_loop(tmp_path)
     events = []
+    runs = []
 
     async def fake_run(messages, audit_hook=None, **kwargs):
-        assert "Follow these instructions" in messages[0]["content"]
+        runs.append(messages)
+        assert "Follow these instructions" not in messages[0]["content"]
         await audit_hook(skill_loaded("manual-demo", "read_file"))
         await audit_hook(skill_loaded("manual-demo", "read_file"))
         return "done", [], messages + [{"role": "assistant", "content": "done"}]
@@ -833,9 +1103,12 @@ async def test_skill_load_prompt_dedup_and_new_turn(monkeypatch, tmp_path: Path)
     await loop._process_message(message, audit_hook=audit)
     await loop._process_message(message, audit_hook=audit)
     loaded = [event for event in events if event.get("loaded") and event["skill_name"] == "manual-demo"]
-    assert len(loaded) == 2
-    assert all(event["source"] == "manual" for event in loaded)
+    # Turn 1 loads the selection through a synthetic skill call; turn 2 finds it in history.
+    assert [event["source"] for event in loaded] == ["manual", "read_file"]
     assert loaded[0]["event_id"] != loaded[1]["event_id"]
+    for messages in runs:
+        bodies = [m for m in messages if m["role"] == "tool" and "Follow these instructions" in m["content"]]
+        assert len(bodies) == 1 and bodies[0]["name"] == "skill"
 
 
 async def test_actual_skill_read_emits_only_after_success(tmp_path: Path) -> None:
@@ -864,14 +1137,14 @@ async def test_actual_skill_read_emits_only_after_success(tmp_path: Path) -> Non
     assert events[1]["loaded"] is True
 
 
-async def test_process_message_injects_active_skills_into_context(monkeypatch, tmp_path: Path) -> None:
+async def test_process_message_hints_relevant_skills_in_context(monkeypatch, tmp_path: Path) -> None:
     loop = _make_real_loop(tmp_path)
     captured: dict[str, Any] = {}
 
     original_build_messages = loop.context.build_messages
 
     def _capture_build_messages(*args, **kwargs):
-        captured["skill_names"] = kwargs.get("skill_names")
+        captured["relevant_skills"] = kwargs.get("relevant_skills")
         return original_build_messages(*args, **kwargs)
 
     monkeypatch.setattr(loop.context, "build_messages", _capture_build_messages)
@@ -888,8 +1161,7 @@ async def test_process_message_injects_active_skills_into_context(monkeypatch, t
     )
     out = await loop._process_message(msg)
     assert out.content == "done"
-    assert captured.get("skill_names")
-    assert "medical-image-analysis" in captured["skill_names"]
+    assert "medical-image-analysis" in (captured.get("relevant_skills") or [])
 
 
 async def test_process_message_new_failure_and_message_tool_short_circuit(monkeypatch, tmp_path: Path) -> None:
@@ -1009,3 +1281,147 @@ async def test_stop_is_logged_with_its_request_id(
     assert all(fields["request_id"] == "stop-req-1" for _, fields in captured)
     assert captured[-1][1]["count"] == 0
     assert (await loop.bus.consume_outbound()).metadata["_stop_ack"] is True
+
+
+@pytest.mark.parametrize(("error_code", "expected"), [
+    ("mira_insufficient_credits", "credits_exhausted"),
+    ("mira_model_not_allowed", "model_not_allowed"),
+    ("rate_limit_exceeded", None),
+])
+async def test_model_refusals_reach_the_client_with_their_error_code(
+    monkeypatch, tmp_path: Path, error_code: str, expected: str | None,
+) -> None:
+    class _RefusingOnce(_NoopProvider):
+        refused = False
+
+        async def chat(self, **kwargs: Any) -> LLMResponse:
+            if self.refused:
+                return LLMResponse(content="ok")
+            self.refused = True
+            return LLMResponse(content="Error: refused", finish_reason="error", error_status_code=402,
+                               error_code=error_code)
+
+    loop = _make_real_loop(tmp_path)
+    loop.provider = _RefusingOnce()
+
+    response = await loop._process_message(
+        InboundMessage(channel="ui", sender_id="u", chat_id="PRJ-1", content="hi"))
+
+    assert response.content == "Error: refused"
+    assert response.metadata.get("error_code") == expected
+    assert response.metadata.get("_error", False) is (expected is not None)
+
+    # The next turn starts clean.
+    ok = await loop._process_message(InboundMessage(channel="ui", sender_id="u", chat_id="PRJ-1", content="again"))
+    assert ok.content == "ok"
+    assert "error_code" not in ok.metadata
+
+
+async def test_reconfigure_during_streaming_turn_defers_swap_until_turn_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR-07: Streaming turns must block runtime swap until finished without blocking settings save."""
+    loop = _make_real_loop(tmp_path)
+    closed_providers: list[object] = []
+
+    class _ClosableProvider(_NoopProvider):
+        async def aclose(self) -> None:
+            closed_providers.append(self)
+
+    old_provider = _ClosableProvider()
+    new_provider = _ClosableProvider()
+    loop.provider = old_provider
+    old_tools = loop.tools
+
+    turn_entered = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    async def fake_process_message(msg, on_stream=None, on_stream_end=None, **kwargs):
+        turn_entered.set()
+        await release_turn.wait()
+        # Provider & tools must remain intact throughout the active streaming turn.
+        assert loop.provider is old_provider
+        assert loop.tools is old_tools
+        return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id, content="done")
+
+    monkeypatch.setattr(loop, "_process_message", fake_process_message)
+
+    msg = InboundMessage(
+        channel="ui",
+        sender_id="u",
+        chat_id="stream-1",
+        content="hello",
+        metadata={"_wants_stream": True},
+    )
+    turn_task = asyncio.create_task(loop._dispatch_with_context(msg))
+    await asyncio.wait_for(turn_entered.wait(), timeout=2)
+
+    await asyncio.wait_for(
+        loop.reconfigure_runtime(**_reconfigure_kwargs(tmp_path, new_provider, max_iterations=11, temperature=0.3)),
+        timeout=1,
+    )
+    # Safe limits apply immediately, but provider/tools must wait for streaming turn drain.
+    assert loop.max_iterations == 11
+    assert loop.temperature == 0.3
+    assert loop.provider is old_provider
+    assert loop.tools is old_tools
+    assert closed_providers == []
+
+    release_turn.set()
+    await asyncio.wait_for(turn_task, timeout=2)
+    assert loop._runtime_swap_task is not None
+    await asyncio.wait_for(loop._runtime_swap_task, timeout=2)
+
+    assert loop.provider is new_provider
+    assert loop.tools is not old_tools
+    assert loop.subagents.shared_tools is loop.tools
+    assert closed_providers == [old_provider]
+
+
+async def test_swap_runtime_rebinds_subagent_shared_tools_and_clears_project_consolidators(
+    tmp_path: Path,
+) -> None:
+    loop = _make_real_loop(tmp_path)
+    loop._project_consolidators["proj-a"] = object()  # type: ignore[assignment]
+    old_tools = loop.tools
+
+    await loop.reconfigure_runtime(**_reconfigure_kwargs(tmp_path, _NoopProvider()))
+
+    assert loop.tools is not old_tools
+    assert loop.subagents.shared_tools is loop.tools
+    assert loop._project_consolidators == {}
+
+
+async def test_concurrent_set_plan_calls_stay_isolated_per_task(tmp_path: Path) -> None:
+    from mira_engine.agent.tools.plan import SetPlanTool
+
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    tool = SetPlanTool()
+
+    both_bound = asyncio.Event()
+    bound_count = 0
+
+    async def run_for(project_dir: Path, summary: str) -> str:
+        nonlocal bound_count
+        tool.set_project_dir(str(project_dir))
+        bound_count += 1
+        if bound_count == 2:
+            both_bound.set()
+        await asyncio.wait_for(both_bound.wait(), timeout=2)
+        return await tool.execute(phase="draft", draft={"summary": summary, "experiments": []})
+
+    res_a, res_b = await asyncio.gather(
+        asyncio.create_task(run_for(proj_a, "Summary A")),
+        asyncio.create_task(run_for(proj_b, "Summary B")),
+    )
+    assert "Saved plan draft" in res_a and "Saved plan draft" in res_b
+    import json
+
+    data_a = json.loads((proj_a / "task_plan.json").read_text(encoding="utf-8"))
+    data_b = json.loads((proj_b / "task_plan.json").read_text(encoding="utf-8"))
+    assert data_a["plan"]["draft"]["summary"] == "Summary A"
+    assert data_b["plan"]["draft"]["summary"] == "Summary B"
+

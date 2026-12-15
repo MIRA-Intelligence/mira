@@ -66,6 +66,21 @@ read_write_paths = ["/scratch"]
     ]
 
 
+def test_vault_roots_combine_across_groups() -> None:
+    text = """
+[vault]
+allowed_roots = ["/data/clinical"]
+
+[[groups]]
+name = "research"
+vault.allowed_roots = ["/data/research/"]
+"""
+    assert parse_policy(text, POLICY, groups=set()).vault_allowed_roots == ("/data/clinical",)
+    policy = parse_policy(text, POLICY, groups={"research"})
+    assert policy.vault_allowed_roots == ("/data/clinical", "/data/research")
+    assert policy.summary()["vault_allowed_roots"] == ["/data/clinical", "/data/research"]
+
+
 def test_permissive_values_enforce_nothing() -> None:
     policy = parse_policy("""
 [tools]
@@ -117,6 +132,8 @@ tools.exec = false
     ("[[groups]]\ntools.exec = false\n", "groups[0].name"),
     ("[[groups]]\nname = 'x'\nsandbox.network = 'some'\n", "sandbox.network"),
     ("not toml = = 1", "policy.toml"),
+    ("[vault]\nallowed_roots = ['relative']\n", "vault.allowed_roots"),
+    ("[vault]\npaths = ['/x']\n", "unknown key(s) in [vault]: paths"),
 ])
 def test_invalid_policy_is_an_error(text: str, message: str) -> None:
     with pytest.raises(HostPolicyError, match=message.replace("(", r"\(").replace(")", r"\)").replace("[", r"\[")):
@@ -187,3 +204,23 @@ def test_runtime_api_cannot_turn_off_an_enforced_setting(tmp_path: Path) -> None
                                 current_projects_root=tmp_path)
     # Sending the enforced value back (the UI posts whole forms) is fine.
     apply_ui_runtime_update(cfg, {"runtime": {"restrict_to_workspace": True}}, current_projects_root=tmp_path)
+
+
+def test_providers_section_can_turn_off_mira_accounts() -> None:
+    text = """
+[providers]
+mira_account = false
+
+[[groups]]
+name = "staff"
+providers.mira_account = true
+"""
+    policy = parse_policy(text, POLICY, groups=set())
+    assert policy.mira_account_disabled
+    assert policy.summary()["mira_account"] is False
+    assert not parse_policy(text, POLICY, groups={"staff"}).mira_account_disabled
+    assert parse_policy("", POLICY, groups=set()).summary()["mira_account"] is True
+    with pytest.raises(HostPolicyError, match="providers.mira_account must be true or false"):
+        parse_policy("[providers]\nmira_account = 'no'\n", POLICY, groups=set())
+    with pytest.raises(HostPolicyError, match=r"unknown key\(s\) in \[providers\]: openai"):
+        parse_policy("[providers]\nopenai = false\n", POLICY, groups=set())

@@ -14,6 +14,7 @@ from typing import Any
 
 from loguru import logger
 
+from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.utils.helpers import image_placeholder_text
 
 
@@ -153,11 +154,28 @@ class LLMProvider(ABC):
         "concurrency limit",
     )
     _SENTINEL = object()
+    # The configured provider name, set by the factory; shown in the send log.
+    log_name: str = ""
+    reasoning_api_base: str | None = None
+
+    def effective_reasoning_effort(self, model: str | None, preference: str | None) -> str | None:
+        if not preference or not self.log_name:
+            return preference
+        levels = reasoning_options(self.log_name, model or self.get_default_model(), self.reasoning_api_base)
+        return preference if preference in levels else None
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
         self.api_key = api_key
         self.api_base = api_base
         self.generation: GenerationSettings = GenerationSettings()
+
+    def _record_send(self, body: dict[str, Any], endpoint: str | None = None) -> None:
+        """Add the request about to be sent to the send log (发送记录)."""
+        from mira_engine.security import send_log
+
+        name = self.log_name or type(self).__name__.removesuffix("Provider").lower()
+        send_log.llm_request(name, body.get("model") or getattr(self, "default_model", None),
+                             endpoint or self.api_base, body)
 
     @staticmethod
     def _apply_param_overrides(kwargs: dict[str, Any], overrides: dict[str, Any]) -> None:
@@ -492,11 +510,19 @@ class LLMProvider(ABC):
                 return True
             if status_code >= 500:
                 return True
+            # Any other 4xx (402 out of credits, 403 not allowed, ...) fails the
+            # same way again, whatever its body says (a "500" in a balance).
+            if 400 <= status_code < 500:
+                return False
 
         if response.error_kind and response.error_kind.lower() in cls._TRANSIENT_ERROR_KINDS:
             return True
 
         lower = (response.content or "").lower()
+        if any(marker in lower for marker in cls._NON_RETRYABLE_429_ERROR_TOKENS):
+            return False
+        if any(marker in lower for marker in cls._NON_RETRYABLE_429_TEXT_MARKERS):
+            return False
         return any(marker in lower for marker in cls._TRANSIENT_ERROR_MARKERS)
 
     async def _sleep_with_heartbeat(
@@ -562,6 +588,10 @@ class LLMProvider(ABC):
                 identical_error_count = 1 if error_key else 0
 
             if not self._is_transient_response(response):
+                # Dropping images is still a second request. Respect an explicit
+                # no-replay decision (e.g. interrupted tool output or quota).
+                if response.error_should_retry is False:
+                    return response
                 stripped = self._strip_image_content(original_messages)
                 if stripped is not None and stripped != kw["messages"]:
                     logger.warning(
@@ -630,7 +660,7 @@ class LLMProvider(ABC):
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=self.effective_reasoning_effort(model, reasoning_effort),
             tool_choice=tool_choice,
         )
         return await self._run_with_retry(
@@ -690,7 +720,7 @@ class LLMProvider(ABC):
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=self.effective_reasoning_effort(model, reasoning_effort),
             tool_choice=tool_choice,
             on_content_delta=wrapped_delta,
         )

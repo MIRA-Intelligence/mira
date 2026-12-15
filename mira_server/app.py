@@ -8,6 +8,7 @@ and ``docs/server-edition/mira-server.md``. All errors are
 from __future__ import annotations
 
 import asyncio
+import copy
 import csv
 import hmac
 import io
@@ -27,6 +28,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from mira_engine.providers.subscription_quota import CODEX
 from mira_server import PRODUCT, PROTOCOL, server_version
 from mira_server.auth.backends import PasswordBackend
 from mira_server.auth.identity import (
@@ -67,6 +69,7 @@ from mira_server.usage import (
     local_day,
     parse_quotas,
     period_start,
+    plan_status,
     quota_status,
     request_model,
 )
@@ -85,6 +88,7 @@ _MAX_CONFIG_BODY = 1024 * 1024
 _FORWARDING_HEADERS = ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Real-IP")
 _MAX_LLM_BODY = 64 * 1024 * 1024
 TEAM_PUSH_TIMEOUT_S = 10.0
+PLAN_USAGE_TIMEOUT_S = 5.0
 # Engine API paths Mira Server answers itself for administrators (the team layer).
 _TEAM_CONFIG_PATH = "/api/config"
 _TEAM_PROVIDER_PREFIX = "/api/providers/"
@@ -168,6 +172,10 @@ class MiraServer:
         self._nss = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mira-nss")
         self._background: list[asyncio.Task] = []
         self.http: aiohttp.ClientSession | None = None
+        # Subscription caps engines last got (to push changes `mira-server quota set` makes),
+        # and each user's last reported subscription usage (kept while their engine is stopped).
+        self._plan_caps_pushed = self._load_quotas().plan_json()
+        self._plan_usage: dict[str, dict[str, Any]] = {}
 
     # ── identity and groups ──────────────────────────────────────────
 
@@ -499,42 +507,56 @@ class MiraServer:
             self.engines.background(self.push_team_layer_all())
         return web.json_response(self.team.payload(persisted=changed))
 
+    def _resolve_team_provider_name(self, config, name: str) -> str | None:
+        from mira_engine.config.schema import is_custom_provider_id
+        from mira_engine.providers.registry import find_by_name
+
+        if not name:
+            return None
+        spec = find_by_name(name)
+        if spec is not None:
+            return spec.name
+        if is_custom_provider_id(name) and config.providers.entry(name) is not None:
+            return name
+        return None
+
     async def _team_provider_models(self, request: web.Request, name: str) -> web.Response:
         from mira_engine.providers.model_fetch import (
             ModelFetchError,
+            cache_matches_route,
             fetch_models_to_cache,
-            is_cache_stale,
             read_model_cache,
         )
-        from mira_engine.providers.registry import find_by_name
 
-        spec = find_by_name(name) if name else None
-        if spec is None:
+        config = self.team.engine_config()
+        resolved = self._resolve_team_provider_name(config, name)
+        record = config.providers.entry(resolved) if resolved is not None else None
+        if resolved is None or record is None:
             return web.json_response({"error": f"unknown provider: {name}"}, status=400)
         if request.query.get("refresh", "").lower() not in ("1", "true", "yes"):
-            cache = read_model_cache(spec.name, self.team.path)
-            if cache is not None and not is_cache_stale(cache):
+            cache = read_model_cache(resolved, self.team.path)
+            if cache_matches_route(cache, resolved, record.api_base):
                 return web.json_response(_models_payload(cache, cached=True))
         try:
-            cache, _ = await fetch_models_to_cache(self.team.engine_config(), spec.name, self.team.path)
+            cache, _ = await fetch_models_to_cache(config, resolved, self.team.path)
         except ModelFetchError as exc:
             return web.json_response({"error": str(exc)}, status=502)
         except Exception as exc:  # noqa: BLE001 - surface as actionable error
-            log.warning("team model fetch for %s failed: %s", spec.name, type(exc).__name__)
+            log.warning("team model fetch for %s failed: %s", resolved, type(exc).__name__)
             return web.json_response({"error": f"model fetch failed: {exc}"}, status=502)
+        self.engines.background(self.push_team_layer_all())
         return web.json_response(_models_payload(cache, cached=False))
 
     async def _team_provider_test(self, request: web.Request, name: str) -> web.Response:
         from mira_engine.providers.model_fetch import ModelFetchError, fetch_provider_models
-        from mira_engine.providers.registry import find_by_name
 
-        spec = find_by_name(name) if name else None
-        if spec is None:
+        config = self.team.engine_config()
+        resolved = self._resolve_team_provider_name(config, name)
+        if resolved is None:
             return web.json_response({"error": f"unknown provider: {name}"}, status=400)
         body = await self._config_body(request)
         body = body if isinstance(body, dict) else {}
-        config = self.team.engine_config()
-        provider_cfg = getattr(config.providers, spec.name, None)
+        provider_cfg = config.providers.entry(resolved)
         if provider_cfg is None:
             return web.json_response({"error": f"unknown provider: {name}"}, status=400)
         # Transient credentials for this test only, never saved.
@@ -545,7 +567,7 @@ class MiraServer:
             api_base = body["api_base"]
             provider_cfg.api_base = None if api_base in (None, "") else str(api_base).strip()
         try:
-            cache = await fetch_provider_models(config, spec.name)
+            cache = await fetch_provider_models(config, resolved)
         except ModelFetchError as exc:
             return web.json_response({"ok": False, "message": str(exc)})
         except Exception as exc:  # noqa: BLE001 - report failure to the app
@@ -557,13 +579,17 @@ class MiraServer:
         if self.http is None:
             return
         layer = self.team.layer_for(handle.token, self.llm_proxy_base)
+        caps = self.quotas.plan_caps_for(name)
+        if caps.five_hour is not None or caps.weekly is not None:
+            layer["subscription_quota"] = {CODEX: caps.as_json()}
         url = f"http://127.0.0.1:{handle.port}{_ENGINE_TEAM_PREFIX}/layer"
         try:
             async with self.http.put(url, json={"layer": layer},
                                      headers={"Authorization": f"Bearer {handle.token}"},
                                      timeout=aiohttp.ClientTimeout(total=TEAM_PUSH_TIMEOUT_S)) as resp:
                 if resp.status == 404:
-                    if layer["providers"] or layer.get("defaults") or "model_params" in layer:
+                    if (layer["providers"] or layer.get("defaults") or "model_params" in layer
+                            or "subscription_quota" in layer):
                         log.warning("the engine of %s is too old for team settings; upgrade mira-engine", name)
                         self.store.audit("team.push_unsupported", username=name)
                     return
@@ -650,21 +676,26 @@ class MiraServer:
         if where != "?key":
             for key in [k for k in headers if k.lower() == where]:
                 headers[key] = f"{prefix}{upstream.api_key}"
-        data = None
+        data: bytearray | None = None
         if request.body_exists:
-            chunks, size = [], 0
+            buf = bytearray()
             async for chunk in request.content.iter_any():
-                size += len(chunk)
-                if size > _MAX_LLM_BODY:
+                if len(buf) + len(chunk) > _MAX_LLM_BODY:
                     raise ApiError(413, "payload_too_large", "request body is too large")
-                chunks.append(chunk)
-            data = b"".join(chunks)
+                buf.extend(chunk)
+            data = buf
         # Model calls are POSTs; listing models and the like is neither limited nor counted.
         call = request.method == "POST"
         day = local_day(self._wall_clock())
         if call and (refused := self._quota_refusal(identity.name, day)) is not None:
             return refused
-        model = request_model(data, tail) if call else ""
+        if call:
+            if data is not None and len(data) > 65_536:
+                model = await asyncio.to_thread(request_model, data, tail)
+            else:
+                model = request_model(data, tail)
+        else:
+            model = ""
         self.engines.begin_request(engine)
         try:
             try:
@@ -771,7 +802,51 @@ class MiraServer:
                                                  username=name),
             "quota": quota_status(quotas.for_user(name), self._period_usage(name, day), quotas.warn_percent, day),
             "warn_percent": quotas.warn_percent,
+            "subscription": await self._user_plan_usage(name),
+            "subscription_quota": quotas.plan_caps_for(name).as_json(),
         })
+
+    async def _fetch_plan_usage(self, engine: UserEngine) -> None:
+        """Ask a running engine for its subscription usage and remember the answer."""
+        handle = engine.handle
+        if handle is None or self.http is None:
+            return
+        url = f"http://127.0.0.1:{handle.port}/api/subscription/usage"
+        try:
+            async with self.http.get(url, headers={"Authorization": f"Bearer {handle.token}"},
+                                     timeout=aiohttp.ClientTimeout(total=PLAN_USAGE_TIMEOUT_S)) as resp:
+                if resp.status != 200:
+                    return  # 404: an engine that predates subscription quotas
+                data = await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            log.debug("cannot read the subscription usage of %s: %s", engine.name, type(exc).__name__)
+            return
+        if isinstance(data, dict):
+            self._plan_usage[engine.name] = {**data, "fetched_at": self._wall_clock()}
+
+    def _plan_report(self, name: str, warn_percent: int) -> dict[str, Any] | None:
+        seen = self._plan_usage.get(name)
+        return plan_status(copy.deepcopy(seen), warn_percent) if seen else None
+
+    async def _user_plan_usage(self, name: str) -> dict[str, Any] | None:
+        engine = next((e for e in self.engines.running() if e.name == name), None)
+        if engine is not None:
+            await self._fetch_plan_usage(engine)
+        return self._plan_report(name, self.quotas.warn_percent)
+
+    async def handle_admin_subscription_usage(self, request: web.Request) -> web.Response:
+        """Every user's subscription usage: fresh from running engines, last known for the others."""
+        ctx = await self.authenticate(request)
+        self._require_admin(ctx.identity)
+        await asyncio.gather(*(self._fetch_plan_usage(engine) for engine in self.engines.running()))
+        quotas = self.quotas
+        running = {engine.name for engine in self.engines.running()}
+        users = sorted({*self._plan_usage, *(quotas.plan_users or {})})
+        return web.json_response({"warn_percent": quotas.warn_percent, "users": [
+            {"user": name, "engine_running": name in running,
+             "subscription": self._plan_report(name, quotas.warn_percent),
+             "subscription_quota": quotas.plan_caps_for(name).as_json()}
+            for name in users]})
 
     async def handle_admin_usage(self, request: web.Request) -> web.StreamResponse:
         """Everyone's usage over ``from``..``to``, grouped by ``group_by`` (JSON or ``format=csv``)."""
@@ -798,8 +873,10 @@ class MiraServer:
                 "Content-Disposition": f'attachment; filename="mira-usage-{since}-{until}.csv"'})
         if group_by == ["user"]:
             quotas = self.quotas
+            by_period = {period: self.store.tokens_used_by_user(period_start(period, day)) for period in PERIODS}
             for row in rows:
-                row["quota"] = quota_status(quotas.for_user(row["user"]), self._period_usage(row["user"], day),
+                user_usage = {period: by_period[period].get(row["user"], 0) for period in PERIODS}
+                row["quota"] = quota_status(quotas.for_user(row["user"]), user_usage,
                                             quotas.warn_percent, day)
         return web.json_response({"from": since, "to": until, "group_by": group_by, "rows": rows,
                                   "totals": _usage_totals(rows)})
@@ -820,12 +897,18 @@ class MiraServer:
             raise ApiError(400, "bad_request", str(exc)) from None
         before, after = self.quotas.as_json(), quotas.as_json()
         self.store.put_setting("quotas", after)
+        if after["subscription"] != before["subscription"]:
+            self._plan_caps_pushed = quotas.plan_json()
+            self.engines.background(self.push_team_layer_all())
         if after != before:
             users = sorted(name for name in {*before["users"], *after["users"]}
                            if before["users"].get(name) != after["users"].get(name))
+            plan_users = sorted(name for name in {*before["subscription"]["users"], *after["subscription"]["users"]}
+                                if before["subscription"]["users"].get(name) != after["subscription"]["users"].get(name))
             self.store.audit("team.quotas_changed", username=ctx.identity.name, client_ip=self.client_ip(request),
-                             default=after["default"], users=users, warn_percent=quotas.warn_percent)
-            log.info("token quotas changed by %s", ctx.identity.name)
+                             default=after["default"], users=users, warn_percent=quotas.warn_percent,
+                             subscription_default=after["subscription"]["default"], subscription_users=plan_users)
+            log.info("quotas changed by %s", ctx.identity.name)
         return web.json_response(quotas.as_json())
 
     # ── /ws ──────────────────────────────────────────────────────────
@@ -967,6 +1050,10 @@ class MiraServer:
             response.headers["Vary"] = f"{vary}, Origin" if vary else "Origin"
 
     async def sweep_once(self) -> None:
+        plan_caps = self.quotas.plan_json()
+        if plan_caps != self._plan_caps_pushed:  # changed with `mira-server quota set`
+            self._plan_caps_pushed = plan_caps
+            await self.push_team_layer_all()
         for engine in list(self.engines.running()):
             try:
                 await self.current_identity(engine.name)
@@ -1004,6 +1091,7 @@ class MiraServer:
         if self.http is not None:
             await self.http.close()
         self._nss.shutdown(wait=False)
+        self.store.close()
 
     def build_app(self) -> web.Application:
         app = web.Application(middlewares=[self.middleware])
@@ -1022,6 +1110,7 @@ class MiraServer:
         app.router.add_get("/server/admin/usage", self.handle_admin_usage)
         app.router.add_get("/server/admin/quotas", self.handle_get_quotas)
         app.router.add_put("/server/admin/quotas", self.handle_put_quotas)
+        app.router.add_get("/server/admin/subscription-usage", self.handle_admin_subscription_usage)
         app.router.add_get("/ws", self.handle_ws)
         app.router.add_get("/ws/{tail:.+}", self.handle_ws)
         app.router.add_route("*", "/api", self.handle_api)

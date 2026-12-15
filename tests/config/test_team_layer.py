@@ -193,7 +193,7 @@ def test_payload_marks_team_providers_and_hides_the_engine_token(config_path: Pa
     assert openai["api_key_preview"] is None
     assert "managed_by" not in payload["providers"]["deepseek"]
     assert payload["team"] == {"revision": "r1", "providers": ["openai"], "model_params": False,
-                               "defaults": ["model", "provider", "temperature"]}
+                               "defaults": ["model", "provider", "temperature"], "subscription_quota": {}}
     assert TOKEN not in json.dumps(payload)
 
 
@@ -308,6 +308,26 @@ def test_parse_layer_null_clears() -> None:
     assert team_layer.parse_layer({}).empty
 
 
+def test_only_matching_team_proxy_uses_native_upstream_model_levels(tmp_path: Path) -> None:
+    from mira_engine.providers.reasoning import reasoning_capability
+    from mira_server.team import TeamConfig
+
+    team = TeamConfig(tmp_path / "server" / "team-config.json")
+    team.update({"providers": {"nvidia": {"api_key": "secret"}}})
+    layer = team_layer.parse_layer(team.layer_for(TOKEN, PROXY))
+    team_layer.set_team_layer(layer)
+    model = "azure/openai/gpt-5.5"
+    expected = reasoning_capability("nvidia", model)
+    assert expected.source == "model" and "xhigh" in expected.levels
+    assert reasoning_capability("nvidia", model, f"{PROXY}/nvidia") == expected
+    assert reasoning_capability("nvidia", model, "https://other.example/v1").source == "unknown"
+    # Learning new capabilities should update a pending request without restarting the agent.
+    refreshed = team.layer_for(TOKEN, PROXY)
+    refreshed["reasoning"]["nvidia"].update(levels={model: []}, expires_at=4_000_000_000)
+    assert not team_layer.set_team_layer(team_layer.parse_layer(refreshed))
+    assert reasoning_capability("nvidia", model, f"{PROXY}/nvidia") == ((), "provider")
+
+
 # ── the engine endpoint ──────────────────────────────────────────────
 
 
@@ -351,3 +371,19 @@ async def test_endpoint_rejects_bad_bodies(body) -> None:
     response = await channel._handle_team_layer(_request(body))
     assert response.status == 400
     assert team_layer.get_team_layer().empty
+
+
+async def test_endpoint_takes_subscription_caps_and_reports_them(config_path: Path) -> None:
+    channel = _channel(AsyncMock())
+    layer = {"revision": "r3", "subscription_quota": {"openai_codex": {"five_hour": 80, "weekly": 90}}}
+    response = await channel._handle_team_layer(_request({"layer": layer}))
+    assert response.status == 200
+    assert team_layer.get_team_layer().subscription_quota == {"openai_codex": {"five_hour": 80, "weekly": 90}}
+    response = await channel._handle_subscription_usage(_request(None))
+    assert json.loads(response.text)["providers"]["openai_codex"]["limits"] == {"five_hour": 80, "weekly": 90}
+
+
+def test_the_team_layer_never_reaches_the_users_mira_account() -> None:
+    layer = team_layer.parse_layer({"revision": "r1", "providers": {
+        "mira_ai": {"api_key": "proxy-token", "api_base": "https://team.example/v1"}}})
+    assert "mira_ai" not in layer.providers

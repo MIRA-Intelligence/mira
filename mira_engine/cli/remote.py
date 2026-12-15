@@ -257,7 +257,7 @@ def attach(timeout_s: float = HEALTH_TIMEOUT_S) -> dict[str, Any]:
 
     token = _token()
     deadline = time.monotonic() + timeout_s
-    for attempt in range(3):
+    for _attempt in range(3):
         record = _live_record()
         if record is not None:
             _check_attachable(record, token)
