@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -22,8 +23,16 @@ def _mira_home() -> Path:
     return Path(os.environ["MIRA_HOME"]).resolve()
 
 
-def _real(path: Path) -> str:
-    return os.path.realpath(path)
+def _subpath(path: Path) -> str:
+    # SBPL string literals escape both quotes and Windows path separators.
+    return f"(subpath {json.dumps(os.path.realpath(path))})"
+
+
+@pytest.fixture(autouse=True)
+def _seatbelt_platform(monkeypatch) -> None:
+    if not hasattr(os, "confstr"):
+        # Profile generation is portable except for the macOS xcrun cache lookup.
+        monkeypatch.setattr(sandbox, "_xcrun_cache", lambda: [])
 
 
 @pytest.fixture
@@ -35,7 +44,7 @@ def workspace(tmp_path: Path) -> Path:
 
 def _last_rule_for(profile: str, path: Path) -> str:
     """The last rule that names ``path`` exactly (the one that wins for it)."""
-    needle = f'(subpath "{_real(path)}")'
+    needle = _subpath(path)
     return [line for line in profile.splitlines() if needle in line][-1]
 
 
@@ -57,7 +66,7 @@ class TestProfile:
         profile = seatbelt_profile(SandboxSpec.build(workspace))
         ssh = Path(os.environ.get("HOME") or Path.home()) / ".ssh"
         rules = profile.splitlines()
-        credentials = next(i for i, rule in enumerate(rules) if rule.startswith("(deny") and _real(ssh) in rule)
+        credentials = next(i for i, rule in enumerate(rules) if rule.startswith("(deny") and _subpath(ssh) in rule)
         assert credentials > rules.index(_last_rule_for(profile, workspace))
 
     def test_network(self, workspace: Path) -> None:
@@ -83,7 +92,7 @@ class TestProfile:
     def test_protected_engine_state_is_read_only(self, workspace: Path) -> None:
         state = workspace / ".mira"
         spec = SandboxSpec(workspace=workspace, private=True, protect=(state,))
-        assert _last_rule_for(seatbelt_profile(spec), state) == f'(deny file-write* (subpath "{_real(state)}"))'
+        assert _last_rule_for(seatbelt_profile(spec), state) == f"(deny file-write* {_subpath(state)})"
 
     def test_workspace_containing_mira_home_masks_again(self, tmp_path: Path, monkeypatch) -> None:
         home = tmp_path / "home"
@@ -93,12 +102,13 @@ class TestProfile:
         profile = seatbelt_profile(SandboxSpec.build(home))
         rules = profile.splitlines()
         workspace_rule = rules.index(_last_rule_for(profile, home.resolve()))
-        assert any(f'(deny file-read* file-write* (subpath "{_real(mira_home)}"))' == rule
+        assert any(f"(deny file-read* file-write* {_subpath(mira_home)})" == rule
                    for rule in rules[workspace_rule:])
 
     def test_quotes_are_escaped(self, tmp_path: Path) -> None:
         odd = tmp_path / 'a "quoted" dir'
-        odd.mkdir()
+        if os.name != "nt":  # Windows cannot create this name; profile generation needs only the path.
+            odd.mkdir()
         profile = seatbelt_profile(SandboxSpec.build(odd))
         assert '\\"quoted\\"' in profile
 
@@ -129,8 +139,9 @@ class TestArgv:
     def test_registered(self) -> None:
         assert isinstance(get_backend("seatbelt"), SeatbeltBackend)
 
-    def test_unavailable_off_macos(self, monkeypatch) -> None:
-        monkeypatch.setattr(sys, "platform", "linux")
+    @pytest.mark.parametrize("platform", ["linux", "win32"])
+    def test_unavailable_off_macos(self, monkeypatch, platform: str) -> None:
+        monkeypatch.setattr(sys, "platform", platform)
         sandbox.reset_probe_cache()
         ok, reason = SeatbeltBackend().available()
         sandbox.reset_probe_cache()
@@ -230,8 +241,6 @@ class TestRealSeatbelt:
         assert result.stdout == "t\n", result.stderr
 
     def test_vault_and_private_logs_inside_the_workspace_are_hidden(self, workspace: Path) -> None:
-        import json
-
         from mira_engine.config.schema import VaultConfig
         from mira_engine.security import outbound, vault
 
