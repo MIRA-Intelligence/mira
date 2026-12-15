@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import zipfile
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import AsyncMock, call
 
 import pytest
 from aiohttp import FormData, web
@@ -13,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from mira_engine.agent.tools import mcp as mcp_tools
 from mira_engine.config import loader as config_loader
+from mira_engine.config.schema import MCPServerConfig
 from mira_engine.mcp_hub import api as mcp_api
 from mira_engine.mcp_hub import bundle
 from mira_engine.runtime import python_env
@@ -73,10 +76,10 @@ def _zip(files: dict[str, str | bytes], *, symlink: str | None = None) -> bytes:
     return buf.getvalue()
 
 
-def _paper2agent_zip() -> bytes:
+def _paper2agent_zip(server: str = SERVER) -> bytes:
     return _zip({
         "X-mcp/USAGE.md": USAGE,
-        "X-mcp/src/X_mcp.py": SERVER,
+        "X-mcp/src/X_mcp.py": server,
         "X-mcp/src/tools/x_module.py": "def f(): pass\n",
         "X-mcp/src/requirements.txt": "-e repo/X\nfastmcp==4.0.3\n",
         "X-mcp/repo/X/x.py": "",
@@ -178,9 +181,18 @@ def test_remove_bundle_stays_inside_mcp_root(tmp_path) -> None:
 
 
 @pytest.fixture
-async def client() -> AsyncIterator[TestClient]:
+def resolver() -> AsyncMock:
+    return AsyncMock()
+
+
+@pytest.fixture
+def api(resolver) -> mcp_api.McpHttpApi:
+    return mcp_api.McpHttpApi(resolve_attachment=resolver)
+
+
+@pytest.fixture
+async def client(api) -> AsyncIterator[TestClient]:
     app = web.Application(client_max_size=1024**3)
-    api = mcp_api.McpHttpApi(on_config_updated=None)
     api.add_routes(app)
     test_client = TestClient(TestServer(app))
     await test_client.start_server()
@@ -189,6 +201,210 @@ async def client() -> AsyncIterator[TestClient]:
         yield test_client
     finally:
         await test_client.close()
+
+
+REF = {"session_id": "project-1", "id": "0123456789abcdef" * 2}
+BUNDLES = "/api/mcp/bundles"
+
+
+@pytest.fixture
+def attachment(tmp_path, resolver, monkeypatch) -> Path:
+    path = tmp_path / "X-mcp.zip"
+    path.write_bytes(_paper2agent_zip())
+    resolver.return_value = (path, hashlib.sha256(path.read_bytes()).hexdigest())
+    # No attachment test runs an installer or package code.
+    monkeypatch.setattr(bundle, "install_bundle", AsyncMock())
+    monkeypatch.setattr(mcp_api, "probe_server", AsyncMock())
+    return path
+
+
+async def _inspect(client, body=None) -> dict:
+    resp = await client.post(BUNDLES, json=body or {"attachment": REF})
+    assert resp.status == 200, await resp.text()
+    return await resp.json()
+
+
+async def test_attachment_inspect_is_explicit_and_discard_revokes_token(client, attachment, resolver) -> None:
+    original = attachment.read_bytes()
+    plan = await _inspect(client)
+    resolver.assert_awaited_once_with(REF["session_id"], REF["id"])
+    assert plan["name"] == "x" and plan["entry"] == "src/X_mcp.py" and plan["skipped_entries"] == 3
+    assert plan == bundle.read_plan(plan["token"], 3).to_dict()
+    bundle.install_bundle.assert_not_awaited()
+    mcp_api.probe_server.assert_not_awaited()
+    staged = bundle.staged_dir(plan["token"])
+    assert list(staged.parent.iterdir()) == [staged]
+    url = f"{BUNDLES}/{plan['token']}"
+    assert (await client.delete(url)).status == 200
+    assert not staged.exists()
+    assert (await client.post(url + "/install", json={})).status == 404
+    assert attachment.read_bytes() == original
+    assert resolver.await_count == 1
+
+
+async def test_rejects_invalid_attachment_references_before_lookup(client, attachment, resolver) -> None:
+    for ref in (None, "file", {}, {**REF, "id": 123}, {**REF, "id": "0" * 31},
+                {**REF, "id": "A" * 32}, {**REF, "session_id": " "}, {**REF, "session_id": 1}):
+        assert (await client.post(BUNDLES, json={"attachment": ref})).status == 400
+    mixed = {"attachment": REF, "path": str(attachment)}
+    assert (await client.post(BUNDLES, json=mixed)).status == 400
+    resolver.assert_not_awaited()
+
+
+async def test_attachment_inspect_preserves_resolver_errors_and_host_policy(client, api, resolver, monkeypatch) -> None:
+    body = {"attachment": REF}
+    resolver.side_effect = [web.HTTPGone(), ValueError("invalid attachment")]
+    assert (await client.post(BUNDLES, json=body)).status == 410
+    resp = await client.post(BUNDLES, json=body)
+    assert resp.status == 400 and (await resp.json())["error"] == "invalid attachment"
+    monkeypatch.setattr(api, "_resolve_attachment", None)
+    assert (await client.post(BUNDLES, json=body)).status == 403
+    monkeypatch.setattr(api, "_resolve_attachment", resolver)
+    monkeypatch.setattr(api, "_locked", lambda: True)
+    assert (await client.post(BUNDLES, json=body)).status == 403
+    assert resolver.await_count == 2
+
+
+@pytest.mark.parametrize("problem", ["digest", "oversized", "symlink", "invalid-zip"])
+async def test_attachment_inspect_only_extracts_bounded_verified_files(
+    client, attachment, resolver, monkeypatch, problem,
+) -> None:
+    if problem == "digest":
+        resolver.return_value = (attachment, "0" * 64)
+    elif problem == "oversized":
+        monkeypatch.setattr(mcp_api, "MAX_BUNDLE_UPLOAD_BYTES", attachment.stat().st_size - 1)
+    elif problem == "symlink":
+        link = attachment.with_name("link.zip")
+        link.symlink_to(attachment)
+        resolver.return_value = (link, resolver.return_value[1])
+    else:
+        attachment.write_bytes(b"not a zip")
+        resolver.return_value = (attachment, hashlib.sha256(attachment.read_bytes()).hexdigest())
+    original = attachment.read_bytes()
+    resp = await client.post(BUNDLES, json={"attachment": REF})
+    assert resp.status == 400
+    assert attachment.read_bytes() == original
+    assert not list((bundle.bundles_root() / ".staging").glob("*"))
+
+
+@pytest.mark.parametrize(("problem", "status"), [
+    ("changed", 400), ("new-digest", 400), ("missing", 400), ("revoked", 403),
+    ("disabled", 403), ("lost-binding", 404), ("expired", 404), ("pruned", 404),
+    ("linked-stage", 404),
+])
+async def test_attachment_install_revalidates_and_invalidates_stale_tokens(
+    client, api, attachment, resolver, monkeypatch, problem, status,
+) -> None:
+    plan = await _inspect(client)
+    staged = bundle.staged_dir(plan["token"])
+    if problem in ("changed", "new-digest"):
+        attachment.write_bytes(_paper2agent_zip(SERVER + "# different bytes, same plan"))
+        if problem == "new-digest":
+            resolver.return_value = (attachment, hashlib.sha256(attachment.read_bytes()).hexdigest())
+    elif problem == "missing":
+        attachment.unlink()
+    elif problem == "revoked":
+        resolver.side_effect = web.HTTPForbidden()
+    elif problem == "disabled":
+        monkeypatch.setattr(api, "_resolve_attachment", None)
+    elif problem == "lost-binding":
+        api._attachments.clear()  # a gateway restart must not turn a token into a manual upload
+    elif problem == "expired":
+        monkeypatch.setattr(mcp_api, "STAGING_MAX_AGE_S", 0)
+    elif problem in ("pruned", "linked-stage"):
+        bundle.discard(plan["token"])
+        if problem == "linked-stage":
+            staged.symlink_to(attachment.parent, target_is_directory=True)
+    url = f"{BUNDLES}/{plan['token']}/install"
+    assert (await client.post(url, json={})).status == status
+    assert not staged.exists() and not staged.is_symlink()
+    if problem == "linked-stage":
+        assert attachment.is_file()
+    assert (await client.post(url, json={})).status == 404
+    bundle.install_bundle.assert_not_awaited()
+
+
+async def test_attachment_install_rebuilds_tampered_tree_and_reports_probe_failure(
+    client, api, attachment, resolver,
+) -> None:
+    original = attachment.read_bytes()
+    plan = await _inspect(client)
+    staged = bundle.staged_dir(plan["token"])
+    entry = bundle.bundle_root(staged) / plan["entry"]
+    entry.write_text(SERVER + "# altered without changing the plan")
+
+    async def install(verified, **kwargs):
+        root = bundle.bundle_root(bundle.staged_dir(verified.token))
+        assert (root / kwargs["entry"]).read_text() == SERVER
+        assert kwargs["env"] == {**plan["env"], "EXTRA": "set"}
+        return MCPServerConfig(command="python", args=[kwargs["entry"]], bundle=kwargs["name"])
+
+    bundle.install_bundle.side_effect = install
+    mcp_api.probe_server.return_value = {"ok": False, "tools": [], "error": "probe failed"}
+    url = f"{BUNDLES}/{plan['token']}/install"
+    assert (await client.post(url, json={"entry": "unknown.py"})).status == 400
+    bundle.install_bundle.assert_not_awaited()
+    resp = await client.post(url, json={"name": "example", "env": {"EXTRA": "set"}})
+    assert resp.status == 202, await resp.text()
+    job_id = (await resp.json())["id"]
+    await asyncio.gather(*api._tasks)
+    job = await (await client.get(f"{BUNDLES}/jobs/{job_id}")).json()
+    assert job["state"] == "succeeded" and job["test"] == mcp_api.probe_server.return_value
+    assert job["overview"]["servers"][0]["name"] == "example"
+    assert resolver.await_args_list == [call(REF["session_id"], REF["id"])] * 2
+    assert not staged.exists() and attachment.read_bytes() == original
+    assert api.attachment_job(REF["session_id"], REF["id"]) == job_id
+    assert api.attachment_job("other-chat", REF["id"]) is None
+    assert (await client.post(BUNDLES, json={"attachment": REF})).status == 409
+    assert (await client.post(url, json={"name": "again"})).status == 404
+    bundle.install_bundle.assert_awaited_once()
+    assert (await client.delete("/api/mcp/servers/example")).status == 200
+    assert api.attachment_job(REF["session_id"], REF["id"]) is None
+
+
+async def test_duplicate_installs_are_excluded_during_verification_and_job(
+    client, api, attachment, resolver,
+) -> None:
+    first = await _inspect(client)
+    other = await _inspect(client, {"path": str(attachment)})
+    resolver.assert_awaited_once()
+    verifying, verified = asyncio.Event(), asyncio.Event()
+    running, finish = asyncio.Event(), asyncio.Event()
+
+    async def resolve(*args):
+        verifying.set()
+        await verified.wait()
+        return resolver.return_value
+
+    async def install(*args, **kwargs):
+        running.set()
+        await finish.wait()
+        raise bundle.BundleError("mock install failed")
+
+    resolver.side_effect = resolve
+    bundle.install_bundle.side_effect = install
+    url = f"{BUNDLES}/{first['token']}"
+    other_url = f"{BUNDLES}/{other['token']}/install"
+    pending = asyncio.create_task(client.post(url + "/install", json={"name": "same"}))
+    try:
+        for event in (verifying, running):
+            await asyncio.wait_for(event.wait(), 5)
+            assert (await client.post(url + "/install", json={"name": "different"})).status == 409
+            assert (await client.post(other_url, json={"name": "same"})).status == 409
+            assert (await client.delete(url)).status == 409
+            verified.set()
+    finally:
+        verified.set()
+        finish.set()
+    resp = await pending
+    assert resp.status == 202, await resp.text()
+    await asyncio.gather(*api._tasks)
+    bundle.install_bundle.assert_awaited_once()
+    assert not (bundle.bundles_root() / ".staging" / first["token"]).exists()
+    assert bundle.staged_dir(other["token"]).is_dir()
+    assert (await client.post(other_url, json={"name": "same"})).status == 202
+    await asyncio.gather(*api._tasks)
+    assert bundle.install_bundle.await_count == 2 and resolver.await_count == 2
 
 
 async def test_upload_returns_a_plan_and_discard_removes_it(client, tmp_path) -> None:

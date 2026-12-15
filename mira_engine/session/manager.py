@@ -656,7 +656,13 @@ class SessionManager:
                 "metadata": metadata,
             })
 
-        return [entry for entry in entries if entry["content"]]
+        return [
+            entry for entry in entries
+            if entry["content"] or (
+                entry["type"] == "response" and not entry["metadata"].get("_user")
+                and isinstance(entry["metadata"].get("attachments"), list) and entry["metadata"]["attachments"]
+            )
+        ]
 
     def invalidate(self, key: str) -> None:
         """Remove a session from the in-memory cache."""
