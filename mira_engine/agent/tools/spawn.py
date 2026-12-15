@@ -86,6 +86,10 @@ class SpawnTool(Tool):
         self._runtime_project_id.set(None)
         self._runtime_project_dir.set(None)
 
+    def set_default_cwd(self, path: Path) -> None:
+        """Pass this chat's directory to the worker without assigning a project."""
+        self._runtime_project_dir.set(path)
+
     @property
     def name(self) -> str:
         return "spawn"

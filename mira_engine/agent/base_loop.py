@@ -1061,9 +1061,10 @@ class BaseAgentLoop:
                     tool.clear_runtime_context()
                 if hasattr(tool, "clear_project_context"):
                     tool.clear_project_context()
-            if chat_dir is not None and (exec_tool := self.tools.get("exec")):
-                if hasattr(exec_tool, "set_default_cwd"):
-                    exec_tool.set_default_cwd(chat_dir)
+                # A chat is a working directory, not a project. Bind this before
+                # the profile selects which delegation tools are visible.
+                if chat_dir is not None and hasattr(tool, "set_default_cwd"):
+                    tool.set_default_cwd(chat_dir)
 
         for name in (
             "message",
