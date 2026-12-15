@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -232,7 +231,7 @@ def _write_sample_workflow_dir(root: Path, *, gate_passes: bool = True) -> Path:
     )
 
     (wf_dir / "harness.yaml").write_text(
-        f"""schema_version: 1
+        """schema_version: 1
 name: sample-workflow
 state_dir: .pipeline
 audit_log: reports/subagent-events.jsonl
@@ -243,7 +242,7 @@ exempt_exec_patterns:
 helper_tools:
   - name: sample_bootstrap
     description: "Initialize project directory and bootstrap marker."
-    command: ["{sys.executable}", "{{skill_root}}/scripts/init_project.py"]
+    command: ["{runtime_python}", "{skill_root}/scripts/init_project.py"]
     sets_project_root_from: project_dir
     parameters:
       project_dir:
@@ -269,7 +268,7 @@ stages:
       - .pipeline/build_done
     prompt_hint: "Spawn builder and reviewer, then wait_subagents."
 completion_gate:
-  command: "{sys.executable} {{skill_root}}/scripts/verify.py --project-root {{project_root}}"
+  command: "{runtime_python} {skill_root}/scripts/verify.py --project-root {project_root}"
   timeout_seconds: 30
 """,
         encoding="utf-8",
@@ -354,7 +353,7 @@ async def test_declarative_harness_helper_tool_delegation_lock_and_audit(tmp_pat
 async def test_declarative_completion_guard_clarification_vs_premature_finish(tmp_path: Path) -> None:
     wf_dir = _write_sample_workflow_dir(tmp_path, gate_passes=False)
     ws = tmp_path / "ws"
-    proj = ws / "p"
+    proj = ws / "project with spaces"
     (proj / ".pipeline").mkdir(parents=True)
     (proj / ".pipeline" / "bootstrap_done").write_text("ok", encoding="utf-8")
 

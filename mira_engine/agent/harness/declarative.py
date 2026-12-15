@@ -853,13 +853,15 @@ class DeclarativeWorkflowHarness(WorkflowHarness):
         return bool(re.search(r"[?？]\s*$", text))
 
     async def _run_gate_command(self, gate: CompletionGateSpec) -> tuple[bool, str]:
-        rendered = gate.command.format(**self._template_context())
+        ctx = self._template_context()
         try:
-            argv = shlex.split(rendered)
+            # Split the template, not the expanded paths: spaces and backslashes are data.
+            argv = [part.format(**ctx) for part in shlex.split(gate.command)]
         except ValueError as exc:
-            return False, f"Invalid completion gate command '{rendered}': {exc}"
+            return False, f"Invalid completion gate command '{gate.command}': {exc}"
         if not argv:
             return True, ""
+        rendered = shlex.join(argv)
         cwd = str(self.discover_project_root() or self.workspace)
         try:
             proc = await asyncio.create_subprocess_exec(

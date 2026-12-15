@@ -120,7 +120,7 @@ def test_unedited_old_template_copy_follows_current_template(tmp_path, monkeypat
 
     old = subprocess.run(
         ["git", "show", "343c045:mira_engine/templates/TOOLS.md"],
-        capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2],
+        capture_output=True, encoding="utf-8", cwd=Path(__file__).resolve().parents[2],
     )
     if old.returncode != 0:
         pytest.skip("git history unavailable")
