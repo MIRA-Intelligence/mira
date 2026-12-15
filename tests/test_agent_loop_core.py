@@ -58,6 +58,40 @@ class _EchoTool(Tool):
         return f"value={value}"
 
 
+class _CountingEchoTool(_EchoTool):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def execute(self, value: int, **kwargs: Any) -> str:
+        self.calls += 1
+        return f"value={value}"
+
+
+class _CounterTool(Tool):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def name(self) -> str:
+        return "counter"
+
+    @property
+    def description(self) -> str:
+        return "return a changing value"
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {"value": {"type": "integer"}},
+            "required": ["value"],
+        }
+
+    async def execute(self, value: int, **kwargs: Any) -> str:
+        self.calls += 1
+        return f"value={value} call={self.calls}"
+
+
 class _SlowEchoTool(_EchoTool):
     @property
     def name(self) -> str:
@@ -416,6 +450,164 @@ async def test_run_agent_loop_tool_call_and_finish(tmp_path: Path) -> None:
     assert any(item[0] == "working" for item in progress)
     assert any(item[1] for item in progress)
     assert any(m.get("role") == "tool" for m in messages)
+
+
+async def test_run_agent_loop_stops_after_repeated_identical_tool_results(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    echo = _CountingEchoTool()
+    loop.tools.register(echo)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(10)
+    ]
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "loop"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert "已停止本回合" in final
+    assert tools_used == ["echo", "echo", "echo", "echo"]
+    assert echo.calls == 2
+    assert _turn_stop_reason.get() == "stopped"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 4
+    assert "Tool loop guard" in tool_messages[-1]["content"]
+
+
+async def test_run_agent_loop_warns_on_second_identical_tool_result(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(2)
+    ]
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "repeat twice"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert tools_used == ["echo", "echo"]
+    assert _turn_stop_reason.get() == "completed"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 2
+    assert "Duplicate call warning" in tool_messages[-1]["content"]
+
+
+async def test_run_agent_loop_blocks_third_identical_call_before_execution(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    echo = _CountingEchoTool()
+    loop.tools.register(echo)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(3)
+    ]
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "repeat three times"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert echo.calls == 2
+    assert tools_used == ["echo", "echo", "echo"]
+    assert _turn_stop_reason.get() == "completed"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 3
+    assert "Duplicate tool call blocked" in tool_messages[-1]["content"]
+
+
+async def test_run_agent_loop_resets_after_a_different_call(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    echo = _CountingEchoTool()
+    loop.tools.register(echo)
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"same-{index}", name="echo", arguments={"value": 1})],
+        )
+        for index in range(3)
+    ]
+    responses.append(
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id="different", name="echo", arguments={"value": 2})],
+        )
+    )
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, messages = await loop._run_agent_loop(
+        [{"role": "user", "content": "change strategy"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert echo.calls == 3
+    assert tools_used == ["echo", "echo", "echo", "echo"]
+    assert _turn_stop_reason.get() == "completed"
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    assert len(tool_messages) == 4
+    assert "Duplicate tool call blocked" in tool_messages[2]["content"]
+    assert tool_messages[3]["content"].startswith("value=2")
+
+
+async def test_run_agent_loop_allows_repeated_calls_with_changing_results(
+    tmp_path: Path,
+) -> None:
+    from mira_engine.agent.base_loop import _turn_stop_reason
+
+    loop = _make_loop(tmp_path)
+    loop.max_iterations = 10
+    loop.tools.register(_CounterTool())
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(id=f"call-{index}", name="counter", arguments={"value": 1})],
+        )
+        for index in range(5)
+    ]
+    responses.append(LLMResponse(content="final answer"))
+
+    final, tools_used, _ = await loop._run_agent_loop(
+        [{"role": "user", "content": "poll"}],
+        model_runtime=_RuntimeStub(responses),
+    )
+
+    assert final == "final answer"
+    assert tools_used == ["counter"] * 5
+    assert _turn_stop_reason.get() == "completed"
 
 
 async def test_run_agent_loop_blocks_a_second_interactive_tool_in_one_batch(
