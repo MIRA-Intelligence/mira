@@ -588,6 +588,10 @@ class LLMProvider(ABC):
                 identical_error_count = 1 if error_key else 0
 
             if not self._is_transient_response(response):
+                # Dropping images is still a second request. Respect an explicit
+                # no-replay decision (e.g. interrupted tool output or quota).
+                if response.error_should_retry is False:
+                    return response
                 stripped = self._strip_image_content(original_messages)
                 if stripped is not None and stripped != kw["messages"]:
                     logger.warning(

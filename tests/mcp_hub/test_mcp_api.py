@@ -248,8 +248,8 @@ def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch)
     assert cfg.command == "uv"
     assert cfg.args == ["run", "--no-project", "--isolated", "--python", "3.11", "--with", "TotalSegmentator[mcp]==2.18.0", "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio"]
     assert cfg.tool_timeout >= 3600
-    monkeypatch.setattr("shutil.which", lambda name: "/tools/totseg_mcp" if name == "totseg_mcp" else None)
+    monkeypatch.setattr("shutil.which", lambda name: "/tools/totalseg_mcp" if name == "totalseg_mcp" else None)
     installed = build_server_config(entry, {})
-    assert installed.command == "/tools/totseg_mcp"
+    assert installed.command == "/tools/totalseg_mcp"
     assert installed.args == ["--transport", "stdio"]
     assert not next(x for x in mcp_api.catalog_payload() if x["id"] == "TotalSegmentator")["missing"]

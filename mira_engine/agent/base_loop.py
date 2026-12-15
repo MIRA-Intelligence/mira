@@ -24,6 +24,7 @@ from contextlib import AsyncExitStack, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
@@ -32,6 +33,9 @@ from loguru import logger
 from mira_engine.observability import correlation_id, diagnostic_context, emit_event, opaque_ref
 
 from mira_engine.agent.context import ContextBuilder
+from mira_engine.agent.guards import GuardEngine
+from mira_engine.agent.guards.session import SessionGuard, Writer, answer_question, current_writer
+from mira_engine.agent.workflow_turn import WorkflowTurn, current_workflow
 from mira_engine.agent.token_usage import record_token_usage, track_token_usage
 from mira_engine.agent.hook import AgentHook, AgentHookContext, CompositeHook
 from mira_engine.agent.memory import Consolidator, Dream, MemoryStore, PrivateMemoryStore
@@ -45,7 +49,7 @@ from mira_engine.agent.skill_turn import (
     record_invoked_skills,
 )
 from mira_engine.agent.skills import SKILL_RESULT_MAX_CHARS, SKILL_TOOL_NAME
-from mira_engine.agent.subagent import SubagentManager
+from mira_engine.agent.subagent import SubagentManager, wait_progress
 from mira_engine.agent.tools.bg import BackgroundJobRegistry, BgTool
 from mira_engine.agent.tools.consult import ConsultRoleTool
 from mira_engine.agent.tools.cron import CronTool
@@ -66,7 +70,7 @@ from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.agent.tools.skill import SkillTool
 from mira_engine.agent.tools.spawn import SpawnTool
 from mira_engine.agent.tools.vault import VaultTool, search_progress
-from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool
+from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool, compact_wait_for_history
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -344,6 +348,9 @@ class BaseAgentLoop:
         self._project_contexts: dict[str, ContextBuilder] = {}
         self._project_consolidators: dict[str, Consolidator] = {}
         self.tools = ToolRegistry()
+        # Shared registry for `exec(background=true)` jobs (used by both the
+        # main loop and spawned/consulted subagents; drained on shutdown).
+        self._bg_registry = BackgroundJobRegistry()
         self.subagents = SubagentManager(
             provider=provider,
             workspace=workspace,
@@ -361,6 +368,7 @@ class BaseAgentLoop:
             model_candidates=self.model_candidates,
             role_provider_factory=role_provider_factory,
             max_iterations=self.max_iterations,
+            background_registry=self._bg_registry,
         )
         self.subagents.shared_tools = self.tools
         self._session_model_runtimes: dict[str, RoutedProviderManager] = {}
@@ -385,10 +393,6 @@ class BaseAgentLoop:
         # Runtime swap saved while a turn held the lock or streamed; applied once drained.
         self._pending_runtime_swap: Callable[[], Awaitable[None]] | None = None
         self._runtime_swap_task: asyncio.Task[None] | None = None
-        # Shared registry for `exec(background=true)` jobs. Lives for the whole
-        # loop lifetime so the agent can monitor jobs across many iterations,
-        # and is drained on shutdown so we don't leak processes.
-        self._bg_registry = BackgroundJobRegistry()
         self._register_default_tools()
         self._command_router = CommandRouter()
         from mira_engine.command.builtin import register_builtin_commands
@@ -1001,7 +1005,7 @@ class BaseAgentLoop:
     })
     _PLAN_EVENT_ONLY_TOOLS = frozenset({"set_plan"})
 
-    def _scope_turn_tools(self, meta: dict[str, Any]) -> None:
+    def _scope_turn_tools(self, meta: dict[str, Any], *, profile: str | None = None) -> None:
         """Hide tools this turn cannot use; a ModuleRun scopes its own tools."""
         if meta.get("workflow_run_id"):
             hidden: set[str] = set()
@@ -1014,7 +1018,16 @@ class BaseAgentLoop:
             from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
 
             hidden |= MESH_TOOL_NAMES
+        effective_profile = (profile if profile is not None else meta.get("agent_profile")) or ""
+        team = effective_profile == "team"
+        if not team and (effective_profile or meta.get("loop_mode")):
+            # Ordinary spawn remains available, but a non-Team profile cannot
+            # select a role through the synchronous delegation path either.
+            hidden.add("consult")
         self.tools.hide_for_turn(hidden)
+        spawn_tool = self.tools.get("spawn")
+        if spawn_tool is not None and hasattr(spawn_tool, "set_team_mode"):
+            spawn_tool.set_team_mode(team)
 
     def _set_tool_context(
         self,
@@ -1053,9 +1066,10 @@ class BaseAgentLoop:
                     tool.clear_runtime_context()
                 if hasattr(tool, "clear_project_context"):
                     tool.clear_project_context()
-            if chat_dir is not None and (exec_tool := self.tools.get("exec")):
-                if hasattr(exec_tool, "set_default_cwd"):
-                    exec_tool.set_default_cwd(chat_dir)
+                # A chat is a working directory, not a project. Bind this before
+                # the profile selects which delegation tools are visible.
+                if chat_dir is not None and hasattr(tool, "set_default_cwd"):
+                    tool.set_default_cwd(chat_dir)
 
         for name in (
             "message",
@@ -1127,6 +1141,8 @@ class BaseAgentLoop:
             if session.metadata.get("sensitivity") != outbound.SENSITIVE:
                 session.metadata["sensitivity"] = outbound.SENSITIVE
                 sessions_mgr.save(session)
+        if writer := current_writer.get():
+            writer.sensitive = scope.sensitive
         outbound.set_turn(scope)
         return scope
 
@@ -1194,6 +1210,14 @@ class BaseAgentLoop:
                 path = args.get("path")
                 if isinstance(path, str) and path:
                     return f"read {path}"
+            if tc.name == "spawn":
+                label = args.get("label") or args.get("task")
+                role = args.get("role")
+                if isinstance(label, str) and label.strip():
+                    short = f"{label[:40]}…" if len(label) > 40 else label
+                    if isinstance(role, str) and role.strip():
+                        return f'spawn("{short}", role="{role.strip()}")'
+                    return f'spawn("{short}")'
             val = next(iter(args.values()), None)
             if not isinstance(val, str):
                 return tc.name
@@ -1318,6 +1342,50 @@ class BaseAgentLoop:
             self._session_model_runtimes[session_key] = runtime
         return runtime
 
+    _MID_TURN_TOOL_COMPACT_TRIGGER = 10
+    _MID_TURN_KEEP_RECENT_TOOLS = 6
+    _MID_TURN_STALE_TOOL_MAX_CHARS = 1_500
+    _MID_TURN_STALE_TOOL_HEAD = 700
+    _MID_TURN_STALE_TOOL_TAIL = 500
+
+    @classmethod
+    def _compact_stale_tool_results(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Compact oversized tool results from earlier steps of a long turn.
+
+        Prevents single-turn coordinator context from ballooning to hundreds of
+        kilobytes across multi-stage workflows, while keeping the most recent
+        tool outputs and loaded ``skill`` instructions completely intact.
+        """
+        tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if len(tool_indices) <= cls._MID_TURN_TOOL_COMPACT_TRIGGER:
+            return messages
+        keep_recent = set(tool_indices[-cls._MID_TURN_KEEP_RECENT_TOOLS:])
+        compacted: list[dict[str, Any]] | None = None
+        for idx in tool_indices:
+            if idx in keep_recent:
+                continue
+            msg = messages[idx]
+            if msg.get("name") == SKILL_TOOL_NAME:
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or len(content) <= cls._MID_TURN_STALE_TOOL_MAX_CHARS:
+                continue
+            if compacted is None:
+                compacted = list(messages)
+            if msg.get("name") == "wait_subagents":
+                summary = compact_wait_for_history(content, cls._MID_TURN_STALE_TOOL_MAX_CHARS)
+                if summary is not None:
+                    compacted[idx] = {**msg, "content": summary}
+                    continue
+            omitted = len(content) - (cls._MID_TURN_STALE_TOOL_HEAD + cls._MID_TURN_STALE_TOOL_TAIL)
+            new_content = (
+                content[: cls._MID_TURN_STALE_TOOL_HEAD]
+                + f"\n\n[... compacted {omitted} chars from earlier step in this turn ...]\n\n"
+                + content[-cls._MID_TURN_STALE_TOOL_TAIL :]
+            )
+            compacted[idx] = {**msg, "content": new_content}
+        return compacted if compacted is not None else messages
+
     async def _run_agent_loop(
         self,
         initial_messages: list[dict],
@@ -1338,6 +1406,10 @@ class BaseAgentLoop:
         active_route = None
         loop_tokens_used = 0
         hook = getattr(self, "_hook", None)
+        workflow = current_workflow.get()
+        writer = current_writer.get()
+        workspace = workflow.workspace if workflow else getattr(self, "workspace", None)
+        guards = GuardEngine(self.tools, workspace=workspace, limit=self.max_iterations)
         _final_content_streamed.set(False)
         set_turn_stop_reason(TURN_COMPLETED)
         _turn_error_code.set(None)
@@ -1347,14 +1419,14 @@ class BaseAgentLoop:
 
             async def _stream_delta(delta: str) -> None:
                 out = stripper.feed(delta)
-                if out and on_stream:
+                if out and on_stream and not defer_stream:
                     await on_stream(out)
 
             async def _stream_reset() -> None:
                 # A provider retry/fallback restarts generation; drop
                 # the partial text so it is not duplicated.
                 stripper.reset()
-                if on_stream_end:
+                if on_stream_end and not defer_stream:
                     try:
                         await on_stream_end(resuming=False, reset=True)
                     except TypeError:
@@ -1363,6 +1435,10 @@ class BaseAgentLoop:
             return stripper, _stream_delta, _stream_reset
 
         while iteration < self.max_iterations:
+            if writer:
+                writer.step, writer.tool = iteration + 1, None
+                writer.accepting = iteration + 1 < self.max_iterations
+                writer.inject(messages)
             if turn_stop_guard is not None:
                 stop_message = await turn_stop_guard()
                 if stop_message is not None:
@@ -1379,12 +1455,26 @@ class BaseAgentLoop:
             use_routed_runtime = model_runtime is not None and (
                 self.provider_factory is not None or self.role_provider_factory is not None
             )
+            request_messages = self._compact_stale_tool_results(messages)
+            # Workflow text is provisional until its gate accepts it. Keep the
+            # transport streaming, but never publish a failed completion claim.
+            defer_stream = bool(workflow and workflow.active)
+            if workflow and workflow.active:
+                # Keep the dynamic status off the saved history and stable system prefix.
+                stage = workflow.active.status_snapshot().current_stage_id
+                guards.transition(stage)
+                if writer:
+                    writer.stage = stage
+                directive = workflow.active.build_iteration_directive()
+                if directive:
+                    request_messages = [*request_messages, {"role": "user", "content": directive}]
+            request_messages = guards.request(request_messages, step=iteration, limit=self.max_iterations)
             if not use_routed_runtime:
                 if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response = await self.provider.chat_stream_with_retry(
                         model=self.model,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
@@ -1393,17 +1483,17 @@ class BaseAgentLoop:
                         on_stream_reset=_stream_reset,
                     )
                     trailing, clean_streamed = stripper.finalize()
-                    if trailing and on_stream:
+                    if trailing and on_stream and not defer_stream:
                         await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
-                    if on_stream_end:
+                    if on_stream_end and not defer_stream and not (writer and writer.instructions):
                         await on_stream_end(resuming=False)
                 else:
                     response = await self.provider.chat_with_retry(
                         model=self.model,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
@@ -1412,12 +1502,12 @@ class BaseAgentLoop:
             else:
                 assert model_runtime is not None
                 if active_provider is None or active_route is None:
-                    active_provider, active_route = await model_runtime.resolve(messages, iteration)
+                    active_provider, active_route = await model_runtime.resolve(request_messages, iteration)
                 if on_stream is not None:
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
                     response, active_route = await model_runtime.chat_stream_with_retry(
                         active_route,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
@@ -1426,23 +1516,24 @@ class BaseAgentLoop:
                         on_stream_reset=_stream_reset,
                     )
                     trailing, clean_streamed = stripper.finalize()
-                    if trailing and on_stream:
+                    if trailing and on_stream and not defer_stream:
                         await on_stream(trailing)
                     iteration_streamed = bool(clean_streamed)
                     if response.content and clean_streamed:
                         response.content = clean_streamed
-                    if on_stream_end:
+                    if on_stream_end and not defer_stream and not (writer and writer.instructions):
                         await on_stream_end(resuming=False)
                 else:
                     response, active_route = await model_runtime.chat(
                         active_route,
-                        messages=messages,
+                        messages=request_messages,
                         tools=self.tools.get_definitions(),
                         temperature=self.temperature,
                         max_tokens=self.max_tokens,
                         reasoning_effort=self.reasoning_effort,
                     )
             await record_token_usage(response.usage, getattr(active_route, "model", None) or self.model)
+            guards.progress.usage(response.usage or {})
             if isinstance(response.usage, dict):
                 self._last_usage = {
                     "prompt_tokens": int(response.usage.get("prompt_tokens", 0) or 0),
@@ -1455,6 +1546,13 @@ class BaseAgentLoop:
             hook_ctx.response = response
             hook_ctx.usage = dict(response.usage or {})
             hook_ctx.tool_calls = list(response.tool_calls or [])
+
+            if writer and writer.instructions and iteration < self.max_iterations:
+                # The model answered an obsolete request. No tool call from this
+                # response has been admitted yet, so discard the whole batch.
+                if on_stream_end and not defer_stream and iteration_streamed:
+                    await _stream_reset()
+                continue
 
             if response.has_tool_calls:
                 if on_progress:
@@ -1487,6 +1585,16 @@ class BaseAgentLoop:
                 for tool_call in response.tool_calls:
                     tools_used.append(tool_call.name)
                     logger.info("Tool call: {} (arguments omitted)", tool_call.name)
+                    blocked = (
+                        "Error: Skipped because the user supplied a new instruction."
+                        if writer and writer.instructions else await guards.before_tool(tool_call)
+                    )
+                    if blocked is not None:
+                        emit_event("tool.blocked", tool=tool_call.name, reason="execution_guard")
+                        messages = self.context.add_tool_result(messages, tool_call.id, tool_call.name, blocked)
+                        hook_ctx.tool_results.append(blocked)
+                        hook_ctx.tool_events.append({"name": tool_call.name, "status": "blocked", "detail": blocked})
+                        continue
                     if tool_call.name in _INTERACTIVE_TOOL_NAMES and interactive_used is not None:
                         result = (
                             f"Error: '{tool_call.name}' was not executed because "
@@ -1512,6 +1620,8 @@ class BaseAgentLoop:
                         )
                         continue
                     tool_started = time.monotonic()
+                    if writer:
+                        writer.tool = tool_call.name
                     emit_event("tool.started", tool=tool_call.name)
                     if audit_hook:
                         skill_event = self._build_skill_invoked_event(
@@ -1521,7 +1631,8 @@ class BaseAgentLoop:
                         if skill_event:
                             await audit_hook(skill_event)
                     ping_task: asyncio.Task[None] | None = None
-                    if on_progress:
+                    # For an active UI wait the barrier itself emits structured heartbeats.
+                    if on_progress and not (tool_call.name == "wait_subagents" and wait_progress.get()):
                         ping_task = asyncio.create_task(self._activity_ping_loop(on_progress))
                     try:
                         manager = getattr(self, "subagents", None)
@@ -1545,6 +1656,8 @@ class BaseAgentLoop:
                         emit_event("tool.failed", level="ERROR", tool=tool_call.name, exception=exc)
                         raise
                     finally:
+                        if writer:
+                            writer.tool = None
                         emit_event("tool.finished", tool=tool_call.name,
                                    duration_ms=round((time.monotonic() - tool_started) * 1000, 2))
                         if ping_task is not None:
@@ -1558,9 +1671,14 @@ class BaseAgentLoop:
                         loaded_event = skill_read_details(tool_call.name, tool_call.arguments, result)
                         if loaded_event:
                             await audit_hook(loaded_event)
+                    status = guards.tool_status(result)
+                    guards.after_tool(tool_call, result, status)
+                    if status == "ok" and workflow and workflow.active:
+                        tool_args = tool_call.arguments if isinstance(tool_call.arguments, dict) else {}
+                        await workflow.active.on_tool_result(tool_call.name, tool_args, str(result or ""))
                     hook_ctx.tool_results.append(result)
                     hook_ctx.tool_events.append(
-                        {"name": tool_call.name, "status": "ok", "detail": str(result)}
+                        {"name": tool_call.name, "status": status, "detail": str(result)}
                     )
                 # Finish the batch's tool-result protocol, but never ask the model
                 # to continue after a durable user-input/control boundary.
@@ -1575,12 +1693,33 @@ class BaseAgentLoop:
                         if hook:
                             await hook.after_iteration(hook_ctx)
                         break
+                if guards.stop:
+                    final_content = guards.checkpoint(guards.stop.guidance, workflow.checkpoint() if workflow else None)
+                    messages = self.context.add_assistant_message(messages, final_content)
+                    set_turn_stop_reason(TURN_STOPPED)
+                    hook_ctx.final_content, hook_ctx.stop_reason = final_content, guards.stop.reason
+                    if hook:
+                        await hook.after_iteration(hook_ctx)
+                    break
             else:
                 clean = self._strip_think(response.content)
                 if response.finish_reason == "error":
                     logger.error("LLM returned an error (response content omitted)")
                     emit_event("provider.failed", level="ERROR", reason="error_finish_reason")
                     final_content = clean or "Sorry, I encountered an error calling the AI model."
+                    err_code = llm_error_code(response.error_code)
+                    is_rate_limited = err_code == "rate_limit" or (
+                        isinstance(final_content, str)
+                        and ("429" in final_content or "rate limit" in final_content.lower())
+                    )
+                    if is_rate_limited:
+                        from mira_engine.agent.harness.guards import format_rate_limit_checkpoint
+
+                        final_content = format_rate_limit_checkpoint(
+                            error_text=final_content,
+                            harness_state=workflow.checkpoint() if workflow else None,
+                            workspace=workspace,
+                        )
                     # Save a neutral placeholder so the session doesn't end
                     # with an orphaned user message (consecutive users cause
                     # permanent 400 loops with strict providers like Anthropic).
@@ -1588,7 +1727,7 @@ class BaseAgentLoop:
                         messages, "(error — see previous log)"
                     )
                     set_turn_stop_reason(TURN_ERROR)
-                    _turn_error_code.set(llm_error_code(response.error_code))
+                    _turn_error_code.set(err_code)
                     hook_ctx.final_content = final_content
                     hook_ctx.stop_reason = "error"
                     if hook:
@@ -1603,24 +1742,34 @@ class BaseAgentLoop:
                 )
                 if hook:
                     clean = hook.finalize_content(hook_ctx, clean)
-                if completion_guard is not None and iteration < self.max_iterations:
-                    continuation = await completion_guard(clean)
-                    if continuation:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    f"{self._AUTO_CONTINUE_MARKER}\n"
-                                    f"{continuation}"
-                                ),
-                            }
+                continuation = await completion_guard(clean) if completion_guard else None
+                exhausted = False
+                if continuation is None and workflow and workflow.active:
+                    continuation = await workflow.active.completion_guard(clean)
+                    exhausted = workflow.active.completion_exhausted
+                if continuation:
+                    if exhausted or iteration >= self.max_iterations:
+                        final_content = guards.checkpoint(
+                            "Stopped before verification passed.\n" + continuation,
+                            workflow.checkpoint() if workflow else None,
                         )
-                        hook_ctx.final_content = None
-                        hook_ctx.stop_reason = "contract_continuation"
+                        messages[-1] = {"role": "assistant", "content": final_content}
+                        set_turn_stop_reason(TURN_STOPPED if exhausted else TURN_MAX_ITERATIONS)
+                        hook_ctx.final_content, hook_ctx.stop_reason = final_content, "incomplete"
                         if hook:
                             await hook.after_iteration(hook_ctx)
-                        continue
+                        break
+                    messages.append({"role": "user", "content": f"{self._AUTO_CONTINUE_MARKER}\n{continuation}"})
+                    hook_ctx.final_content = None
+                    hook_ctx.stop_reason = "contract_continuation"
+                    if hook:
+                        await hook.after_iteration(hook_ctx)
+                    continue
                 final_content = clean
+                if defer_stream and on_stream and iteration_streamed and clean:
+                    await on_stream(clean)
+                    if on_stream_end:
+                        await on_stream_end(resuming=False)
                 _final_content_streamed.set(iteration_streamed)
                 # "length": the reply was cut off by the output token limit.
                 set_turn_stop_reason(
@@ -1639,14 +1788,18 @@ class BaseAgentLoop:
             logger.warning("Max iterations ({}) reached", self.max_iterations)
             final_content = (
                 f"I stopped before finishing: this turn reached the limit of "
-                f"{self.max_iterations} tool calls. Reply \"continue\" and I will pick up "
+                f"{self.max_iterations} iteration{'s' if self.max_iterations != 1 else ''}. "
+                "Reply \"continue\" and I will pick up "
                 "where I left off, or break the task into smaller steps."
             )
+            if workflow and workflow.active:
+                final_content = guards.checkpoint(final_content, workflow.checkpoint())
             # Close the turn in the transcript too, so the saved session does not
             # end on a bare tool result and the next message reads as a follow-up.
             messages = self.context.add_assistant_message(messages, final_content)
             set_turn_stop_reason(TURN_MAX_ITERATIONS)
 
+        guards.finish(_turn_stop_reason.get())
         self._last_loop_tokens_used = loop_tokens_used
         return final_content, tools_used, messages
 
@@ -1666,8 +1819,10 @@ class BaseAgentLoop:
             control = (msg.metadata or {}).get("_control")
             if control and await self._handle_control(msg, control):
                 continue
-            if msg.content.strip().lower() == "/stop":
+            if msg.content.strip().lower() == "/stop" and (msg.metadata or {}).get("busy_action") not in ("ask", "steer"):
                 await self._handle_stop(msg)
+            elif (msg.metadata or {}).get("busy_action"):
+                self._schedule_dispatch(msg)
             elif self._command_router.is_priority(msg.content):
                 project_ref = self._project_ref_from_metadata(msg.metadata)
                 key = (
@@ -1695,14 +1850,26 @@ class BaseAgentLoop:
                 if response is not None:
                     await self.bus.publish_outbound(response)
             else:
-                project_ref = self._project_ref_from_metadata(msg.metadata)
-                effective_key = (
-                    UNIFIED_SESSION_KEY if self._unified_session and not msg.session_key_override else msg.session_key
-                )
-                effective_key = self._scoped_session_key(project_ref, effective_key)
-                task = asyncio.create_task(self._dispatch(msg))
-                self._active_tasks.setdefault(effective_key, []).append(task)
-                task.add_done_callback(self._make_dispatch_done_callback(msg, effective_key))
+                self._schedule_dispatch(msg)
+
+    @cached_property
+    def _session_guards(self) -> weakref.WeakValueDictionary[str, SessionGuard]:
+        return weakref.WeakValueDictionary()
+
+    def _dispatch_key(self, msg: InboundMessage) -> str:
+        key = msg.session_key
+        if msg.channel == "system":
+            # A completion notification is a writer for the originating conversation.
+            key = msg.chat_id if ":" in msg.chat_id else "cli:direct"
+        elif getattr(self, "_unified_session", False) and not msg.session_key_override:
+            key = UNIFIED_SESSION_KEY
+        return self._scoped_session_key(self._project_ref_from_metadata(msg.metadata), key)
+
+    def _schedule_dispatch(self, msg: InboundMessage) -> None:
+        key = self._dispatch_key(msg)
+        task = asyncio.create_task(self._dispatch(msg))
+        self._active_tasks.setdefault(key, []).append(task)
+        task.add_done_callback(self._make_dispatch_done_callback(msg, key))
 
     def _make_dispatch_done_callback(
         self, msg: InboundMessage, effective_key: str
@@ -1713,6 +1880,8 @@ class BaseAgentLoop:
             active = self._active_tasks.get(effective_key, [])
             if task in active:
                 active.remove(task)
+                if not active:
+                    self._active_tasks.pop(effective_key, None)
             if task.cancelled():
                 return
             try:
@@ -1784,16 +1953,41 @@ class BaseAgentLoop:
             emit_event("agent.stop.completed", count=total)
 
     async def _handle_stop_with_context(self, msg: InboundMessage) -> int:
-        project_ref = self._project_ref_from_metadata(msg.metadata)
-        raw_key = (
-            UNIFIED_SESSION_KEY
-            if getattr(self, "_unified_session", False) and not msg.session_key_override
-            else msg.session_key
-        )
-        scoped_key = self._scoped_session_key(project_ref, raw_key)
-        cancelled, sub_cancelled, background_cancelled = await self._cancel_session_work(
-            scoped_key, chat_id=msg.chat_id
-        )
+        scoped_key = self._dispatch_key(msg)
+        meta = msg.metadata or {}
+        # A typed /stop has its own new message ID. Only a stop frame targets
+        # a specific writer; never let a delayed click kill its successor.
+        scoped_turn = meta.get("loop_mode") == "normal" or meta.get("workflow_run_id")
+        target = meta.get("turn_id") if "_stop_request_id" in meta and scoped_turn else None
+        if isinstance(target, str) and target:
+            guard = self._session_guards.get(scoped_key)
+            if not guard:
+                return await self._stop_ack(msg, 0, 0, 0)
+            owner = guard.owner
+            task = guard.tasks.get(target)
+            if not task or not owner or target != owner.turn_id:
+                cancelled = int(bool(task and task.cancel()))
+                if task:
+                    await asyncio.gather(task, return_exceptions=True)
+                await self._side_reply(
+                    msg, "stop", owner, "Request cancelled." if cancelled else "That request is no longer active.",
+                )
+                return cancelled
+            owner.accepting = False
+            guard.drained.clear()
+            try:
+                counts = await self._cancel_session_work(
+                    scoped_key, chat_id=msg.chat_id, target_task=task, turn_id=target,
+                )
+                return await self._stop_ack(msg, *counts)
+            finally:
+                guard.drained.set()
+        counts = await self._cancel_session_work(scoped_key, chat_id=msg.chat_id)
+        return await self._stop_ack(msg, *counts)
+
+    async def _stop_ack(
+        self, msg: InboundMessage, cancelled: int, sub_cancelled: int, background_cancelled: int,
+    ) -> int:
         total = cancelled + sub_cancelled + background_cancelled
         content = f"⏹ Stopped {total} task(s)." if total else "No active task to stop."
         metadata = dict(msg.metadata or {})
@@ -1810,20 +2004,46 @@ class BaseAgentLoop:
         ))
         return total
 
-    def _get_team_chat(self):
-        orch = getattr(self, "_team_chat", None)
-        if orch is None:
-            from mira_engine.agent.team_chat import TeamChatOrchestrator
+    def _prepare_team_turn_metadata(
+        self, msg: InboundMessage, *, workflow_key: str | None = None, follow_up: bool = False,
+    ) -> str | None:
+        """Stamp speaker/stream_id metadata onto Team-profile turns before streaming starts."""
+        meta = msg.metadata if isinstance(msg.metadata, dict) else None
+        if meta is None:
+            meta = {}
+            msg.metadata = meta
+        # NativeModuleRuntime must resolve the owning attempt before choosing
+        # a speaker. The inbound profile can be stale after a reconnect.
+        if meta.get("workflow_run_id") and workflow_key is None:
+            return None
+        key = msg.session_key
+        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        if profile != "team":
+            return None
+        from mira_engine.agent.team_chat import parse_mention
 
-            orch = TeamChatOrchestrator(self)
-            self._team_chat = orch
-        return orch
+        mentioned_role, _ = parse_mention(msg.content)
+        # A live Run needs its supervisor to own approval and completion.
+        speaker = "supervisor" if workflow_key and not follow_up else mentioned_role or "supervisor"
+        if not meta.get("stream_id"):
+            if workflow_key:
+                speaker_model = self._get_model_runtime(workflow_key, role=speaker).default_model
+            else:
+                _, speaker_model, _ = self.subagents._resolve_role(speaker)
+            meta["agent_profile"] = "team"
+            meta["team_group_chat"] = True
+            meta["speaker"] = speaker
+            meta["speaker_model"] = speaker_model
+            meta["message_kind"] = "critique" if speaker == "critic" else "chat"
+            meta["stream_id"] = f"{speaker}-{uuid.uuid4().hex[:8]}"
+        return str(meta.get("speaker") or speaker)
 
     async def _cancel_session_work(
-        self, scoped_key: str, *, chat_id: str | None = None
+        self, scoped_key: str, *, chat_id: str | None = None,
+        target_task: asyncio.Task | None = None, turn_id: str | None = None,
     ) -> tuple[int, int, int]:
         """Cancel agent, subagent and background work owned by a session."""
-        tasks = self._active_tasks.pop(scoped_key, [])
+        tasks = [target_task] if target_task else self._active_tasks.pop(scoped_key, [])
         cancelled = sum(1 for t in tasks if not t.done() and t.cancel())
         for t in tasks:
             try:
@@ -1831,21 +2051,103 @@ class BaseAgentLoop:
             except (asyncio.CancelledError, Exception):
                 pass
         broker.cancel_session(scoped_key)
-        sub_cancelled = await self.subagents.cancel_by_session(scoped_key)
-        team_chat = getattr(self, "_team_chat", None)
-        if team_chat is not None:
-            sub_cancelled += await team_chat.cancel_session(scoped_key, chat_id=chat_id)
-        elif chat_id:
+        scope = {"turn_id": turn_id} if turn_id else {}
+        sub_cancelled = await self.subagents.cancel_by_session(scoped_key, **scope)
+        if chat_id:
             from mira_engine.agent.interactions import INTERACTIONS
 
             INTERACTIONS.cancel_session(chat_id)
         registry = getattr(self, "_bg_registry", None)
         background_cancelled = (
-            await registry.kill_by_session(scoped_key) if registry is not None else 0
+            await registry.kill_by_session(scoped_key, **scope) if registry is not None else 0
         )
         return cancelled, sub_cancelled, background_cancelled
 
     async def _dispatch(self, msg: InboundMessage) -> None:
+        key = self._dispatch_key(msg)
+        guard = self._session_guards.setdefault(key, SessionGuard())
+        meta = msg.metadata or {}
+        turn_id = meta.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id:
+            turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+            if msg.channel == "ui":
+                msg.metadata = {**meta, "turn_id": turn_id}
+        if turn_id in guard.tasks:
+            return  # duplicate delivery of a live request
+        task = asyncio.current_task()
+        assert task is not None
+        guard.tasks[turn_id] = task
+        try:
+            action = guard.action(msg)
+            owner = guard.owner
+            if action not in ("write", "queue"):
+                await self._handle_side_message(msg, key, action, owner)
+                return
+            if action == "queue" and owner:
+                await self._side_reply(msg, "queue", owner, "已排队，当前任务结束后执行。 / Queued after the current task.")
+            async with guard.write(msg, turn_id) as writer:
+                if action == "queue" and self.sessions.get_or_create(msg.session_key).metadata.get("_active_harness"):
+                    # A checkpoint is not a handoff to an unrelated job.
+                    await self._side_reply(
+                        msg, "queue", owner,
+                        "原工作流尚未完成，新任务未启动，请在新对话中发送。 / Workflow paused. Open a new chat for this task.",
+                    )
+                    return
+                await self._dispatch_writer(msg, writer)
+        finally:
+            guard.tasks.pop(turn_id, None)
+
+    async def _side_reply(
+        self, msg: InboundMessage, action: str, owner: Writer | None, text: str,
+    ) -> None:
+        meta = msg.metadata or {}
+        await self.bus.publish_outbound(OutboundMessage(
+            channel=msg.channel, chat_id=msg.chat_id, content=text,
+            metadata={
+                "_side_reply": True, "busy_action": action, "turn_id": meta.get("turn_id"),
+                "parent_turn_id": owner.turn_id if owner else meta.get("target_turn_id"),
+                **{k: meta[k] for k in ("project_id", "workflow_run_id") if k in meta},
+                **({"sensitivity": outbound.SENSITIVE} if (
+                    (owner and owner.sensitive) or meta.get("sensitivity") == outbound.SENSITIVE
+                ) else {}),
+            },
+        ))
+
+    async def _handle_side_message(
+        self, msg: InboundMessage, key: str, action: str, owner: Writer | None,
+    ) -> None:
+        meta = msg.metadata or {}
+        target = meta.get("target_turn_id")
+        if not owner or owner.chat_id != msg.chat_id or (target and owner.turn_id != target):
+            text = "目标任务已结束或已切换，未执行新任务。 / The target turn is no longer active."
+        elif msg.media or meta.get("selected_skill_ids") or not msg.content.strip():
+            text = "追问和补充仅支持文字，请将其他任务排队。 / Queue attachments or skills as a new task."
+        elif action == "steer":
+            if not owner.accepting:
+                text = "当前任务正在结束，请稍后重新发送。 / The writer is finishing. Please resend."
+            elif meta.get("sensitivity") == outbound.SENSITIVE and not owner.sensitive:
+                text = "不能把私密指令加入普通任务。 / Cannot steer a non-private task with private input."
+            else:
+                owner.steer(msg.content)
+                text = "补充指令已收到，将在下一步处理。 / Instruction received for the next step."
+        elif action == "ask":
+            sensitive = owner.sensitive or meta.get("sensitivity") == outbound.SENSITIVE or outbound.is_marked(session_key=key)
+            token = outbound.set_turn(outbound.TurnScope(
+                session_key=key, channel=msg.channel, chat_id=msg.chat_id,
+                sensitivity=outbound.SENSITIVE if sensitive else "normal",
+            ))
+            try:
+                jobs = self.subagents.turn_status(key, owner.turn_id)
+                text = await answer_question(self.provider, self.model, msg.content, owner, jobs)
+                await self._side_reply(msg, action, owner, self._strip_think(text) or "No answer available.")
+            finally:
+                outbound.current_turn.reset(token)
+            return
+        else:
+            text = "Unsupported busy action."
+        await self._side_reply(msg, action, owner, text)
+
+    async def _dispatch_writer(self, msg: InboundMessage, writer: Writer) -> None:
         metadata = msg.metadata or {}
         request_id = correlation_id(metadata.get("_diagnostic_request_id"))
         started = time.monotonic()
@@ -1856,12 +2158,24 @@ class BaseAgentLoop:
             # Only the UI renders turn state; other channels would print the
             # empty lifecycle messages.
             lifecycle = msg.channel == "ui"
-            turn_id = metadata.get("turn_id") if isinstance(metadata.get("turn_id"), str) else None
-            turn_id = turn_id or f"turn-{uuid.uuid4().hex[:12]}"
+            turn_id = writer.turn_id
             if lifecycle:
                 await self._publish_turn_event(msg, turn_id, "started")
+
+            async def show_wait(snapshot: dict[str, Any] | None) -> None:
+                # Activity pings are live-only: neither chat history nor LLM context.
+                await self.bus.publish_outbound(OutboundMessage(
+                    channel=msg.channel, chat_id=msg.chat_id, content="Mira is working...",
+                    metadata={
+                        **{k: metadata[k] for k in ("project_id", "workflow_run_id") if k in metadata},
+                        "turn_id": turn_id, "_progress": True, "_activity_ping": True,
+                        "_subagent_wait": snapshot,
+                    },
+                ))
+
             set_turn_stop_reason(TURN_COMPLETED)
             stop_reason: str | None = None
+            wait_token = wait_progress.set(show_wait if lifecycle else None)
             try:
                 await self._dispatch_with_context(msg)
             except asyncio.CancelledError:
@@ -1873,6 +2187,10 @@ class BaseAgentLoop:
                 emit_event("agent.dispatch.failed", level="ERROR", exception=exc)
                 raise
             finally:
+                writer.accepting = False
+                if writer.instructions and lifecycle and stop_reason != TURN_STOPPED:
+                    await self._side_reply(msg, "steer", writer, "有补充指令未执行，请重新发送。 / Unapplied instruction; please resend.")
+                wait_progress.reset(wait_token)
                 emit_event("agent.dispatch.finished",
                            duration_ms=round((time.monotonic() - started) * 1000, 2))
                 # Exactly one turn_finished per turn, however it ended, so the
@@ -1905,9 +2223,12 @@ class BaseAgentLoop:
         await self._connect_mcp()
         if getattr(self, "_unified_session", False) and not msg.session_key_override:
             msg.session_key_override = UNIFIED_SESSION_KEY
+        self._prepare_team_turn_metadata(msg)
 
         if bool((msg.metadata or {}).get("_wants_stream")):
-            stream_meta = dict(msg.metadata or {})
+            # A native Run stamps the attempt's speaker before the first
+            # token. Copy per frame, not before resolving the attempt.
+            stream_meta = msg.metadata if (msg.metadata or {}).get("workflow_run_id") else dict(msg.metadata or {})
             _final_content_streamed.set(False)
             streamed_any = False
             fallback_prefix = "MIRA_SKILL_FALLBACK_REQUIRED:"
@@ -2003,7 +2324,11 @@ class BaseAgentLoop:
                 # routed provider without token streaming), or the turn ended
                 # on text the model never produced (iteration limit, a stop
                 # guard, an error), and without it the client keeps "thinking".
-                if response is not None and (not streamed_any or not _final_content_streamed.get()):
+                if (
+                    response is not None
+                    and not (response.metadata or {}).get("_already_published")
+                    and (not streamed_any or not _final_content_streamed.get())
+                ):
                     await self.bus.publish_outbound(response)
             except asyncio.CancelledError:
                 logger.info("Task cancelled for session {}", msg.session_key)
@@ -2025,7 +2350,7 @@ class BaseAgentLoop:
         async with self._processing_lock:
             try:
                 response = await self._process_message(msg)
-                if response is not None:
+                if response is not None and not (response.metadata or {}).get("_already_published"):
                     await self.bus.publish_outbound(response)
                 elif msg.channel == "cli":
                     await self.bus.publish_outbound(OutboundMessage(
@@ -2082,7 +2407,8 @@ class BaseAgentLoop:
         their own per-session caches (e.g. token totals).
         """
         self._session_model_runtimes.pop(session_key, None)
-        self._session_model_runtimes.pop(f"{session_key}:role:supervisor", None)
+        for role in ("supervisor", "student", "critic"):
+            self._session_model_runtimes.pop(f"{session_key}:role:{role}", None)
 
     @track_token_usage
     async def _process_message(
@@ -2217,29 +2543,6 @@ class BaseAgentLoop:
             if handled is not None:
                 return handled
 
-        if (
-            meta.get("_team_group_chat_direct") is True
-            or (
-                meta.get("team_group_chat") is True
-                and meta.get("loop_mode") == "normal"
-                and project_ref is None
-            )
-        ):
-            extra_for_team = self._compose_extra_system(
-                meta.get("_ui_system_instructions"),
-                meta.get("_task_plan_guard_notice"),
-            )
-            extra_for_team = self._with_knowledge(extra_for_team, meta, project_ref)
-            await self._get_team_chat().handle_turn(
-                msg=msg,
-                session=session,
-                sessions_mgr=sessions_mgr,
-                session_key=key,
-                workspace=project_ref.project_dir if project_ref is not None else (chat_dir or self.workspace),
-                extra_system=extra_for_team,
-            )
-            return None
-
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
@@ -2271,36 +2574,80 @@ class BaseAgentLoop:
             else None,
             chat_dir=chat_dir,
         )
-        self._scope_turn_tools(meta)
+        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        self._scope_turn_tools(meta, profile=profile)
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()
 
         await project_consolidator.maybe_consolidate_by_tokens(session)
-        history = session.get_history(max_messages=self.memory_window)
-        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
-        from mira_engine.profiles import resolve_agents_source
+        is_module_run = bool(meta.get("workflow_run_id"))
+        is_team_chat = profile == "team"
+        team_speaker: str | None = None
+        team_mentioned_role: str | None = None
+        current_user_content = msg.content
+        team_presentation = None
+        if is_team_chat:
+            from mira_engine.agent.team_chat import (
+                TeamPresentationContext,
+                format_team_history_for_role,
+                parse_mention,
+                team_turn_system_prompt,
+            )
 
-        agents_filename, agents_override = resolve_agents_source(
-            profile if isinstance(profile, str) else None,
-            default_filename="AGENTS.md",
-        )
-        model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
-        resolved_speaker_model = (
-            getattr(model_runtime, "_default_model", None)
-            or getattr(model_runtime, "default_model", None)
-            or self.model
-        )
-        if meta.get("team_group_chat") is True and meta.get("speaker") == "supervisor":
-            meta["speaker_model"] = str(resolved_speaker_model)
+            self._prepare_team_turn_metadata(msg)
+            meta = msg.metadata or {}
+            team_mentioned_role, cleaned_content = parse_mention(msg.content)
+            team_speaker = meta.get("speaker") or "supervisor"
+            if team_mentioned_role == team_speaker:
+                current_user_content = cleaned_content
+            transcript = session.get_team_transcript(max_messages=60)
+            has_other_speakers = any(
+                item.get("speaker") not in (None, "user", team_speaker)
+                for item in transcript
+            )
+            if has_other_speakers and not (is_module_run and team_speaker == "supervisor"):
+                history = format_team_history_for_role(transcript, perspective=team_speaker)
+            else:
+                history = session.get_history(max_messages=self.memory_window)
+            model_runtime = self._get_model_runtime(key, role=team_speaker)
+            team_presentation = TeamPresentationContext(
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                session=session,
+                sessions_mgr=sessions_mgr,
+                wants_stream=bool(meta.get("_wants_stream")),
+                loop_mode=str(meta.get("loop_mode") or "normal"),
+                turn_id=meta.get("turn_id") if isinstance(meta.get("turn_id"), str) else None,
+                project_id=project_ref.project_id if project_ref else None,
+                project_dir=project_dir,
+                workflow_run_id=meta.get("workflow_run_id"),
+                workflow_module_type=meta.get("workflow_module_type"),
+            )
+        else:
+            history = session.get_history(max_messages=self.memory_window)
+            model_runtime = self._get_model_runtime(key)
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),
             meta.get("_task_plan_guard_notice"),
         )
+        if is_team_chat and team_speaker is not None:
+            team_prompt = team_turn_system_prompt(
+                team_speaker,
+                workspace=chat_dir or (project_ref.project_dir if project_ref else self.workspace),
+                direct_mention=(team_mentioned_role == team_speaker),
+            )
+            if is_module_run and team_speaker == "supervisor" and team_mentioned_role in {"critic", "student"}:
+                team_prompt += (
+                    f"\nThe user addressed @{team_mentioned_role}. Once permitted by this Run, "
+                    f"consult(role='{team_mentioned_role}', task=...) before synthesizing the answer. "
+                    "Request any required scope approval first."
+                )
+            extra_system = f"{extra_system}\n\n{team_prompt}" if extra_system else team_prompt
         extra_system = self._with_knowledge(extra_system, meta, project_ref)
 
         turn_skills = prepare_turn_skills(
-            ctx.skills, meta, msg.content, recent=recent_skill_names, history=history,
+            ctx.skills, meta, current_user_content, recent=recent_skill_names, history=history,
         )
         selected_skills = turn_skills.selected
         if on_progress and selected_skills:
@@ -2314,9 +2661,16 @@ class BaseAgentLoop:
         else:
             extra_system = skill_hint or None
         loaded_skills: list[str] = []
+        # Module executors already supply the profile once, inside the Run
+        # contract. Direct teammates must not inherit the Supervisor persona.
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = "AGENTS.md", None
+        if not is_module_run and profile and team_speaker not in {"student", "critic"}:
+            agents_filename, agents_override = resolve_agents_source(profile)
         initial_messages = ctx.build_messages(
             history=history,
-            current_message=msg.content,
+            current_message=current_user_content,
             loaded_skills=loaded_skills,
             media=msg.media if msg.media else None,
             channel=msg.channel, chat_id=msg.chat_id,
@@ -2390,6 +2744,17 @@ class BaseAgentLoop:
             await self._audit_turn_skills(
                 audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
             )
+        harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
+        workflow = WorkflowTurn(harness_workspace, session.metadata or {})
+        if not workflow.active and selected_skills:
+            skills = {s["name"]: s for s in ctx.skills.list_skills(filter_unavailable=False)}
+            for sk_name in selected_skills:
+                sk_meta = skills.get(sk_name)
+                if sk_meta and sk_meta.get("path"):
+                    workflow.load(sk_name, Path(sk_meta["path"]).parent)
+                    if workflow.active:
+                        break
+
         run_kwargs: dict[str, Any] = {
             "model_runtime": model_runtime,
             "on_progress": progress_cb,
@@ -2402,8 +2767,28 @@ class BaseAgentLoop:
             run_kwargs["on_stream"] = on_stream
         if on_stream_end is not None:
             run_kwargs["on_stream_end"] = on_stream_end
+
         await self._emit_activity_ping(progress_cb)
-        final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        team_scope_ctx = (
+            self.subagents.team_presentation_scope(team_presentation)
+            if is_team_chat and team_presentation is not None
+            else nullcontext()
+        )
+        if is_team_chat and team_speaker == "critic":
+            from mira_engine.agent.subagent import ROLE_CONFIGS
+
+            restrict_ctx = (
+                self.tools.restrict_to(ROLE_CONFIGS["critic"]["allowed_tools"])
+                if ROLE_CONFIGS["critic"]["allowed_tools"] is not None
+                else nullcontext()
+            )
+        else:
+            restrict_ctx = nullcontext()
+        with restrict_ctx, team_scope_ctx, workflow.bind(self.tools, getattr(self, "subagents", None)):
+            final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+
+        if isinstance(session.metadata, dict):
+            workflow.persist(session.metadata, final_content)
 
         if final_content is None:
             final_content = "I've completed processing but have no response to give."
@@ -2415,16 +2800,21 @@ class BaseAgentLoop:
                 if item not in merged:
                     merged.append(item)
             session.metadata["_recent_skills"] = merged[-10:]
+            if profile and (is_team_chat or meta.get("loop_mode") == "normal"):
+                session.metadata["agent_profile"] = profile
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
 
         self._save_turn(
             session,
             all_msgs,
             1 + len(history),
-            speaker=meta.get("speaker") if meta.get("team_group_chat") is True and isinstance(meta.get("speaker"), str) else None,
-            speaker_model=meta.get("speaker_model") if meta.get("team_group_chat") is True and isinstance(meta.get("speaker_model"), str) else None,
-            message_kind=meta.get("message_kind") if meta.get("team_group_chat") is True and isinstance(meta.get("message_kind"), str) else None,
+            speaker=team_speaker,
+            speaker_model=meta.get("speaker_model") if is_team_chat else None,
+            message_kind=meta.get("message_kind") if is_team_chat else None,
+            mid_turn_bubbles=team_presentation.mid_turn_bubbles if team_presentation is not None else None,
         )
+        if team_presentation is not None:
+            team_presentation.turn_finished = True
         sessions_mgr.save(session)
 
         if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
@@ -2437,10 +2827,30 @@ class BaseAgentLoop:
             final_content = final_content.lstrip()[len(fallback_prefix):].lstrip()
             outbound_meta["_skill_fallback_required"] = True
             outbound_meta["selected_skill_ids"] = selected_skills
-        return OutboundMessage(
+        outbound_msg = OutboundMessage(
             channel=msg.channel, chat_id=msg.chat_id, content=final_content,
             metadata=outbound_meta,
         )
+        if (
+            is_team_chat
+            and not is_module_run
+            and team_presentation is not None
+            and team_speaker != "critic"
+            and not meta.get("_skip_critic_observer")
+        ):
+            from mira_engine.agent.team_chat import run_silent_critic_observer
+
+            if on_stream is None or not _final_content_streamed.get():
+                await self.bus.publish_outbound(outbound_msg)
+                outbound_meta["_already_published"] = True
+            await run_silent_critic_observer(
+                self,
+                presentation=team_presentation,
+                workspace=chat_dir or (project_ref.project_dir if project_ref else self.workspace),
+                latest_text=final_content,
+                project_instructions=meta.get("_ui_system_instructions") if project_ref else None,
+            )
+        return outbound_msg
 
     def _save_turn(
         self,
@@ -2451,28 +2861,23 @@ class BaseAgentLoop:
         speaker: str | None = None,
         speaker_model: str | None = None,
         message_kind: str | None = None,
+        mid_turn_bubbles: list[dict[str, Any]] | None = None,
     ) -> None:
         """Save new-turn messages into session, truncating large tool results."""
+        saved_entries: list[dict[str, Any]] = []
         for m in messages[skip:]:
             entry = dict(m)
             role, content = entry.get("role"), entry.get("content")
             if role == "assistant" and not content and not entry.get("tool_calls"):
                 continue  # skip empty assistant messages — they poison session context
-            if role == "assistant" and speaker and not entry.get("speaker"):
-                entry["speaker"] = speaker
-                if speaker_model:
-                    entry["speaker_model"] = speaker_model
-                if message_kind:
-                    entry["message_kind"] = message_kind
-            elif role == "user" and speaker and not entry.get("speaker"):
-                entry["speaker"] = "user"
             if role == "tool" and isinstance(content, str) and len(content) > self._TOOL_RESULT_MAX_CHARS:
                 cap = int(getattr(self, "max_tool_result_chars", self._TOOL_RESULT_MAX_CHARS))
                 # Skill instructions stay whole so later turns keep following them.
                 if entry.get("name") == SKILL_TOOL_NAME:
                     cap = max(cap, SKILL_RESULT_MAX_CHARS)
                 if len(content) > cap:
-                    entry["content"] = content[:cap] + "\n... (truncated)"
+                    summary = compact_wait_for_history(content, cap) if entry.get("name") == "wait_subagents" else None
+                    entry["content"] = summary or content[:cap] + "\n... (truncated)"
             elif role == "user":
                 if isinstance(content, str) and content.startswith(ContextBuilder._RUNTIME_CONTEXT_TAG):
                     # Strip the runtime-context prefix, keep only the user text.
@@ -2486,6 +2891,8 @@ class BaseAgentLoop:
                     and self._AUTO_CONTINUE_MARKER in entry["content"]
                 ):
                     continue
+                if speaker:
+                    entry.setdefault("speaker", "user")
 
             # Replace base64 image blocks with text placeholders for ANY role
             # (tool/assistant/user) so they never persist in the session log:
@@ -2511,8 +2918,29 @@ class BaseAgentLoop:
                 if not filtered:
                     continue
                 entry["content"] = filtered
+            if role == "assistant" and speaker:
+                entry.setdefault("speaker", speaker)
+                if speaker_model:
+                    entry.setdefault("speaker_model", speaker_model)
+                if message_kind:
+                    entry.setdefault("message_kind", message_kind)
             entry.setdefault("timestamp", datetime.now().isoformat())
-            session.messages.append(entry)
+            saved_entries.append(entry)
+
+        if mid_turn_bubbles:
+            # Insert mid-turn delegate bubbles (Student/Critic) chronologically
+            # before the main speaker's final synthesis assistant message.
+            insert_at = len(saved_entries)
+            if saved_entries and saved_entries[-1].get("role") == "assistant" and not saved_entries[-1].get("tool_calls"):
+                insert_at = len(saved_entries) - 1
+            stamped_bubbles: list[dict[str, Any]] = []
+            for b in mid_turn_bubbles:
+                b_entry = dict(b)
+                b_entry.setdefault("timestamp", datetime.now().isoformat())
+                stamped_bubbles.append(b_entry)
+            saved_entries[insert_at:insert_at] = stamped_bubbles
+
+        session.messages.extend(saved_entries)
         session.updated_at = datetime.now()
 
     @staticmethod
@@ -2622,13 +3050,16 @@ class BaseAgentLoop:
             started = time.monotonic()
             scope_token = outbound.current_turn.set(None)
             try:
-                await self._connect_mcp()
-                response = await self._process_message(
-                    msg,
-                    session_key=session_key,
-                    on_progress=on_progress,
-                    audit_hook=audit_hook,
-                )
+                key = self._scoped_session_key(self._project_ref_from_metadata(msg.metadata), session_key)
+                guard = self._session_guards.setdefault(key, SessionGuard())
+                async with guard.write(msg, f"direct-{uuid.uuid4().hex}"):
+                    await self._connect_mcp()
+                    response = await self._process_message(
+                        msg,
+                        session_key=session_key,
+                        on_progress=on_progress,
+                        audit_hook=audit_hook,
+                    )
             except asyncio.CancelledError:
                 emit_event("agent.direct.cancelled")
                 raise

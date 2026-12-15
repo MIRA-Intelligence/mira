@@ -5,19 +5,9 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from mira_engine.profiles import (
-    is_custom_profile_id,
-    normalize_agent_profile_id,
-    read_custom_profile_agents_md,
-)
+from mira_engine.profiles import is_custom_profile_id, normalize_agent_profile_id, resolve_agents_source
 
 AgentProfile = str
-
-_PROFILE_FILES: dict[str, str] = {
-    "research": "AGENTS_RS.md",
-    "engineer": "AGENTS_EG.md",
-    "team": "AGENTS_TM.md",
-}
 
 # These sections implement the legacy linear ResearchAgentLoop workflow or
 # out-of-band scheduling. Native executors replace them with ModuleRun
@@ -65,14 +55,15 @@ def _wrap_profile_policy(profile: str, raw_markdown: str) -> str:
 @lru_cache(maxsize=3)
 def _builtin_profile_instructions(profile: str) -> str:
     templates_dir = Path(__file__).resolve().parents[1] / "templates"
-    source = (templates_dir / _PROFILE_FILES[profile]).read_text(encoding="utf-8")
+    filename, _ = resolve_agents_source(profile)
+    source = (templates_dir / filename).read_text(encoding="utf-8")
     return _wrap_profile_policy(profile, source)
 
 
 def profile_system_instructions(profile: AgentProfile) -> str:
     normalized = normalize_agent_profile(profile)
     if is_custom_profile_id(normalized):
-        custom_md = read_custom_profile_agents_md(normalized)
+        _, custom_md = resolve_agents_source(normalized)
         if custom_md:
             return _wrap_profile_policy(normalized, custom_md)
         return _builtin_profile_instructions("research")

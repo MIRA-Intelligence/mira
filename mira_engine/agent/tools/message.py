@@ -1,10 +1,16 @@
 """Message tool for sending messages to users."""
 
+import asyncio
 from contextvars import ContextVar
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from loguru import logger
+
+from mira_engine import deliveries
 from mira_engine.agent.tools.base import UNSET, Tool, turn_value
 from mira_engine.bus.events import OutboundMessage
+from mira_engine.security import outbound
 from mira_engine.security.outbound import OutboundRequest
 
 
@@ -139,6 +145,24 @@ class MessageTool(Tool):
                 "message_id": message_id,
             },
         )
+
+        if media and channel == default_channel == "ui" and chat_id == default_chat_id and deliveries.enabled():
+            try:
+                from mira_engine.agent.workflow_turn import current_workflow
+
+                scope = outbound.get_turn()
+                if scope.channel == "ui" and scope.chat_id == chat_id and scope.write_root:
+                    root = Path(scope.write_root)
+                    cards = await asyncio.wait_for(asyncio.to_thread(deliveries.capture, root, media), 5)
+                    if cards:
+                        workflow = current_workflow.get()
+                        if workflow and workflow.workspace == root and not scope.sensitive:
+                            workflow.track_attachments(cards)
+                        msg.metadata["attachments"] = cards
+                        msg.metadata["turn_id"] = default_message_id
+            except Exception:
+                # Attachment presentation is optional. Preserve the existing send path.
+                logger.debug("Could not prepare UI attachment metadata")
 
         try:
             await self._send_callback(msg)

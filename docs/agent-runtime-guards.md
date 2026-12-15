@@ -1,0 +1,187 @@
+# Agent execution and verified handoffs
+
+[Milestone 16](https://github.com/MIRA-Intelligence/mira/milestone/16) tracks the runtime changes.
+
+## What happens during a turn
+
+`BaseAgentLoop` and `AgentRunner` each create a fresh `GuardEngine` per invocation.
+They still own their respective transport and streaming logic. No mutable guard
+state lives on the shared runner, registry or provider. A new turn has a fresh
+iteration budget; a workflow checkpoint, not the repeat counter, crosses turns.
+
+* A step is a model iteration, not an HTTP retry or an individual tool. One
+  response can have several calls. A refused call still gets a tool result.
+* After two consecutive matching tool names, canonical arguments and full
+  result digests, the next request carries a warning. Attempt three is blocked
+  before execution; attempt four stops this run. Interactive calls, delegation
+  and waiting have separate semantics. Web lookup limits are per query/URL.
+* Foreground `exec` timeouts come from the host, never from matching output
+  text. Even when arguments change, the model gets recovery advice on the
+  first timeout, a count on the second, and after three timeouts without a
+  successful tool result, foreground execution pauses for the remainder of
+  this batch and the next model step. A successful diagnostic or stage change
+  clears the pause. Other tools and permitted background work remain available.
+  Commands are never automatically restarted. Exact repeats still use the
+  stricter rule above.
+* Ordinary Quick Chat delegation (`spawn` and `consult`) inherits the chat
+  working directory without creating a project. Verified assignments still
+  take their root from the workflow contract.
+* `agent.guard` events carry a reason, action and step, not arguments or file
+  contents. Repeated failures, cycles, sustained exploration, low result
+  diversity and overlapping reads are **shadow** observations. They do not stop
+  an agent or run another model. A novel output is not a correctness verdict.
+* Authorized reads still execute. Two intact reads of the same complete text
+  file, same version and same range can share one copy in the provider request.
+  Reuse requires a visible anchor after context trimming; it never alters the
+  actual tool return value. A changed file or potential mutation invalidates reuse.
+* The budget manager gives reminders on long runs. The last iteration is
+  reserved for a handoff (except ordinary one-shot invocations). Tool schemas
+  remain stable. A typed worker can submit on its last step. A free-text
+  budget handoff from a worker is not an `ok` delivery.
+* ModuleRun controls and tool visibility still apply. A workflow cannot grant a
+  read-only role write access, or expand the tools of a restricted parent.
+
+## While a turn is running
+
+`SessionGuard` admits one coordinator at a time per scoped session in the
+engine process. This is independent of the step and delivery guards: a side
+question cannot load a skill, claim a worker's receipt or complete the
+workflow. Different chats and workers of the same coordinator still run
+concurrently. This is not a cross-process or filesystem lock.
+
+Quick Chat messages have a fresh `turn_id` and, while busy, a `busy_action`:
+
+* `ask` (also the default for plain text from older clients): make one
+  tool-free model request with the question and a bounded snapshot of the
+  current stage, tool and child statuses. No transcript, raw provider errors
+  or tool results are sent. Only the UI transcript gets the side exchange.
+* `steer`: deliver text once as user input to the current coordinator at
+  its next step. An active `wait_subagents` yields running statuses without
+  killing workers. Already-running commands are not rolled back. The request
+  does not reset the step budget or bypass any gate.
+* `queue`: start a normal writer after prior writers finish, in arrival order.
+  Attachments and explicitly selected skills use this path. A paused workflow
+  checkpoint is not handed to an unrelated queued task: the user is asked to
+  open a new chat instead. The queue is in memory, not a durable scheduler.
+
+`target_turn_id` binds an ask or correction to a writer. Stale side requests
+never become writes. Replies and acknowledgements have `_side_reply: true`
+and `parent_turn_id`, not writer lifecycle events. An explicit Quick Chat
+stop frame targets its `turn_id`; a late stop cannot cancel the next writer.
+The session-wide `/stop` command still includes queued work.
+
+Codex disconnects before the first response use the provider's standard
+bounded retries. A protocol failure after response headers is not replayed,
+including via the image-stripping fallback.
+
+## Opt into a verified assignment
+
+An ordinary skill requires no changes. A workflow can add this `harness.yaml`
+beside its `SKILL.md`. Paths are relative to the resolved project root (or the
+active chat workspace if there is no project). A schema filename is relative
+to the skill directory, not the output directory.
+
+```yaml
+schema_version: 1
+name: review
+audit_log: reports/worker-events.jsonl
+max_gate_retries: 2
+stages:
+  - id: selection
+    coordinator_mode: delegate
+    required_roles: [environment, scanner]
+    markers: [reports/selection.json]
+    assignments:
+      - role: scanner
+        budget:
+          max_iterations: 40
+          reserve_finalization: 3
+        output:
+          destination: reports/selection.json
+          max_retries: 2
+          schema:
+            type: object
+            required: [selected]
+            properties:
+              selected: {type: string, minLength: 1}
+            additionalProperties: false
+```
+
+1. The coordinator calls `spawn(task=..., assignment="environment")` and
+   `spawn(task=..., assignment="scanner")`. Both must be collected. Environment
+   needs a successful return; scanner needs a verified delivery. The assignment
+   is independent of the optional Team `role`, labels and prompt text. An
+   uncollected job must be collected before retrying the same slot.
+2. Only the scanner gets `submit_result(result={"selected": "Birch"})`. Its
+   iteration limit is capped by the parent's configured limit. The reserved
+   steps only allow submission, not further exploration. Schema mismatches and
+   text-only finishes consume correction attempts, never extend the step budget.
+3. The host validates the JSON object (Draft 2020-12, local schema references
+   only), writes atomically, and returns a receipt with `path`, `sha256` and
+   `bytes`. Accepted submission ends the worker without another model call.
+4. `wait_subagents` returns host task IDs, assignment, `status`, `stop_reason`,
+   iterations, attempted tools and any delivery receipt. Only a matching,
+   collected, intact delivery satisfies the assignment; a marker or textual
+   claim alone cannot. Inspect `stop_reason` before scheduling a retry.
+5. On a subsequent turn, the host rechecks saved receipts against disk. A
+   missing or modified file reopens its assignment. Background processes do
+   not survive engine restarts. Collect outstanding IDs and reassign lost work.
+
+While a UI turn is in `wait_subagents`, `_activity_ping` frames carry
+`_subagent_wait`: elapsed and timeout seconds plus the selected jobs' short
+labels, IDs, statuses, step numbers and activity (starting, waiting for the
+model, running tools or retrying). They refresh at the start, on partial
+completion and model retry, and every ten seconds. An explicit `null` clears
+the display at exit. These frames never enter chat history or the model's
+messages. A heartbeat only confirms the wait is alive, not that a child is
+making progress. The coordinator waits for all selected jobs or the original
+deadline; a timeout still leaves unfinished jobs running.
+
+The stage author chooses the policy. Without `assignments`, `required_roles`
+keeps the legacy delegation, budget and marker rules, including free-form
+`spawn` and repeated workers for the same role. In a stage with `assignments`,
+the allowed IDs are the union of both lists. A contract upgrades the matching
+role, never an optional alternative. Failure, a different task ID, and a
+timeout do not count. A retry supersedes the previous outcome for that job.
+
+For repeated verified jobs, let an earlier helper write a project-relative
+manifest **only after validation**, e.g. `[{"module":"search","revision":"r2"}]`.
+Use the manifest as the previous stage's marker. The next stage can declare:
+
+```yaml
+assignments:
+  - role: reviewer
+    for_each: {manifest: .pipeline/reviews.json, key: module, bind: [revision]}
+    output:
+      destination: reports/review-{item}.json
+      schema:
+        type: object
+        properties:
+          module: {type: string}
+          revision: {type: string}
+          evidence: {type: string, minLength: 1}
+        required: [evidence]
+```
+
+The coordinator sees `reviewer:search`, never a bare `reviewer`. The host
+binds `module` and `revision` as required constants and writes only
+`reports/review-search.json`. Invalid, missing, empty or ambiguous task lists
+block dispatch until repaired. A changed revision invalidates the old result.
+The manifest is a routing input, not proof; recheck it against the authoritative
+workflow records in the domain gate.
+
+An assignment validates structure and recorded bytes, not scientific correctness.
+Use the workflow's `completion_gate` for domain-specific validation. A failed
+gate after its retry allowance produces a checkpoint, not a success. A question
+or an explicit blocked report can end the conversation turn without completing
+the workflow.
+
+## Verification
+
+Run `pytest tests/agent/test_guard_engine.py tests/agent/test_assignment_contract.py
+tests/agent/test_guard_context.py` in the engine environment. In the companion
+`mira-qa` checkout point `MIRA_ENGINE_DIR` to this checkout and `MIRA_ENGINE_PYTHON`
+to its interpreter. `npm run qa:governance` tests the real gateway with a local
+scripted model. `npm run qa:real -- --tags governance` runs those cases in
+Electron. `npm run qa:live -- --case live-governance-selection` requires a
+configured model and makes billable calls on synthetic data.

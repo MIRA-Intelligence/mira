@@ -9,6 +9,7 @@ import os
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,12 @@ from mira_engine.agent.tools.schema import (
     tool_parameters_schema,
 )
 from mira_engine.config.loader import get_config_path, get_home_dir
-from mira_engine.config.paths import get_media_dir, get_mind_dir, get_runtime_dir, legacy_private_sandbox_dirs
+from mira_engine.config.paths import (
+    get_media_dir,
+    get_mind_dir,
+    get_runtime_dir,
+    legacy_private_sandbox_dirs,
+)
 from mira_engine.security import outbound, vault
 from mira_engine.utils.helpers import build_image_content_blocks, detect_image_mime
 
@@ -243,6 +249,30 @@ class _FsTool(Tool):
         return fp
 
 
+@dataclass(frozen=True, slots=True)
+class ReadFileSpan:
+    """In-memory provenance of a successful, untruncated text read."""
+
+    path: str
+    resolved: Path
+    version: tuple[int, ...]
+    offset: int
+    limit: int | None
+    end: int
+    whole: bool
+
+    @staticmethod
+    def fingerprint(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class ReadFileText(str):
+    """Identical string on the wire; summaries and persisted text lose the span."""
+
+    __slots__ = ("span",)
+    span: ReadFileSpan
+
+
 @tool_parameters(
     tool_parameters_schema(
         path=StringSchema("The file path to read"),
@@ -314,11 +344,25 @@ class ReadFileTool(_FsTool):
         return data[:max_bytes], True, False
 
     def _read_sync(self, fp: Path, path: str, offset: int, limit: int | None) -> Any:
-        file_size = fp.stat().st_size
+        before = fp.stat()
+        file_size = before.st_size
         if file_size == 0:
             return f"(Empty file: {path})"
 
         with fp.open("rb") as f:
+            def verified_text(text: str, end: int, whole: bool) -> str:
+                # Bind the version to the open descriptor, not a later stat of
+                # the path (which may already point to a different file).
+                version = ReadFileSpan.fingerprint(before)
+                try:
+                    if not before.st_ino or version != ReadFileSpan.fingerprint(os.fstat(f.fileno())):
+                        return text
+                except OSError:
+                    return text
+                result = ReadFileText(text)
+                result.span = ReadFileSpan(path, fp, version, offset, limit, end, whole)
+                return result
+
             head = f.read(64)
             mime = detect_image_mime(head) or mimetypes.guess_type(path)[0]
             if mime and mime.startswith("image/"):
@@ -373,7 +417,7 @@ class ReadFileTool(_FsTool):
                             + f"\n\n... (truncated — file is {len(text_content):,} chars, limit {self._MAX_CHARS:,})"
                             + "\n(File too large)"
                         )
-                    return text_content
+                    return verified_text(text_content, 1, whole=len(first_raw) == file_size)
                 if first_trunc and b"\n" not in first_raw and not f.read(1):
                     try:
                         prefix_text = self._decode_utf8_prefix(first_raw)
@@ -396,6 +440,7 @@ class ReadFileTool(_FsTool):
             selected: list[str] = []
             chars = 0
             stopped_by_limit = False
+            truncated = False
 
             while True:
                 raw_line, line_truncated, eof = self._read_bounded_line(f, max_bytes=self._MAX_LINE_BYTES)
@@ -418,12 +463,15 @@ class ReadFileTool(_FsTool):
                 line_text = decoded.rstrip("\r\n")
                 if line_truncated:
                     line_text += " ... (line truncated)"
+                    truncated = True
                 formatted = f"{line_no}| {line_text}"
                 if selected and chars + len(formatted) + 1 > self._MAX_CHARS:
+                    truncated = True
                     stopped_by_limit = True
                     break
                 if not selected and len(formatted) > self._MAX_CHARS:
                     formatted = formatted[: self._MAX_CHARS] + " ... (line truncated)"
+                    truncated = True
                 selected.append(formatted)
                 chars += len(formatted) + 1
                 if len(selected) >= effective_limit:
@@ -435,6 +483,9 @@ class ReadFileTool(_FsTool):
 
             end = offset + len(selected) - 1
             result = "\n".join(selected)
+            # Check before counting the remaining newlines for the footer: an
+            # unterminated last line can otherwise look like a complete read.
+            whole = offset == 1 and f.tell() == file_size
 
             if file_size <= self._FAST_FULL_READ_BYTES:
                 total = line_no
@@ -460,17 +511,14 @@ class ReadFileTool(_FsTool):
                     )
                 else:
                     result += f"\n\n(End of file — {total} lines total)"
-                return result
-
-            has_more = (end < line_no) or bool(f.read(1))
-            if has_more:
+            elif end < line_no or f.read(1):
                 result += (
                     f"\n\n(Showing lines {offset}-{end} of {file_size:,}-byte file. "
                     f"Use offset={end + 1} to continue.)"
                 )
             else:
                 result += f"\n\n(End of file — {end} lines total)"
-            return result
+            return result if truncated else verified_text(result, end, whole)
 
     async def execute(
         self,

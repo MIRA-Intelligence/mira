@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -87,6 +88,106 @@ async def test_request_codex_retries_ipv4_after_connect_timeout(monkeypatch) -> 
 
     assert result == ("ok", [], "stop", {})
     assert calls == [False, True]
+
+
+_NO_RESPONSE = "Server disconnected without sending a response."
+_TOOL_EVENT = (
+    b'data: {"type":"response.output_item.done","item":{"type":"function_call",'
+    b'"call_id":"call_1","name":"lookup"}}\n\n'
+)
+
+
+@pytest.fixture
+def codex_http(monkeypatch):
+    monkeypatch.setattr(codex_provider, "ensure_oauth_state_dirs_for_runtime", lambda: None)
+    token = SimpleNamespace(access="t", account_id="acct")
+    monkeypatch.setattr(codex_provider, "get_codex_token", lambda: token)
+    handler = Mock()
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=transport))
+    delays = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr("mira_engine.providers.base.asyncio.sleep", fake_sleep)
+    return handler, delays
+
+
+@pytest.mark.asyncio
+async def test_codex_retries_disconnect_before_response_then_returns_one_tool_call(codex_http) -> None:
+    handler, delays = codex_http
+    done = b'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+    handler.side_effect = [
+        httpx.RemoteProtocolError(_NO_RESPONSE),
+        httpx.Response(200, content=_TOOL_EVENT + done),
+    ]
+
+    response = await OpenAICodexProvider().chat_with_retry([{"role": "user", "content": "hi"}])
+
+    assert handler.call_count == 2
+    assert delays == [1]
+    assert response.finish_reason == "stop"
+    assert [call.id for call in response.tool_calls] == ["call_1|fc_0"]
+
+
+@pytest.mark.asyncio
+async def test_codex_disconnect_exhausts_only_standard_retries(codex_http) -> None:
+    handler, delays = codex_http
+    handler.side_effect = httpx.RemoteProtocolError(_NO_RESPONSE)
+
+    response = await OpenAICodexProvider().chat_with_retry([{"role": "user", "content": "hi"}])
+
+    assert handler.call_count == 4
+    assert delays == [1, 2, 4]
+    assert response.finish_reason == "error"
+    assert response.error_kind == "connection"
+    assert _NO_RESPONSE in (response.content or "")
+
+
+@pytest.mark.parametrize("exc", [
+    httpx.LocalProtocolError(_NO_RESPONSE),
+    httpx.RemoteProtocolError("illegal status line: b'connection'"),
+])
+@pytest.mark.asyncio
+async def test_codex_does_not_retry_other_protocol_errors(codex_http, exc) -> None:
+    handler, delays = codex_http
+    handler.side_effect = exc
+
+    response = await OpenAICodexProvider().chat_with_retry([{"role": "user", "content": "hi"}])
+
+    assert handler.call_count == 1
+    assert delays == []
+    assert response.finish_reason == "error"
+    assert response.error_kind is None
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+@pytest.mark.parametrize("status, message", [
+    (200, _NO_RESPONSE),
+    (200, "peer closed connection without sending complete message body (incomplete chunked read)"),
+    (403, _NO_RESPONSE),
+])
+@pytest.mark.asyncio
+async def test_codex_does_not_replay_interrupted_response(codex_http, status, message, with_image) -> None:
+    class InterruptedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _TOOL_EVENT if status == 200 else b'{"error":'
+            raise httpx.RemoteProtocolError(message)
+
+    handler, delays = codex_http
+    handler.return_value = httpx.Response(status, stream=InterruptedStream())
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+    messages = [{"role": "user", "content": [image] if with_image else "hi"}]
+
+    response = await OpenAICodexProvider().chat_stream_with_retry(messages)
+
+    assert handler.call_count == 1
+    assert delays == []
+    assert response.finish_reason == "error"
+    assert response.error_should_retry is False
+    assert response.tool_calls == []
 
 
 @pytest.mark.asyncio

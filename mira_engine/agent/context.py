@@ -46,11 +46,11 @@ class ContextBuilder:
     def build_system_prompt(
         self,
         agents_filename: str = "AGENTS.md",
-        agents_override: str | None = None,
         channel: str | None = None,
         loaded_skills: list[str] | None = None,
         history: list[dict[str, Any]] | None = None,
         invoked_skills: list[str] | None = None,
+        agents_override: str | None = None,
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills.
 
@@ -319,7 +319,6 @@ class ContextBuilder:
         project_dir: str | None = None,
         run_mode: str | None = None,
         agents_filename: str = "AGENTS.md",
-        agents_override: str | None = None,
         extra_system: str | None = None,
         current_role: str = "user",
         loaded_skills: list[str] | None = None,
@@ -327,6 +326,7 @@ class ContextBuilder:
         relevant_skills: list[str] | None = None,
         invoked_skills: list[str] | None = None,
         mesh_peers_summary: str | None = None,
+        agents_override: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build the complete message list for an LLM call."""
         summary = mesh_peers_summary

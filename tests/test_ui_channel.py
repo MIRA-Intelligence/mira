@@ -2873,6 +2873,50 @@ async def test_ws_handler_stop_dispatches_control_message(
     assert handled[0]["metadata"]["turn_id"] == "turn-1"
 
 
+async def test_project_stop_and_skill_continuation_use_the_owning_run(ui_channel, monkeypatch):
+    project = "PRJ-4130"
+    (ui_channel.projects_root / project).mkdir(parents=True, exist_ok=True)
+    service = ui_channel._workflow_api._service(project)
+    run_id = service.create_run(command_id="profile", module_type="planning", enqueue=True).run_id
+    data = {
+        "session_id": project, "workflow_run_id": run_id, "loop_mode": "project",
+        "turn_id": "team-turn", "agent_profile": "team",
+    }
+    ws = _FakeWs([
+        _FakeWsMessage(web.WSMsgType.TEXT, json.dumps({**data, "type": "stop"})),
+        _FakeWsMessage(web.WSMsgType.TEXT, json.dumps({
+            **data, "type": "skill_fallback_response", "approved": True,
+        })),
+    ])
+    monkeypatch.setattr(ui_channel_mod.web, "WebSocketResponse", lambda: ws)
+    handled = []
+
+    async def capture(**kwargs):
+        handled.append(kwargs)
+
+    monkeypatch.setattr(ui_channel, "_handle_message", capture)
+    await ui_channel._ws_handler(MagicMock(spec=web.Request))
+    assert len(handled) == 2
+    for frame in handled:
+        assert frame["session_key"] == f"ui:{project}:run:{run_id}"
+        assert frame["metadata"]["workflow_run_id"] == run_id
+    assert handled[0]["content"] == "/stop"
+    assert handled[1]["metadata"]["agent_profile"] == "team"
+
+
+async def test_stopping_one_project_run_preserves_other_speaker_streams(ui_channel):
+    for run_id in ("one", "two"):
+        await ui_channel.send(OutboundMessage(
+            channel="ui", chat_id="PRJ-4131", content=run_id,
+            metadata={"workflow_run_id": run_id, "_stream_delta": True, "stream_id": "main"},
+        ))
+    await ui_channel.send(OutboundMessage(
+        channel="ui", chat_id="PRJ-4131", content="Stopped",
+        metadata={"workflow_run_id": "one", "_stop_ack": True},
+    ))
+    assert list(ui_channel._stream_buffers.values()) == [["two"]]
+
+
 async def test_ws_handler_normal_message_skips_project_runtime_state(
     ui_channel: UiChannel, monkeypatch: pytest.MonkeyPatch
 ) -> None:

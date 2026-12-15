@@ -34,7 +34,7 @@ from uuid import uuid4
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSCloseCode, web
 from loguru import logger
 
-from mira_engine import __version__
+from mira_engine import __version__, deliveries
 from mira_engine.agent.skill_plugins import SkillPluginError, SkillPluginManager
 from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.agent.interactions import INTERACTIONS
@@ -492,9 +492,12 @@ def _normalize_loop_mode(value: Any) -> str:
 
 def _normalize_agent_profile(value: Any) -> str:
     """Normalize UI agent profile (built-in or ``custom:<slug>``)."""
-    from mira_engine.profiles import normalize_agent_profile_id
+    from mira_engine.profiles import is_custom_profile_id, normalize_agent_profile_id, read_custom_profile_agents_md
 
-    return normalize_agent_profile_id(value, default="research")
+    profile = normalize_agent_profile_id(value)
+    if is_custom_profile_id(profile) and not read_custom_profile_agents_md(profile):
+        return "research"
+    return profile
 
 
 def _normalize_workflow_selection(value: Any) -> dict[str, Any] | None:
@@ -1223,6 +1226,7 @@ class UiChannel(BaseChannel):
         self._mcp_api = McpHttpApi(
             on_config_updated=self._apply_mcp_config,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
+            resolve_attachment=self._resolve_mcp_attachment,
         )
         self._account_api = AccountHttpApi(
             apply_runtime=self._apply_account_runtime,
@@ -1513,6 +1517,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/status", self._handle_status)
         self._app.router.add_get("/api/sessions", self._handle_sessions)
         self._app.router.add_get("/api/sessions/{session_id}/history", self._handle_history)
+        self._app.router.add_get("/api/sessions/{session_id}/attachments/{id}", self._handle_attachment)
         self._app.router.add_get("/api/sessions/{session_id}/skills", self._handle_skill_history)
         self._app.router.add_get("/api/sessions/{session_id}/usage", self._handle_token_usage)
         self._app.router.add_get("/api/sessions/{session_id}/send-log", self._handle_send_log)
@@ -1915,7 +1920,8 @@ class UiChannel(BaseChannel):
         metadata = self._wire_metadata(msg.metadata or {})
 
         stream_id = str(metadata.get("stream_id") or "main")
-        stream_key = (msg.chat_id, stream_id) if msg.chat_id else None
+        stream_owner = self._ui_history_key(msg.chat_id, metadata) if workflow_run_id else msg.chat_id
+        stream_key = (stream_owner, stream_id) if msg.chat_id else None
 
         # A provider retry or model fallback restarted generation: withdraw the
         # partial reply (both the client's live bubble and our pending buffer).
@@ -2002,7 +2008,7 @@ class UiChannel(BaseChannel):
         if is_stop_ack and msg.chat_id:
             for key in [
                 k for k in self._stream_buffers
-                if k == msg.chat_id or (isinstance(k, tuple) and k[0] == msg.chat_id)
+                if k == stream_owner or (isinstance(k, tuple) and k[0] == stream_owner)
             ]:
                 self._stream_buffers.pop(key, None)
         common_details = {
@@ -2483,6 +2489,10 @@ class UiChannel(BaseChannel):
                         await ws.send_json({"type": "error", "content": "session_id required"})
                         continue
                     loop_mode = _normalize_loop_mode(data.get("loop_mode"))
+                    run_id = data.get("workflow_run_id")
+                    if run_id is not None and (loop_mode != "project" or not isinstance(run_id, str) or not run_id):
+                        await ws.send_json({"type": "error", "content": "invalid workflow_run_id"})
+                        continue
                     project_dir_path = (
                         self._resolve_project_dir(session_id, create=False)
                         if loop_mode == "project"
@@ -2496,6 +2506,8 @@ class UiChannel(BaseChannel):
                         "_stop_request_id": data.get("request_id"),
                         "turn_id": data.get("turn_id"),
                     }
+                    if run_id:
+                        metadata["workflow_run_id"] = run_id
                     if project_dir_path is not None:
                         metadata.update({
                             "project_id": session_id,
@@ -2507,7 +2519,7 @@ class UiChannel(BaseChannel):
                         content="/stop",
                         media=[],
                         metadata={**metadata, "_diagnostic_request_id": data["request_id"]},
-                        session_key=f"ui:{session_id}",
+                        session_key=self._ui_history_key(session_id, metadata),
                     )
                 elif msg_type == "skill_fallback_response":
                     session_id = data.get("session_id", session_id)
@@ -2515,6 +2527,12 @@ class UiChannel(BaseChannel):
                         await ws.send_json({"type": "error", "content": "session_id required"})
                         continue
                     approved = bool(data.get("approved"))
+                    loop_mode = _normalize_loop_mode(data.get("loop_mode"))
+                    run_id = data.get("workflow_run_id")
+                    if run_id is not None and (loop_mode != "project" or not isinstance(run_id, str) or not run_id):
+                        await ws.send_json({"type": "error", "content": "invalid workflow_run_id"})
+                        continue
+                    run_scope = {"workflow_run_id": run_id} if run_id else {}
                     selected_skill_ids = data.get("selected_skill_ids")
                     if not isinstance(selected_skill_ids, list):
                         selected_skill_ids = []
@@ -2534,15 +2552,17 @@ class UiChannel(BaseChannel):
                             "type": "response",
                             "session_id": session_id,
                             "content": "Skill fallback cancelled.",
-                            "metadata": {"_skill_fallback_cancelled": True},
+                            "metadata": {"_skill_fallback_cancelled": True, **run_scope},
                         })
                         continue
-                    loop_mode = _normalize_loop_mode(data.get("loop_mode"))
                     project_dir_path = (
                         self._resolve_project_dir(session_id, create=False)
                         if loop_mode == "project"
                         else None
                     )
+                    if run_id and not project_dir_path:
+                        await ws.send_json({"type": "error", "content": "project not found", "metadata": run_scope})
+                        continue
                     self._clients[session_id] = ws
                     self._client_project_dirs[session_id] = project_dir_path
                     self._audit(
@@ -2555,6 +2575,8 @@ class UiChannel(BaseChannel):
                     metadata = {
                         "source": "ui",
                         "loop_mode": loop_mode,
+                        "agent_profile": _normalize_agent_profile(data.get("agent_profile")),
+                        **run_scope,
                         "turn_id": data.get("turn_id"),
                         "selected_skill_ids": selected_skill_ids,
                         "_skill_fallback_approved": True,
@@ -2571,7 +2593,7 @@ class UiChannel(BaseChannel):
                         content="The user approved the proposed Skill fallback. Continue only with that fallback.",
                         media=[],
                         metadata={**metadata, "_diagnostic_request_id": data["request_id"]},
-                        session_key=f"ui:{session_id}",
+                        session_key=self._ui_history_key(session_id, metadata),
                     )
                 elif msg_type == "message":
                     session_id = data.get("session_id", session_id)
@@ -2592,6 +2614,14 @@ class UiChannel(BaseChannel):
                     chat_commands: list[str] = []
                     allow_result_write = bool(data.get("allow_result_write"))
                     turn_id = data.get("turn_id")
+                    busy_action = data.get("busy_action")
+                    target_turn_id = data.get("target_turn_id")
+                    if busy_action is not None and (
+                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue")
+                        or (target_turn_id is not None and not isinstance(target_turn_id, str))
+                    ):
+                        await ws.send_json({"type": "error", "content": "invalid busy action or target"})
+                        continue
                     selected_skill_ids = data.get("selected_skill_ids")
                     if not isinstance(selected_skill_ids, list):
                         selected_skill_ids = []
@@ -2626,6 +2656,10 @@ class UiChannel(BaseChannel):
                             )
                             continue
                         project_dir = str(project_dir_path)
+                        if "agent_profile" not in data:
+                            agent_profile = _normalize_agent_profile(
+                                self._ensure_project_meta(project_dir_path).get("agent_profile")
+                            )
                         meta = self._persist_project_runtime_preferences(
                             project_dir_path,
                             run_mode=run_mode,
@@ -2775,9 +2809,11 @@ class UiChannel(BaseChannel):
                         # turn under the workspace-level session log so history loads.
                         normal_sessions = self._get_session_manager(self.workspace)
                         user_event_meta: dict[str, Any] = {"_user": True}
+                        if busy_action:
+                            user_event_meta.update(busy_action=busy_action, turn_id=turn_id)
                         if agent_profile == "team":
                             user_event_meta["speaker"] = "user"
-                        if "agent_profile" in data:
+                        if "agent_profile" in data and not busy_action and not self._active_turns.get(session_id):
                             sess = normal_sessions.get_or_create(f"ui:{session_id}")
                             if sess.metadata.get("agent_profile") != agent_profile:
                                 sess.metadata["agent_profile"] = agent_profile
@@ -2801,6 +2837,10 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
+                    if busy_action:
+                        metadata["busy_action"] = busy_action
+                        if target_turn_id:
+                            metadata["target_turn_id"] = target_turn_id
                     if agent_profile == "team":
                         metadata["team_group_chat"] = True
                     if wants_stream:
@@ -3256,6 +3296,18 @@ class UiChannel(BaseChannel):
         )
         session = manager.get_or_create(session_key)
         ui_entries = manager.get_ui_history(session_key)
+        for entry in ui_entries:
+            meta = entry.get("metadata") or {}
+            if "attachments" not in meta:
+                continue
+            entry["metadata"] = meta = dict(meta)
+            raw = meta.pop("attachments")
+            if not deliveries.enabled() or meta.get("_user") or not isinstance(raw, list):
+                continue
+            active = str(meta.get("turn_id")) in self._active_turns.get(session_id, {})
+            cards = [deliveries.describe(item, session.metadata, active) for item in raw[:deliveries.MAX_ATTACHMENTS]]
+            if any(cards):
+                meta["attachments"] = [card for card in cards if card]
         merged: list[dict[str, Any]] = list(ui_entries)
         seen_exact = {self._history_entry_key(entry) for entry in merged}
         seen_soft = {self._history_entry_soft_key(entry) for entry in merged}
@@ -3628,6 +3680,89 @@ class UiChannel(BaseChannel):
             return web.json_response({"error": "skill history unavailable"}, status=500)
         return web.json_response({"session_id": session_id, **page})
 
+    async def _attachment(self, session_id: str, attachment_id: str) -> tuple[Path, dict]:
+        """Resolve by recorded assistant message, never by a path supplied by a card."""
+        missing = web.HTTPNotFound(text='{"error":"Attachment not found"}', content_type="application/json")
+        if not deliveries.enabled():
+            raise missing
+        try:
+            if validate_project_id(session_id) != session_id:
+                raise ValueError
+            project = self._resolve_project_dir(session_id)
+            root = project or self._chat_folder(session_id)
+        except (ValueError, OSError, RuntimeError):
+            raise missing from None
+        history = project or self.workspace
+        if not history:
+            raise missing
+        # The coordinator commits gate results after sending the message. Never
+        # resolve an installation against the UI writer's pre-gate cache.
+        session = await asyncio.to_thread(lambda: SessionManager(history).get_or_create(f"ui:{session_id}"))
+        for entry in reversed(session.ui_events):
+            if entry.get("role") != "assistant" or entry.get("type") != "response":
+                continue
+            meta = entry.get("metadata")
+            if not isinstance(meta, dict) or meta.get("_user") or not isinstance(meta.get("attachments"), list):
+                continue
+            for raw in meta["attachments"][:deliveries.MAX_ATTACHMENTS]:
+                if not isinstance(raw, dict) or raw.get("id") != attachment_id:
+                    continue
+                active = str(meta.get("turn_id")) in self._active_turns.get(session_id, {})
+                card = deliveries.describe(raw, session.metadata, active)
+                if card:
+                    return root, card
+        raise missing
+
+    async def _resolve_mcp_attachment(self, session_id: str, attachment_id: str) -> tuple[Path, str]:
+        root, card = await self._attachment(session_id, attachment_id)
+        if (card["kind"] != "mcp_bundle" or card["verification"] != "verified"
+                or self._chat_is_private(session_id) or is_marked(project_dir=root)):
+            raise web.HTTPForbidden(text='{"error":"No verified MCP delivery for this session"}',
+                                    content_type="application/json")
+        try:
+            path = deliveries.local_file(root, card["path"])
+        except (OSError, ValueError, RuntimeError):
+            raise web.HTTPConflict(text='{"error":"Attachment changed or missing"}',
+                                   content_type="application/json") from None
+        # The installer verifies the digest while copying into its private staging area.
+        return path, card["sha256"]
+
+    async def _handle_attachment(self, request: web.Request) -> web.StreamResponse:
+        root, card = await self._attachment(request.match_info["session_id"], request.match_info["id"])
+        stream, status = await asyncio.to_thread(deliveries.checked_file, root, card)
+        download = request.query.get("download") == "1"
+        contents = request.query.get("contents") == "1"
+        headers = {"Cache-Control": "no-store"}
+        if not stream:
+            return web.json_response(status, headers=headers, status=409 if download or contents else 200)
+        with stream:
+            if contents:
+                if card["kind"] != "mcp_bundle" or download:
+                    return web.json_response({"error": "Not a bundle preview"}, status=400)
+                try:
+                    listing = await asyncio.to_thread(deliveries.archive_contents, stream)
+                except (OSError, ValueError, zipfile.BadZipFile):
+                    return web.json_response({"error": "Cannot read archive"}, status=409)
+                return web.json_response(listing, headers=headers)
+            if not download:
+                if status["kind"] == "mcp_bundle" and status["verification"] == "verified":
+                    job = self._mcp_api.attachment_job(request.match_info["session_id"], status["id"])
+                    if job:
+                        status["install_job_id"] = job
+                return web.json_response(status, headers=headers)
+            # Send the same open file that was hashed, even if its path is replaced.
+            response = web.StreamResponse(headers={
+                **headers, "Content-Disposition": _attachment_disposition(card["name"]),
+                "Content-Type": "application/octet-stream", "X-Content-Type-Options": "nosniff",
+                "Content-Length": str(card["size"]),
+            })
+            await response.prepare(request)
+            if request.method != "HEAD":
+                while chunk := await asyncio.to_thread(stream.read, 256 * 1024):
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
+
     async def _handle_history(self, request: web.Request) -> web.Response:
         session_id = request.match_info.get("session_id", "").strip()
         if not session_id:
@@ -3658,7 +3793,7 @@ class UiChannel(BaseChannel):
                 f"ui:{session_id}"
             ).metadata
             if isinstance(session_meta.get("agent_profile"), str):
-                response_payload["agent_profile"] = session_meta["agent_profile"]
+                response_payload["agent_profile"] = _normalize_agent_profile(session_meta["agent_profile"])
         return web.json_response(response_payload)
 
     async def _handle_chat_context_preview(self, request: web.Request) -> web.Response:
@@ -4120,7 +4255,7 @@ class UiChannel(BaseChannel):
         return web.json_response(
             {
                 "builtin": list(BUILTIN_PROFILES),
-                "custom": list_custom_profiles(),
+                "custom": await asyncio.to_thread(list_custom_profiles),
                 "templates": {
                     "zh": DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
                     "en": DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
@@ -4140,7 +4275,7 @@ class UiChannel(BaseChannel):
 
         name = body.get("name")
         content = body.get("content")
-        description = body.get("description") or ""
+        description = body.get("description", "")
         slug = body.get("slug")
         if not isinstance(name, str) or not isinstance(content, str):
             return web.json_response({"error": "name and content are required strings"}, status=400)

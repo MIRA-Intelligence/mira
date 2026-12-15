@@ -57,6 +57,11 @@ class RoutedProviderManager:
         self._successful_models: list[str] = []
         self._failed_models: set[str] = set()
 
+    @property
+    def default_model(self) -> str:
+        """The configured model for this route, including a Team role override."""
+        return self._default_model
+
     async def resolve(
         self, messages: list[dict[str, Any]], iteration: int = 1
     ) -> tuple[LLMProvider, RoutedModel]:

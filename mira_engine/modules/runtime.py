@@ -43,7 +43,7 @@ class NativeModuleRuntime:
         on_stream_end: Callable[..., Awaitable[None]] | None = None,
         audit_hook: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> OutboundMessage | None:
-        metadata = dict(msg.metadata or {})
+        metadata = msg.metadata or {}
         run_id = metadata.get("workflow_run_id")
         project_ref = loop._project_ref_from_metadata(metadata)
         if not isinstance(run_id, str) or not run_id or project_ref is None:
@@ -60,13 +60,14 @@ class NativeModuleRuntime:
                 candidate
                 for candidate in reversed(run.attempts)
                 if candidate.attempt_id == run.attempt.current_attempt_id
+                and candidate.ended_at is None
             ),
             None,
         )
         project_document = repository.load_project_document()
         agent_profile = normalize_agent_profile(
             active_attempt.agent_profile
-            if active_attempt is not None
+            if not follow_up and active_attempt is not None
             else metadata.get("agent_profile", project_document.get("agent_profile"))
         )
         artifacts = tuple(repository.load_artifact(selected.artifact_id) for selected in run.inputs)
@@ -81,6 +82,19 @@ class NativeModuleRuntime:
         )
 
         async def invoke(invocation: ModuleInvocation):
+            # Update only routing metadata on the inbound message: the outer
+            # dispatcher streams from it. Keep executor instructions private to
+            # the prepared message and use the same speaker on all frames.
+            metadata["agent_profile"] = agent_profile
+            metadata["workflow_module_type"] = run.module_type
+            for field in ("team_group_chat", "speaker", "speaker_model", "message_kind", "stream_id"):
+                metadata.pop(field, None)
+            if agent_profile == "team":
+                loop._prepare_team_turn_metadata(
+                    msg,
+                    workflow_key=loop._scoped_session_key(project_ref, session_key or msg.session_key),
+                    follow_up=follow_up,
+                )
             clean_metadata = {
                 key: value
                 for key, value in metadata.items()
@@ -94,76 +108,12 @@ class NativeModuleRuntime:
                 }
             }
             clean_metadata["run_mode"] = "manual"
-            clean_metadata["agent_profile"] = agent_profile
             chat_instructions = metadata.get("_workflow_chat_instructions")
-            combined_instructions = (
+            clean_metadata["_ui_system_instructions"] = (
                 f"{invocation.system_instructions}\n\n{chat_instructions}"
                 if isinstance(chat_instructions, str) and chat_instructions
                 else invocation.system_instructions
             )
-
-            on_role_output: Callable[[str, str, str], Awaitable[None]] | None = None
-            if agent_profile == "team":
-                from mira_engine.agent.team_chat import parse_mention
-
-                clean_metadata["team_group_chat"] = True
-                clean_metadata["speaker"] = "supervisor"
-                clean_metadata["message_kind"] = "chat"
-
-                if follow_up:
-                    # Completed ModuleRun follow-ups route through the full
-                    # interactive 3-role IM group chat (@Supervisor/@Critic/@Student).
-                    clean_metadata["_team_group_chat_direct"] = True
-                else:
-                    mentioned_role, _ = parse_mention(msg.content)
-                    if mentioned_role in {"critic", "student"}:
-                        combined_instructions += (
-                            f"\n\n[Team Mention Routing]: The user directly addressed @{mentioned_role.capitalize()}. "
-                            f"Use `consult(role='{mentioned_role}', ...)` to invite them to reply in the group chat "
-                            "before concluding your turn."
-                        )
-
-                    run_sessions = loop._get_project_sessions(project_ref)
-                    run_session_key = session_key or msg.session_key
-
-                    async def _publish_delegate_bubble(role: str, role_model: str, text: str) -> None:
-                        kind = "critique" if role == "critic" else "task_report"
-                        bubble_meta = {
-                            "source": "ui",
-                            "loop_mode": "project",
-                            "agent_profile": "team",
-                            "team_group_chat": True,
-                            "project_id": project_ref.project_id,
-                            "project_dir": str(project_ref.project_dir),
-                            "workflow_run_id": run_id,
-                            "workflow_module_type": run.module_type,
-                            "turn_id": clean_metadata.get("turn_id"),
-                            "speaker": role,
-                            "speaker_model": role_model,
-                            "message_kind": kind,
-                            "stream_id": f"{role}-{new_id()[:8]}",
-                        }
-                        sess = run_sessions.get_or_create(run_session_key)
-                        sess.add_message(
-                            "assistant",
-                            text,
-                            speaker=role,
-                            speaker_model=role_model,
-                            message_kind=kind,
-                        )
-                        run_sessions.save(sess)
-                        await loop.bus.publish_outbound(
-                            OutboundMessage(
-                                channel=msg.channel,
-                                chat_id=msg.chat_id,
-                                content=text,
-                                metadata=bubble_meta,
-                            )
-                        )
-
-                    on_role_output = _publish_delegate_bubble
-
-            clean_metadata["_ui_system_instructions"] = combined_instructions
             clean_metadata["_audit_context"] = {
                 "project_id": project_ref.project_id,
                 "run_id": run_id,
@@ -384,7 +334,6 @@ class NativeModuleRuntime:
                 system_instructions=invocation.system_instructions,
                 execution_guard=control_guard, stop_guard=delegation_stop_guard, run_id=run_id,
                 read_paths=run_read_paths(run),
-                on_role_output=on_role_output,
             )
             with (
                 loop.tools.restrict_to(visible_tools, execution_guard=control_guard),

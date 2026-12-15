@@ -11,6 +11,7 @@ import shutil
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +27,9 @@ from mira_engine.agent.tools.mcp import (
 )
 from mira_engine.config import loader as config_loader
 from mira_engine.config.schema import Config, MCPServerConfig
+from mira_engine.mcp_hub import tools as generic
 from mira_engine.runtime.python_env import PythonEnvError
 from mira_engine.security import host_policy
-
-from mira_engine.mcp_hub import tools as generic
 
 from . import bundle
 from .catalog import build_server_config, catalog_entry, catalog_payload, startup_timeout
@@ -48,6 +48,16 @@ _EDITABLE = {"command", "args", "url", "tool_timeout", "enabled_tools", "permiss
 MAX_BUNDLE_UPLOAD_BYTES = 2 * 1024**3
 STAGING_MAX_AGE_S = 24 * 3600
 _KEPT_JOBS = 20
+
+
+@dataclass(frozen=True)
+class _AttachmentStage:
+    session_id: str
+    attachment_id: str
+    path: Path
+    sha256: str
+    plan: bundle.BundlePlan
+    created_at: float
 
 
 def _error(message: str, status: int, **extra: Any) -> web.Response:
@@ -92,9 +102,13 @@ class McpHttpApi:
         *,
         on_config_updated: ConfigUpdatedFn | None = None,
         audit: AuditFn | None = None,
+        resolve_attachment: Callable[[str, str], Awaitable[tuple[Path, str]]] | None = None,
     ):
         self._on_config_updated = on_config_updated
         self._audit = audit or (lambda action, details: None)
+        self._resolve_attachment = resolve_attachment
+        self._attachments: dict[str, _AttachmentStage] = {}
+        self._installing: dict[str, str] = {}  # token -> reserved server name
         self._write_lock = asyncio.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -305,6 +319,9 @@ class McpHttpApi:
         response = await self._mutate("api_mcp_server_removed", {"name": name}, change)
         # The config no longer starts it, so its files and environment can go too.
         if response.status == 200 and removed and removed[0].bundle:
+            for job in self._jobs.values():
+                if job["name"] == name:
+                    job.pop("attachment", None)
             await asyncio.to_thread(bundle.remove_bundle, removed[0].bundle)
         return response
 
@@ -324,7 +341,14 @@ class McpHttpApi:
         return web.json_response(result)
 
 
-    # ── Bundles: stage (upload or local path), then install as a background job ──
+    # ── Bundles: stage, then install as a background job ──
+
+    def attachment_job(self, session_id: str, attachment_id: str) -> str | None:
+        """Resume an explicitly confirmed installation on reload; never persist a staging token."""
+        for job in reversed(self._jobs.values()):
+            if job.get("attachment") == (session_id, attachment_id) and job["state"] != "failed":
+                return job["id"]
+        return None
 
     def _policy_error(self) -> web.Response | None:
         if self._locked():
@@ -336,28 +360,46 @@ class McpHttpApi:
         return None
 
     async def inspect_bundle(self, request: web.Request) -> web.Response:
-        """Stage a ZIP upload (multipart field ``file``) or ``{"path"}`` and return the install plan."""
+        """Stage an upload, local path or verified attachment and return the install plan."""
         if (locked := self._policy_error()) is not None:
             return locked
-        await asyncio.to_thread(_prune_staging)
+        await asyncio.to_thread(_prune_staging, set(self._installing))
+        cutoff = time.monotonic() - STAGING_MAX_AGE_S
+        self._attachments = {k: v for k, v in self._attachments.items() if v.created_at >= cutoff}
         token = bundle.new_token()
+        body = None if request.content_type.startswith("multipart/") else await self._json(request)
         try:
-            if request.content_type.startswith("multipart/"):
-                skipped = await self._stage_upload(request, token)
+            if body is not None and "attachment" in body:
+                ref = body["attachment"]
+                if set(body) != {"attachment"} or not isinstance(ref, dict) or set(ref) != {"session_id", "id"}:
+                    return _error("provide only an attachment with session_id and id", 400)
+                session_id, attachment_id = ref["session_id"], ref["id"]
+                if not isinstance(session_id, str) or not session_id.strip():
+                    return _error("attachment.session_id must be a non-empty string", 400)
+                if not isinstance(attachment_id, str) or not re.fullmatch("[0-9a-f]{32}", attachment_id):
+                    return _error("invalid attachment.id", 400)
+                if self.attachment_job(session_id, attachment_id):
+                    return _error("this attachment already has an installation; refresh the card", 409)
+                token = bundle.ATTACHMENT_PREFIX + token
+                stage = await self._stage_attachment(token, session_id.strip(), attachment_id)
+                self._attachments[token] = stage
+                plan = stage.plan
             else:
-                body = await self._json(request)
-                raw = str(body.get("path") or "").strip()
-                if not raw:
-                    return _error("upload a ZIP as 'file' or give a local 'path'", 400)
-                path = Path(raw).expanduser()
-                if path.is_dir():
-                    skipped = await asyncio.to_thread(bundle.stage_directory, path, token)
-                elif path.is_file() and path.suffix.lower() == ".zip":
-                    skipped = await asyncio.to_thread(bundle.stage_archive, path, token)
+                if body is None:
+                    skipped = await self._stage_upload(request, token)
                 else:
-                    return _error(f"not a folder or .zip file: {raw}", 400)
-            plan = await asyncio.to_thread(bundle.read_plan, token, skipped)
-        except bundle.BundleError as exc:
+                    raw = str(body.get("path") or "").strip()
+                    if not raw:
+                        return _error("upload a ZIP as 'file' or give a local 'path'", 400)
+                    path = Path(raw).expanduser()
+                    if path.is_dir():
+                        skipped = await asyncio.to_thread(bundle.stage_directory, path, token)
+                    elif path.is_file() and path.suffix.lower() == ".zip":
+                        skipped = await asyncio.to_thread(bundle.stage_archive, path, token)
+                    else:
+                        return _error(f"not a folder or .zip file: {raw}", 400)
+                plan = await asyncio.to_thread(bundle.read_plan, token, skipped)
+        except ValueError as exc:
             bundle.discard(token)
             return _error(str(exc), 400)
         except OSError as exc:
@@ -365,6 +407,25 @@ class McpHttpApi:
             return _error(f"could not read the bundle: {exc}", 400)
         self._audit("api_mcp_bundle_staged", {"token": token, "source": plan.source, "entry": plan.entry})
         return web.json_response(plan.to_dict())
+
+    async def _stage_attachment(
+        self, token: str, session_id: str, attachment_id: str, previous: _AttachmentStage | None = None,
+    ) -> _AttachmentStage:
+        if self._resolve_attachment is None:
+            raise web.HTTPForbidden(text='{"error":"MCP attachments are disabled"}', content_type="application/json")
+        path, sha256 = await self._resolve_attachment(session_id, attachment_id)
+        if previous is not None:
+            if (path, sha256) != (previous.path, previous.sha256):
+                raise bundle.BundleError("the attachment changed; inspect it again")
+            # Never install from the user-visible inspection tree, even if its plan still matches.
+            await asyncio.to_thread(bundle.discard, token)
+        try:
+            plan = await asyncio.to_thread(bundle.stage_attachment, path, token, sha256, MAX_BUNDLE_UPLOAD_BYTES)
+        except OSError as exc:
+            raise bundle.BundleError("could not read the attachment; inspect it again") from exc
+        if previous is not None and plan != previous.plan:
+            raise bundle.BundleError("the install plan changed; inspect the attachment again")
+        return _AttachmentStage(session_id, attachment_id, path, sha256, plan, time.monotonic())
 
     async def _stage_upload(self, request: web.Request, token: str) -> int:
         try:
@@ -396,7 +457,15 @@ class McpHttpApi:
             upload.unlink(missing_ok=True)
 
     async def discard_bundle(self, request: web.Request) -> web.Response:
-        await asyncio.to_thread(bundle.discard, request.match_info["token"])
+        token = request.match_info["token"]
+        if token in self._installing:
+            return _error("the bundle is already being installed", 409)
+        self._installing[token] = ""
+        self._attachments.pop(token, None)
+        try:
+            await asyncio.to_thread(bundle.discard, token)
+        finally:
+            self._installing.pop(token)
         return web.json_response({"ok": True})
 
     async def install_bundle(self, request: web.Request) -> web.Response:
@@ -405,9 +474,36 @@ class McpHttpApi:
             return locked
         token = request.match_info["token"]
         body = await self._json(request)
+        if token in self._installing:
+            return _error("the bundle is already being installed", 409)
+        # Claim the token before any asynchronous reads. The job inherits both reservations.
+        self._installing[token] = ""
+        started = False
         try:
-            plan = await asyncio.to_thread(bundle.read_plan, token)
+            response = await self._start_install(token, body)
+            started = response.status == 202
+            return response
+        except (ValueError, OSError) as exc:
+            return _error(str(exc), 400)
+        finally:
+            if not started:
+                # Validation errors can be corrected. A consumed or expired binding cannot be retried.
+                if token.startswith(bundle.ATTACHMENT_PREFIX) and token not in self._attachments:
+                    await asyncio.to_thread(bundle.discard, token)
+                self._installing.pop(token, None)
+
+    async def _start_install(self, token: str, body: dict[str, Any]) -> web.Response:
+        stage = self._attachments.get(token)
+        try:
+            if token.startswith(bundle.ATTACHMENT_PREFIX):
+                if stage is None or time.monotonic() - stage.created_at > STAGING_MAX_AGE_S:
+                    raise bundle.BundleError("unknown bundle; inspect the attachment again")
+                bundle.staged_dir(token)  # A pruned stage is no longer valid.
+                plan = stage.plan
+            else:
+                plan = await asyncio.to_thread(bundle.read_plan, token)
         except bundle.BundleError as exc:
+            self._attachments.pop(token, None)
             return _error(str(exc), 404)
         name = str(body.get("name") or plan.name).strip()
         if not _NAME.match(name):
@@ -422,14 +518,24 @@ class McpHttpApi:
         missing = [item["key"] for item in plan.inputs if item["required"] and not env.get(item["key"])]
         if missing:
             return _error(f"missing required values: {', '.join(missing)}", 400)
+        if name in self._installing.values():
+            return _error(f"'{name}' is already being installed", 409)
+        self._installing[token] = name
+        if stage is not None:
+            self._attachments.pop(token)
+            await self._stage_attachment(token, stage.session_id, stage.attachment_id, stage)
+            if self.attachment_job(stage.session_id, stage.attachment_id):
+                return _error("this attachment already has an installation; refresh the card", 409)
+        if (locked := self._policy_error()) is not None:
+            return locked
         config = config_loader.load_config(config_loader.get_config_path().expanduser().resolve())
         if name in config.tools.mcp_servers:
             return _error(f"an MCP server named '{name}' is already installed", 400)
-        if any(job["name"] == name and job["state"] == "running" for job in self._jobs.values()):
-            return _error(f"'{name}' is already being installed", 409)
 
         job = {"id": secrets.token_hex(8), "name": name, "state": "running", "log": [],
                "error": "", "test": None, "overview": None, "started_at": time.time()}
+        if stage is not None:
+            job["attachment"] = (stage.session_id, stage.attachment_id)
         self._jobs[job["id"]] = job
         for old in [j for j in self._jobs.values() if j["state"] != "running"][:-_KEPT_JOBS]:
             self._jobs.pop(old["id"], None)
@@ -446,9 +552,13 @@ class McpHttpApi:
             del job["log"][:-300]
 
         try:
-            server = await bundle.install_bundle(
-                plan, name=name, entry=entry, env=env, python_cfg=config.tools.exec.python, log=log,
-            )
+            try:
+                server = await bundle.install_bundle(
+                    plan, name=name, entry=entry, env=env, python_cfg=config.tools.exec.python, log=log,
+                )
+            finally:
+                # Also consume stages on failures before the installer moves the files.
+                await asyncio.to_thread(bundle.discard, plan.token)
             log("Registering the server")
 
             def change(cfg: Config) -> None:
@@ -471,6 +581,7 @@ class McpHttpApi:
             logger.exception("MCP bundle install failed")
             job["state"], job["error"] = "failed", f"{type(exc).__name__}: {exc}"
         finally:
+            self._installing.pop(plan.token, None)
             job["finished_at"] = time.time()
             self._audit("api_mcp_bundle_install_finished", {"name": name, "state": job["state"]})
 
@@ -485,7 +596,7 @@ def _job_payload(job: dict[str, Any]) -> dict[str, Any]:
     return {key: job[key] for key in ("id", "name", "state", "log", "error", "test", "overview")}
 
 
-def _prune_staging() -> None:
+def _prune_staging(in_use: set[str]) -> None:
     """Drop staged bundles nobody installed within a day."""
     staging = bundle.bundles_root() / ".staging"
     if not staging.is_dir():
@@ -493,7 +604,7 @@ def _prune_staging() -> None:
     cutoff = time.time() - STAGING_MAX_AGE_S
     for path in staging.iterdir():
         try:
-            if path.stat().st_mtime < cutoff:
+            if path.name not in in_use and path.stat().st_mtime < cutoff:
                 if path.is_dir():
                     shutil.rmtree(path, ignore_errors=True)
                 else:

@@ -22,15 +22,20 @@ Manifest (all fields optional)::
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
+import stat
+import tempfile
 import zipfile
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 from mira_engine.config import loader as config_loader
 from mira_engine.config.schema import MCPServerConfig, PythonRuntimeConfig
@@ -44,7 +49,9 @@ SKIPPED_DIRS = {".venv", "venv", "site-packages", "conda-meta", "__pycache__", "
                 "node_modules", ".ipynb_checkpoints", ".pytest_cache", ".mypy_cache", "__MACOSX"}
 DEFAULT_TOOL_TIMEOUT = 600  # scientific tools often run for minutes
 
-_TOKEN = re.compile(r"^[a-f0-9]{16}$")
+# Attachment tokens must never fall back to a manual install after an API restart.
+ATTACHMENT_PREFIX = "a-"
+_TOKEN = re.compile(rf"(?:{ATTACHMENT_PREFIX})?[a-f0-9]{{16}}")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ENV_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(\S*)$")
 _PYTHON_FLAG = re.compile(r"--python[= ](\d+\.\d+)")
@@ -88,27 +95,59 @@ def new_token() -> str:
 
 
 def staged_dir(token: str) -> Path:
-    if not _TOKEN.match(token):
+    if not _TOKEN.fullmatch(token):
         raise BundleError("unknown bundle")
     path = _staging_root() / token
-    if not path.is_dir():
+    if path.is_symlink() or not path.is_dir():
         raise BundleError("unknown bundle; upload it again")
     return path
 
 
 def discard(token: str) -> None:
-    if _TOKEN.match(token):
-        shutil.rmtree(_staging_root() / token, ignore_errors=True)
+    if _TOKEN.fullmatch(token):
+        path = _staging_root() / token
+        if path.is_symlink() or path.is_file():
+            with suppress(OSError):
+                path.unlink()
+        else:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def _skipped(parts: tuple[str, ...]) -> bool:
     return bool(set(parts) & SKIPPED_DIRS) or (bool(parts) and parts[-1] == ".DS_Store")
 
 
-def stage_archive(archive: Path, token: str) -> int:
+def stage_attachment(path: Path, token: str, sha256: str, max_bytes: int) -> BundlePlan:
+    """Extract only the verified private copy, never reopen the attachment as a ZIP."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.absolute() != path.resolve(strict=True):
+        raise BundleError("the attachment must be a regular file, not a symlink")
+
+    def open_source(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    _staging_root().mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(path, "rb", opener=open_source) as src, tempfile.TemporaryFile(dir=_staging_root()) as snapshot:
+        if not os.path.samestat(info, os.fstat(src.fileno())):
+            raise BundleError("the attachment changed; inspect it again")
+        remaining = max_bytes
+        while chunk := src.read(min(1024**2, remaining + 1)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise BundleError("the ZIP is larger than 2 GB")
+            snapshot.write(chunk)
+        snapshot.seek(0)
+        if hashlib.file_digest(snapshot, "sha256").hexdigest() != sha256:
+            raise BundleError("the attachment digest changed; inspect it again")
+        snapshot.seek(0)
+        skipped = stage_archive(snapshot, token)
+    return read_plan(token, skipped)
+
+
+def stage_archive(archive: Path | BinaryIO, token: str) -> int:
     """Extract a ZIP into the staging area. Returns how many entries were skipped."""
     dest = _staging_root() / token
-    dest.mkdir(parents=True, exist_ok=False)
+    dest.mkdir(mode=0o700 if token.startswith(ATTACHMENT_PREFIX) else 0o777, parents=True, exist_ok=False)
     skipped = 0
     try:
         with zipfile.ZipFile(archive) as zf:

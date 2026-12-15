@@ -3,7 +3,7 @@
 Built-in profiles:
   - ``engineer`` -> ``AGENTS_EG.md``
   - ``research`` -> ``AGENTS_RS.md``
-  - ``team``     -> ``AGENTS_TM.md`` (and multi-role Team Group Chat in Quick Chat)
+  - ``team``     -> ``AGENTS_TM.md`` (multi-role presentation in Chat and Project)
 
 Custom profiles live under ``<MIRA_HOME>/profiles/<slug>/``:
   - ``profile.json``: ``{"id": "custom:<slug>", "slug": "<slug>", "name": "...", ...}``
@@ -17,7 +17,7 @@ import json
 import os
 import re
 import secrets
-import shutil
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -136,8 +136,24 @@ def _now_iso() -> str:
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _profile_content(directory: Path) -> str | None:
+    path = directory / "AGENTS.md"
+    if directory.parent.is_symlink() or directory.is_symlink() or path.is_symlink():
+        return None
+    try:
+        if not path.is_file() or path.stat().st_size > 4 * _MAX_CONTENT_CHARS:
+            return None
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    return text if text and len(text) <= _MAX_CONTENT_CHARS else None
 
 
 def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
@@ -145,21 +161,18 @@ def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
     if not _SLUG_RE.match(slug) or slug in _BUILTIN_FILES:
         return None
     agents_file = profile_dir / "AGENTS.md"
-    if not agents_file.is_file():
-        return None
-    try:
-        content = agents_file.read_text(encoding="utf-8")
-    except OSError:
+    content = _profile_content(profile_dir)
+    if not content:
         return None
 
     meta: dict[str, Any] = {}
     meta_file = profile_dir / "profile.json"
-    if meta_file.is_file():
+    if not meta_file.is_symlink() and meta_file.is_file():
         try:
             loaded = json.loads(meta_file.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 meta = loaded
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeError, json.JSONDecodeError):
             pass
 
     name = str(meta.get("name") or slug).strip()[:_MAX_NAME_CHARS] or slug
@@ -180,7 +193,7 @@ def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
 
 def list_custom_profiles(home: Path | None = None) -> list[dict[str, Any]]:
     root = get_profiles_dir(home)
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return []
     items: list[dict[str, Any]] = []
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
@@ -205,14 +218,7 @@ def read_custom_profile_agents_md(profile_id: str, home: Path | None = None) -> 
     slug = custom_profile_slug(profile_id)
     if not slug:
         return None
-    agents_file = get_profiles_dir(home) / slug / "AGENTS.md"
-    if not agents_file.is_file():
-        return None
-    try:
-        text = agents_file.read_text(encoding="utf-8").strip()
-        return text or None
-    except OSError:
-        return None
+    return _profile_content(get_profiles_dir(home) / slug)
 
 
 def save_custom_profile(
@@ -238,22 +244,26 @@ def save_custom_profile(
 
     clean_desc = description.strip()[:_MAX_DESC_CHARS]
     root = get_profiles_dir(home)
+    if root.is_symlink():
+        raise ValueError("Profile storage must be a local directory")
 
     if slug is not None and slug.strip():
         resolved_slug = validate_custom_slug(slug)
         target_dir = root / resolved_slug
-        if not allow_overwrite and (target_dir / "AGENTS.md").exists():
+        if not allow_overwrite and target_dir.exists():
             raise FileExistsError(f"Profile '{resolved_slug}' already exists")
     else:
         base_slug = slugify_profile_name(clean_name)
         resolved_slug = base_slug
         counter = 2
-        while (root / resolved_slug / "AGENTS.md").exists():
+        while (root / resolved_slug).exists():
             suffix = f"-{counter}"
             resolved_slug = f"{base_slug[:48 - len(suffix)]}{suffix}"
             counter += 1
         target_dir = root / resolved_slug
 
+    if target_dir.is_symlink():
+        raise ValueError("Profile directory must not be a symlink")
     existing = _load_profile_dir(target_dir)
     now = _now_iso()
     created_at = (existing.get("created_at") if existing else None) or now
@@ -266,7 +276,7 @@ def save_custom_profile(
         "updated_at": now,
     }
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=allow_overwrite)
     _atomic_write_text(target_dir / "AGENTS.md", clean_content + "\n")
     _atomic_write_text(target_dir / "profile.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     loaded = _load_profile_dir(target_dir)
@@ -277,9 +287,13 @@ def save_custom_profile(
 def delete_custom_profile(profile_id_or_slug: str, home: Path | None = None) -> bool:
     slug = validate_custom_slug(profile_id_or_slug)
     target_dir = get_profiles_dir(home) / slug
-    if not target_dir.is_dir():
+    if not _profile_content(target_dir):
         return False
-    shutil.rmtree(target_dir)
+    # These are user-editable directories: never remove unrelated files.
+    (target_dir / "AGENTS.md").unlink()
+    (target_dir / "profile.json").unlink(missing_ok=True)
+    with suppress(OSError):
+        target_dir.rmdir()
     return True
 
 

@@ -144,3 +144,38 @@ async def test_profiles_http_crud_api(
 
         r5 = await client.get("/api/profiles", headers=headers)
         assert (await r5.json())["custom"] == []
+
+
+def test_deleted_profile_falls_back_without_invalidating_historical_attempt(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+
+    from mira_engine.channels.ui import _normalize_agent_profile
+    from mira_engine.workflows.models import AttemptRecord
+
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path))
+    saved = save_custom_profile(name="Reviewer", content="Review each cited result.")
+    profile = saved["id"]
+    attempt = dict(attempt_id="try-1", number=1, lease_owner="qa", started_at="now")
+    record = AttemptRecord(**attempt, agent_profile=profile)
+    assert _normalize_agent_profile(profile) == profile
+    folder = Path(saved["path"]).parent
+    (folder / "notes.txt").write_text("Keep this note.", encoding="utf-8")
+    assert delete_custom_profile(profile)
+    assert (folder / "notes.txt").read_text(encoding="utf-8") == "Keep this note."
+    assert not delete_custom_profile(profile)
+    assert _normalize_agent_profile(profile) == "research"
+    assert profile_system_instructions(profile) == profile_system_instructions("research")
+    assert AttemptRecord.model_validate_json(record.model_dump_json()).agent_profile == profile
+    for bad in ("custom:team", "custom:", "custom:../reviewer", "unknown"):
+        with pytest.raises(ValidationError):
+            AttemptRecord(**attempt, agent_profile=bad)
+
+
+def test_invalid_local_profile_does_not_break_other_profiles(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path))
+    saved = save_custom_profile(name="Working", content="Keep this profile")
+    broken = Path(saved["path"]).parent.parent / "broken"
+    broken.mkdir()
+    (broken / "AGENTS.md").write_bytes(b"\xff")
+    assert list_custom_profiles() == [saved]
+    assert resolve_agents_source("custom:broken") == ("AGENTS_RS.md", None)

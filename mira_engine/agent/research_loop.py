@@ -301,13 +301,9 @@ class ResearchAgentLoop(BaseAgentLoop):
     @staticmethod
     def _agent_profile_to_agents_filename(profile: str) -> str:
         """Map profile to its AGENTS bootstrap file."""
-        if profile == "engineer":
-            return "AGENTS_EG.md"
-        if profile == "team":
-            return "AGENTS_TM.md"
-        if profile == "research":
-            return "AGENTS_RS.md"
-        return "AGENTS_RS.md"
+        from mira_engine.profiles import resolve_agents_source
+
+        return resolve_agents_source(profile)[0]
 
     # ------------------------------------------------------------------
     # Heuristic content classifiers
@@ -1340,10 +1336,19 @@ class ResearchAgentLoop(BaseAgentLoop):
                 on_stream_end=on_stream_end,
                 audit_hook=audit_hook,
             )
-        if meta.get("loop_mode") == "normal":
+        quick_chat = meta.get("loop_mode") == "normal"
+        # Standalone Project chat can use the same presentation as Quick Chat.
+        # Native Runs above and legacy plan events keep their own controls.
+        project_team_chat = (
+            msg.channel == "ui" and meta.get("loop_mode") == "project"
+            and meta.get("agent_profile") == "team" and not meta.get("_plan_event")
+            and meta.get("run_mode") != "auto"
+        )
+        if quick_chat or project_team_chat:
             base_meta = dict(meta)
-            base_meta.pop("project_dir", None)
-            base_meta.pop("_ui_system_instructions", None)
+            if quick_chat:
+                base_meta.pop("project_dir", None)
+                base_meta.pop("_ui_system_instructions", None)
             normal_msg = InboundMessage(
                 channel=msg.channel,
                 sender_id=msg.sender_id,
@@ -1470,27 +1475,6 @@ class ResearchAgentLoop(BaseAgentLoop):
             if handled is not None:
                 return handled
 
-        if (
-            agent_profile == "team"
-            and meta.get("team_group_chat") is True
-            and not isinstance(plan_event, str)
-            and project_ref is not None
-        ):
-            extra_for_team = self._compose_extra_system(
-                meta.get("_ui_system_instructions"),
-                meta.get("_task_plan_guard_notice"),
-            )
-            extra_for_team = self._with_knowledge(extra_for_team, meta, project_ref)
-            await self._get_team_chat().handle_turn(
-                msg=msg,
-                session=session,
-                sessions_mgr=sessions_mgr,
-                session_key=key,
-                workspace=project_ref.project_dir,
-                extra_system=extra_for_team,
-            )
-            return None
-
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
@@ -1518,7 +1502,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             project_ref=project_ref,
             session_key=key,
         )
-        self._scope_turn_tools(meta)
+        self._scope_turn_tools(meta, profile=agent_profile)
         if plan_tool := self.tools.get("set_plan"):
             if hasattr(plan_tool, "set_project_dir"):
                 plan_tool.set_project_dir(project_dir)
