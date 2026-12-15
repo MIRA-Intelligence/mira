@@ -1018,11 +1018,16 @@ class BaseAgentLoop:
             from mira_engine.agent.tools.mesh import MESH_TOOL_NAMES
 
             hidden |= MESH_TOOL_NAMES
-        self.tools.hide_for_turn(hidden)
         effective_profile = (profile if profile is not None else meta.get("agent_profile")) or ""
+        team = effective_profile == "team"
+        if not team and (effective_profile or meta.get("loop_mode")):
+            # Ordinary spawn remains available, but a non-Team profile cannot
+            # select a role through the synchronous delegation path either.
+            hidden.add("consult")
+        self.tools.hide_for_turn(hidden)
         spawn_tool = self.tools.get("spawn")
         if spawn_tool is not None and hasattr(spawn_tool, "set_team_mode"):
-            spawn_tool.set_team_mode(str(effective_profile).strip().lower() == "team")
+            spawn_tool.set_team_mode(team)
 
     def _set_tool_context(
         self,
@@ -1952,7 +1957,8 @@ class BaseAgentLoop:
         meta = msg.metadata or {}
         # A typed /stop has its own new message ID. Only a stop frame targets
         # a specific writer; never let a delayed click kill its successor.
-        target = meta.get("turn_id") if "_stop_request_id" in meta and meta.get("loop_mode") == "normal" else None
+        scoped_turn = meta.get("loop_mode") == "normal" or meta.get("workflow_run_id")
+        target = meta.get("turn_id") if "_stop_request_id" in meta and scoped_turn else None
         if isinstance(target, str) and target:
             guard = self._session_guards.get(scoped_key)
             if not guard:
@@ -1998,13 +2004,17 @@ class BaseAgentLoop:
         ))
         return total
 
-    def _prepare_team_turn_metadata(self, msg: InboundMessage) -> str | None:
+    def _prepare_team_turn_metadata(
+        self, msg: InboundMessage, *, workflow_key: str | None = None, follow_up: bool = False,
+    ) -> str | None:
         """Stamp speaker/stream_id metadata onto Team-profile turns before streaming starts."""
         meta = msg.metadata if isinstance(msg.metadata, dict) else None
         if meta is None:
             meta = {}
             msg.metadata = meta
-        if meta.get("workflow_run_id"):
+        # NativeModuleRuntime must resolve the owning attempt before choosing
+        # a speaker. The inbound profile can be stale after a reconnect.
+        if meta.get("workflow_run_id") and workflow_key is None:
             return None
         key = msg.session_key
         profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
@@ -2013,9 +2023,13 @@ class BaseAgentLoop:
         from mira_engine.agent.team_chat import parse_mention
 
         mentioned_role, _ = parse_mention(msg.content)
-        speaker = mentioned_role or "supervisor"
+        # A live Run needs its supervisor to own approval and completion.
+        speaker = "supervisor" if workflow_key and not follow_up else mentioned_role or "supervisor"
         if not meta.get("stream_id"):
-            _, speaker_model, _ = self.subagents._resolve_role(speaker)
+            if workflow_key:
+                speaker_model = self._get_model_runtime(workflow_key, role=speaker).default_model
+            else:
+                _, speaker_model, _ = self.subagents._resolve_role(speaker)
             meta["agent_profile"] = "team"
             meta["team_group_chat"] = True
             meta["speaker"] = speaker
@@ -2092,6 +2106,7 @@ class BaseAgentLoop:
             metadata={
                 "_side_reply": True, "busy_action": action, "turn_id": meta.get("turn_id"),
                 "parent_turn_id": owner.turn_id if owner else meta.get("target_turn_id"),
+                **{k: meta[k] for k in ("project_id", "workflow_run_id") if k in meta},
                 **({"sensitivity": outbound.SENSITIVE} if (
                     (owner and owner.sensitive) or meta.get("sensitivity") == outbound.SENSITIVE
                 ) else {}),
@@ -2211,7 +2226,9 @@ class BaseAgentLoop:
         self._prepare_team_turn_metadata(msg)
 
         if bool((msg.metadata or {}).get("_wants_stream")):
-            stream_meta = dict(msg.metadata or {})
+            # A native Run stamps the attempt's speaker before the first
+            # token. Copy per frame, not before resolving the attempt.
+            stream_meta = msg.metadata if (msg.metadata or {}).get("workflow_run_id") else dict(msg.metadata or {})
             _final_content_streamed.set(False)
             streamed_any = False
             fallback_prefix = "MIRA_SKILL_FALLBACK_REQUIRED:"
@@ -2564,7 +2581,8 @@ class BaseAgentLoop:
                 message_tool.start_turn()
 
         await project_consolidator.maybe_consolidate_by_tokens(session)
-        is_team_chat = (profile == "team") and not meta.get("workflow_run_id")
+        is_module_run = bool(meta.get("workflow_run_id"))
+        is_team_chat = profile == "team"
         team_speaker: str | None = None
         team_mentioned_role: str | None = None
         current_user_content = msg.content
@@ -2580,15 +2598,15 @@ class BaseAgentLoop:
             self._prepare_team_turn_metadata(msg)
             meta = msg.metadata or {}
             team_mentioned_role, cleaned_content = parse_mention(msg.content)
-            team_speaker = team_mentioned_role or "supervisor"
-            if team_mentioned_role:
+            team_speaker = meta.get("speaker") or "supervisor"
+            if team_mentioned_role == team_speaker:
                 current_user_content = cleaned_content
             transcript = session.get_team_transcript(max_messages=60)
             has_other_speakers = any(
                 item.get("speaker") not in (None, "user", team_speaker)
                 for item in transcript
             )
-            if has_other_speakers:
+            if has_other_speakers and not (is_module_run and team_speaker == "supervisor"):
                 history = format_team_history_for_role(transcript, perspective=team_speaker)
             else:
                 history = session.get_history(max_messages=self.memory_window)
@@ -2602,10 +2620,13 @@ class BaseAgentLoop:
                 loop_mode=str(meta.get("loop_mode") or "normal"),
                 turn_id=meta.get("turn_id") if isinstance(meta.get("turn_id"), str) else None,
                 project_id=project_ref.project_id if project_ref else None,
+                project_dir=project_dir,
+                workflow_run_id=meta.get("workflow_run_id"),
+                workflow_module_type=meta.get("workflow_module_type"),
             )
         else:
             history = session.get_history(max_messages=self.memory_window)
-            model_runtime = self._get_model_runtime(key, role="supervisor" if profile == "team" else None)
+            model_runtime = self._get_model_runtime(key)
         extra_system = self._compose_extra_system(
             meta.get("_ui_system_instructions"),
             meta.get("_task_plan_guard_notice"),
@@ -2614,8 +2635,14 @@ class BaseAgentLoop:
             team_prompt = team_turn_system_prompt(
                 team_speaker,
                 workspace=chat_dir or (project_ref.project_dir if project_ref else self.workspace),
-                direct_mention=(team_mentioned_role is not None),
+                direct_mention=(team_mentioned_role == team_speaker),
             )
+            if is_module_run and team_speaker == "supervisor" and team_mentioned_role in {"critic", "student"}:
+                team_prompt += (
+                    f"\nThe user addressed @{team_mentioned_role}. Once permitted by this Run, "
+                    f"consult(role='{team_mentioned_role}', task=...) before synthesizing the answer. "
+                    "Request any required scope approval first."
+                )
             extra_system = f"{extra_system}\n\n{team_prompt}" if extra_system else team_prompt
         extra_system = self._with_knowledge(extra_system, meta, project_ref)
 
@@ -2634,6 +2661,13 @@ class BaseAgentLoop:
         else:
             extra_system = skill_hint or None
         loaded_skills: list[str] = []
+        # Module executors already supply the profile once, inside the Run
+        # contract. Direct teammates must not inherit the Supervisor persona.
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = "AGENTS.md", None
+        if not is_module_run and profile and team_speaker not in {"student", "critic"}:
+            agents_filename, agents_override = resolve_agents_source(profile)
         initial_messages = ctx.build_messages(
             history=history,
             current_message=current_user_content,
@@ -2641,6 +2675,8 @@ class BaseAgentLoop:
             media=msg.media if msg.media else None,
             channel=msg.channel, chat_id=msg.chat_id,
             project_dir=project_dir,
+            agents_filename=agents_filename,
+            agents_override=agents_override,
             extra_system=extra_system,
             working_dir=str(chat_dir) if chat_dir else None,
             relevant_skills=turn_skills.suggested,
@@ -2764,8 +2800,8 @@ class BaseAgentLoop:
                 if item not in merged:
                     merged.append(item)
             session.metadata["_recent_skills"] = merged[-10:]
-            if is_team_chat:
-                session.metadata["agent_profile"] = "team"
+            if profile and (is_team_chat or meta.get("loop_mode") == "normal"):
+                session.metadata["agent_profile"] = profile
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
 
         self._save_turn(
@@ -2797,6 +2833,7 @@ class BaseAgentLoop:
         )
         if (
             is_team_chat
+            and not is_module_run
             and team_presentation is not None
             and team_speaker != "critic"
             and not meta.get("_skip_critic_observer")
@@ -2811,6 +2848,7 @@ class BaseAgentLoop:
                 presentation=team_presentation,
                 workspace=chat_dir or (project_ref.project_dir if project_ref else self.workspace),
                 latest_text=final_content,
+                project_instructions=meta.get("_ui_system_instructions") if project_ref else None,
             )
         return outbound_msg
 

@@ -120,9 +120,11 @@ def _normalize_run_mode(value: Any) -> str:
 
 
 def _normalize_agent_profile(value: Any) -> str:
+    from mira_engine.profiles import is_custom_profile_id
+
     if isinstance(value, str):
         profile = value.strip().lower()
-        if profile in {"engineer", "default", "research", "team"}:
+        if profile in {"engineer", "default", "research", "team"} or is_custom_profile_id(profile):
             return profile
     return PROJECT_META_DEFAULT_AGENT_PROFILE
 

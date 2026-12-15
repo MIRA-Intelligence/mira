@@ -158,9 +158,11 @@ class ResearchAgentLoop(BaseAgentLoop):
     @staticmethod
     def _parse_agent_profile(value: object) -> str | None:
         """Parse agent profile, returning None when absent/invalid."""
+        from mira_engine.profiles import is_valid_agent_profile
+
         if isinstance(value, str):
             profile = value.strip().lower()
-            if profile in {"engineer", "research", "team"}:
+            if is_valid_agent_profile(profile):
                 return profile
         return None
 
@@ -299,13 +301,9 @@ class ResearchAgentLoop(BaseAgentLoop):
     @staticmethod
     def _agent_profile_to_agents_filename(profile: str) -> str:
         """Map profile to its AGENTS bootstrap file."""
-        if profile == "engineer":
-            return "AGENTS_EG.md"
-        if profile == "team":
-            return "AGENTS_TM.md"
-        if profile == "research":
-            return "AGENTS_RS.md"
-        return "AGENTS_RS.md"
+        from mira_engine.profiles import resolve_agents_source
+
+        return resolve_agents_source(profile)[0]
 
     # ------------------------------------------------------------------
     # Heuristic content classifiers
@@ -1338,10 +1336,19 @@ class ResearchAgentLoop(BaseAgentLoop):
                 on_stream_end=on_stream_end,
                 audit_hook=audit_hook,
             )
-        if meta.get("loop_mode") == "normal":
+        quick_chat = meta.get("loop_mode") == "normal"
+        # Standalone Project chat can use the same presentation as Quick Chat.
+        # Native Runs above and legacy plan events keep their own controls.
+        project_team_chat = (
+            msg.channel == "ui" and meta.get("loop_mode") == "project"
+            and meta.get("agent_profile") == "team" and not meta.get("_plan_event")
+            and meta.get("run_mode") != "auto"
+        )
+        if quick_chat or project_team_chat:
             base_meta = dict(meta)
-            base_meta.pop("project_dir", None)
-            base_meta.pop("_ui_system_instructions", None)
+            if quick_chat:
+                base_meta.pop("project_dir", None)
+                base_meta.pop("_ui_system_instructions", None)
             normal_msg = InboundMessage(
                 channel=msg.channel,
                 sender_id=msg.sender_id,
@@ -1372,7 +1379,12 @@ class ResearchAgentLoop(BaseAgentLoop):
             key,
             meta.get("automation_policy"),
         )
-        agents_filename = self._agent_profile_to_agents_filename(agent_profile)
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = resolve_agents_source(
+            agent_profile,
+            default_filename="AGENTS_RS.md",
+        )
 
         # Interactive plan-mode events (from /plan or the UI plan GUI) are
         # delivered as ordinary inbound messages carrying ``_plan_event`` in
@@ -1490,7 +1502,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             project_ref=project_ref,
             session_key=key,
         )
-        self._scope_turn_tools(meta)
+        self._scope_turn_tools(meta, profile=agent_profile)
         if plan_tool := self.tools.get("set_plan"):
             if hasattr(plan_tool, "set_project_dir"):
                 plan_tool.set_project_dir(project_dir)
@@ -1533,6 +1545,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             project_dir=project_dir,
             run_mode=run_mode,
             agents_filename=agents_filename,
+            agents_override=agents_override,
             extra_system=extra_system,
             relevant_skills=turn_skills.suggested,
             invoked_skills=[

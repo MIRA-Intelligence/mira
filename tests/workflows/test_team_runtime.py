@@ -43,7 +43,8 @@ def isolate_memory(tmp_path, monkeypatch):
 
 
 async def run_native(tmp_path, main, role_factory=None, *, stage="planning", profile="team",
-                     metadata_profile=None, module_data=None, streaming=False, strict=False):
+                     metadata_profile=None, module_data=None, streaming=False, strict=False,
+                     content="Verify team scope"):
     project_dir = tmp_path / "project"
     project_dir.mkdir(exist_ok=True)
     service = WorkflowService(JsonWorkflowRepository(project_dir, "QA-team"))
@@ -57,7 +58,7 @@ async def run_native(tmp_path, main, role_factory=None, *, stage="planning", pro
         session_manager=SessionManager(tmp_path), role_provider_factory=role_factory)
     async def on_stream(delta):
         pass
-    message = InboundMessage(content="Verify team scope", channel="ui", chat_id="QA-team",
+    message = InboundMessage(content=content, channel="ui", chat_id="QA-team",
         sender_id="user", metadata={
             "loop_mode": "project", "project_id": "QA-team", "project_dir": str(project_dir),
             "workflow_run_id": run_id, "agent_profile": metadata_profile or profile,
@@ -308,3 +309,102 @@ async def test_supervisor_fallback_preserves_role_provider(tmp_path):
     assert response.content == "Fallback succeeded"
     assert [c["model"] for c in supervisor.calls] == ["test/primary", "test/backup"]
     assert not main.calls
+
+
+async def test_team_module_run_emits_supervisor_and_consult_critic_bubbles(tmp_path):
+    supervisor = Provider([
+        call("consult", role="critic", task="Audit the ablation design"),
+        complete(),
+    ])
+    critic = Provider([LLMResponse(content="Critic verdict: stratify by scanner vendor.")])
+
+    def factory(role):
+        return (supervisor if role == "supervisor" else critic), f"test/{role}", (f"test/{role}",)
+
+    loop, service = await run_native(tmp_path, supervisor, factory, profile="team")
+    assert service.repository.list_runs()[0].status == "completed"
+    assert len(critic.calls) == 1
+
+    # Critic's consult reply was published to the bus as a visible team group-chat bubble.
+    emitted = []
+    while not loop.bus.outbound.empty():
+        emitted.append(loop.bus.outbound.get_nowait())
+    critic_bubbles = [
+        e for e in emitted
+        if e.metadata.get("speaker") == "critic"
+        and e.metadata.get("message_kind") == "critique"
+        and e.metadata.get("team_group_chat") is True
+    ]
+    assert len(critic_bubbles) == 1
+    assert "stratify by scanner vendor" in critic_bubbles[0].content
+    assert critic_bubbles[0].metadata["workflow_run_id"] == service.repository.list_runs()[0].run_id
+    assert critic_bubbles[0].metadata["workflow_module_type"] == "planning"
+    assert critic_bubbles[0].metadata["project_id"] == "QA-team"
+    assert critic_bubbles[0].metadata["speaker_model"] == "test/critic"
+
+    # Both Critic's consult reply and Supervisor's response are persisted with speaker metadata.
+    run_id = service.repository.list_runs()[0].run_id
+    project_dir = service.repository.project_dir
+    from mira_engine.session.manager import SessionManager
+
+    reloaded = SessionManager(project_dir).get_or_create(f"ui:QA-team:run:{run_id}")
+    critic_msgs = [
+        m for m in reloaded.messages
+        if m.get("speaker") == "critic" and m.get("message_kind") == "critique"
+    ]
+    sup_msgs = [
+        m for m in reloaded.messages
+        if m.get("speaker") == "supervisor" and m.get("speaker_model") == "test/supervisor"
+    ]
+    assert len(critic_msgs) == 1
+    assert "stratify by scanner vendor" in critic_msgs[0]["content"]
+    assert len(sup_msgs) >= 1
+
+
+async def test_running_team_run_mention_keeps_supervisor_and_approval_boundary(tmp_path):
+    supervisor = Provider([
+        call("consult", role="student", task="Attempt early work"),
+        call("request_workflow_interaction", interaction_type="approve_plan", title="Approve?",
+             prompt="Review", choices=[{"id": "approve", "label": "Approve"}], allow_freeform=True),
+    ])
+    student = Provider()
+
+    def factory(role):
+        return (supervisor if role == "supervisor" else student), f"test/{role}", (f"test/{role}",)
+
+    loop, service = await run_native(
+        tmp_path, supervisor, factory, module_data={"confirmation_policy": "required"},
+        content="@Student run the analysis",
+    )
+    assert not student.calls
+    assert service.repository.list_runs()[0].status == "waiting_input"
+    assert "consult(role='student'" in supervisor.calls[0]["messages"][0]["content"]
+    while not loop.bus.outbound.empty():
+        assert loop.bus.outbound.get_nowait().metadata.get("speaker") != "student"
+
+
+async def test_completed_run_switches_to_critic_without_reclaiming_attempt(tmp_path):
+    main = Provider([complete()])
+    critic = Provider([LLMResponse(content="Critic follow-up.")])
+
+    def factory(role):
+        assert role == "critic"
+        return critic, "test/critic", ("test/critic",)
+
+    loop, service = await run_native(tmp_path, main, factory, profile="research")
+    run = service.repository.list_runs()[0]
+    assert run.status == "completed"
+    msg = InboundMessage(
+        channel="ui", sender_id="user", chat_id="QA-team", content="@Critic check the design",
+        metadata={"agent_profile": "team", "loop_mode": "project", "project_id": "QA-team",
+                  "project_dir": str(service.repository.project_dir), "workflow_run_id": run.run_id},
+        session_key_override=f"ui:QA-team:run:{run.run_id}",
+    )
+    response = await loop._process_message(msg)
+    assert response.metadata["speaker"] == "critic"
+    assert response.metadata["speaker_model"] == "test/critic"
+    assert response.content == "Critic follow-up."
+    assert len(critic.calls) == 1
+    tools = {t["function"]["name"] for t in critic.calls[0]["tools"]}
+    assert "read_file" in tools and not tools & {"write_file", "complete_workflow_run", "exec"}
+    assert service.repository.load_run(run.run_id).attempts == run.attempts

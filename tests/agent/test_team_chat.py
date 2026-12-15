@@ -447,3 +447,51 @@ async def test_ui_channel_separates_stream_buffers_by_stream_id(tmp_path: Path) 
         ("supervisor", "Sup done."),
         ("critic", "Cri note."),
     ]
+
+
+async def test_project_team_uses_main_loop_and_preserves_project_context(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
+    project = tmp_path / "project"
+    project.mkdir()
+    sup = _ScriptedProvider([LLMResponse(content="A detailed validation plan with independent checks.")],
+                            default_model="sup-model")
+    cri = _ScriptedProvider([LLMResponse(content="Add a second cohort.")], default_model="critic-model")
+    loop = _make_team_loop(tmp_path, sup=sup, cri=cri, stu=sup)
+    msg = InboundMessage(
+        channel="ui", sender_id="user", chat_id="PRJ-99", content="Plan validation.",
+        metadata={"loop_mode": "project", "agent_profile": "team", "turn_id": "project-turn",
+                  "project_id": "PRJ-99", "project_dir": str(project),
+                  "_ui_system_instructions": "PROJECT_SPECIFIC_CONSTRAINT: keep the splits strict."},
+    )
+    await loop._dispatch_with_context(msg)
+    events = [m for m in _drain_outbound(loop.bus) if m.content and not m.metadata.get("_progress")]
+    assert [m.metadata["speaker"] for m in events] == ["supervisor", "critic"]
+    for message in events:
+        assert message.metadata["project_id"] == "PRJ-99"
+        assert message.metadata["loop_mode"] == "project"
+        assert message.metadata["turn_id"] == "project-turn"
+    for provider in (sup, cri):
+        assert len(provider.calls) == 1
+        assert "PROJECT_SPECIFIC_CONSTRAINT" in provider.calls[0][0]["content"]
+
+
+async def test_team_to_custom_switch_keeps_spawn_but_hides_roles(tmp_path, monkeypatch):
+    from mira_engine.profiles import save_custom_profile
+
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
+    profile = save_custom_profile(name="Reviewer", content="CHECK_COBALT_FILE")
+    provider = _ScriptedProvider([LLMResponse(content="ok"), LLMResponse(content="ready")],
+                                 default_model="test")
+    loop = _make_team_loop(tmp_path, sup=provider, cri=provider, stu=provider)
+    for selected in ("team", profile["id"]):
+        await loop._process_message(InboundMessage(
+            channel="ui", sender_id="user", chat_id="chat-switch", content="Hello",
+            metadata={"loop_mode": "normal", "agent_profile": selected},
+        ))
+    assert "consult" in provider.seen_tool_names[0]
+    assert "consult" not in provider.seen_tool_names[1]
+    assert "spawn" in provider.seen_tool_names[1]
+    assert "role" not in loop.tools.get("spawn").parameters["properties"]
+    assert provider.calls[1][0]["content"].count("CHECK_COBALT_FILE") == 1
+    assert "Team Group Chat Role" not in provider.calls[1][0]["content"]
+    assert SessionManager(tmp_path).get_or_create("ui:chat-switch").metadata["agent_profile"] == profile["id"]

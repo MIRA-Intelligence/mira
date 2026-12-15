@@ -341,6 +341,9 @@ class TeamPresentationContext:
     loop_mode: str = "normal"
     turn_id: str | None = None
     project_id: str | None = None
+    project_dir: str | None = None
+    workflow_run_id: str | None = None
+    workflow_module_type: str | None = None
     max_critic_interventions: int = _DEFAULT_MAX_CRITIC_INTERVENTIONS
     critic_interventions: int = 0
     delegate_ran: bool = False
@@ -371,6 +374,11 @@ class TeamPresentationContext:
             meta["turn_id"] = self.turn_id
         if self.project_id:
             meta["project_id"] = self.project_id
+        if self.project_dir:
+            meta["project_dir"] = self.project_dir
+        if self.workflow_run_id:
+            meta["workflow_run_id"] = self.workflow_run_id
+            meta["workflow_module_type"] = self.workflow_module_type
         if task_id:
             meta["task_id"] = task_id
         if task_label:
@@ -466,6 +474,7 @@ async def run_silent_critic_observer(
     workspace: Path,
     latest_text: str | None,
     max_iterations: int = 6,
+    project_instructions: str | None = None,
 ) -> str | None:
     """Post-turn read-only Critic observer; silent on ``[PASS]``, emits bubble on concrete flaws."""
     if presentation.critic_interventions >= presentation.max_critic_interventions:
@@ -502,10 +511,10 @@ async def run_silent_critic_observer(
         wants_stream=presentation.wants_stream,
         suppress_sentinel=_PASS_SENTINEL,
     )
-    full_messages = [
-        {"role": "system", "content": _SILENT_CRITIC_SYSTEM_PROMPT.format(workspace=workspace)},
-        *history,
-    ]
+    system = _SILENT_CRITIC_SYSTEM_PROMPT.format(workspace=workspace)
+    if isinstance(project_instructions, str) and project_instructions.strip():
+        system += "\n\n" + project_instructions.strip()
+    full_messages = [{"role": "system", "content": system}, *history]
     runner = AgentRunner(provider)
     max_tool_chars = int(
         getattr(

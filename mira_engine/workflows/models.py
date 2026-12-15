@@ -6,7 +6,9 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from mira_engine.profiles import is_valid_agent_profile
 
 WORKFLOW_CONTRACT_VERSION = 1
 MODULE_TYPES = ("initiation", "planning", "experiment", "delivery")
@@ -112,12 +114,20 @@ class AttemptRecord(WorkflowModel):
     started_at: str
     executor_name: str = "mira.conversation"
     executor_version: str = "1"
-    agent_profile: Literal["research", "engineer", "team"] = "research"
+    agent_profile: str = "research"
     ended_at: str | None = None
     outcome: Literal["running", "waiting_input", "paused", "completed", "failed", "cancelled"] = (
         "running"
     )
     resumed_from_checkpoint_id: str | None = None
+
+    @field_validator("agent_profile")
+    @classmethod
+    def validate_profile(cls, value: str) -> str:
+        # Attempts survive edits and deletion: validate identity, not disk state.
+        if not is_valid_agent_profile(value):
+            raise ValueError("Invalid agent profile")
+        return value.strip().lower()
 
 
 class Checkpoint(WorkflowModel):

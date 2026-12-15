@@ -860,6 +860,10 @@ class SubagentManager:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Subagent completion listener error for [{}]: {}", task_id, exc)
 
+        if suppress_system_turn:
+            # Already projected to the owning chat or Run. The host receipt
+            # above remains available to wait_subagents without a second reply.
+            return
         policy = self._delegation_policy.get()
         if policy is not None:
             # A native delegate must not trigger an unscoped legacy system turn.
@@ -870,9 +874,6 @@ class SubagentManager:
                 metadata={"project_id": project_id, "workflow_run_id": policy.run_id,
                           "_progress": True, "_subagent_result": True},
             ))
-            return
-        if suppress_system_turn:
-            logger.debug("Subagent [{}] already projected into team chat; skipping system turn", task_id)
             return
         if record is not None and record.collected:
             logger.debug("Subagent [{}] result went to wait_subagents; not announcing", task_id)
