@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import ModuleType
@@ -16,22 +17,40 @@ from mira_engine.runtime import python_env
 
 def _make_executable(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        path = path.with_suffix(".cmd")
+        path.write_text("@exit /b 0\n", encoding="utf-8")
+        return path
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return path
 
 
-def test_augmented_search_path_appends_nvm_volta_local_bin_and_preserves_order(tmp_path: Path) -> None:
+@pytest.fixture
+def node_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """Two native Node locations in expected search order."""
+    if sys.platform == "win32":
+        local, roaming = tmp_path / "Local", tmp_path / "Roaming"
+        monkeypatch.setenv("LOCALAPPDATA", str(local))
+        monkeypatch.setenv("APPDATA", str(roaming))
+        monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+        return local / "Programs" / "nodejs", roaming / "npm"
+    nvm = tmp_path / ".nvm" / "versions" / "node"
+    return nvm / "v22.11.0" / "bin", nvm / "v18.20.0" / "bin"
+
+
+def test_augmented_search_path_appends_node_volta_local_bin_and_preserves_order(
+    tmp_path: Path, node_dirs: tuple[Path, Path]
+) -> None:
     custom_first = tmp_path / "custom-first"
     custom_first.mkdir()
     local_bin = tmp_path / ".local" / "bin"
     local_bin.mkdir(parents=True)
     volta_bin = tmp_path / ".volta" / "bin"
     volta_bin.mkdir(parents=True)
-    nvm_old = tmp_path / ".nvm" / "versions" / "node" / "v18.20.0" / "bin"
-    nvm_old.mkdir(parents=True)
-    nvm_new = tmp_path / ".nvm" / "versions" / "node" / "v22.11.0" / "bin"
-    nvm_new.mkdir(parents=True)
+    preferred, fallback = node_dirs
+    fallback.mkdir(parents=True)
+    preferred.mkdir(parents=True)
 
     result = launchers.augmented_search_path(str(custom_first), home=tmp_path)
     parts = result.split(os.pathsep)
@@ -39,9 +58,9 @@ def test_augmented_search_path_appends_nvm_volta_local_bin_and_preserves_order(t
     assert parts[0] == str(custom_first)
     assert str(local_bin) in parts
     assert str(volta_bin) in parts
-    assert str(nvm_new) in parts
-    assert str(nvm_old) in parts
-    assert parts.index(str(nvm_new)) < parts.index(str(nvm_old))
+    assert str(preferred) in parts
+    assert str(fallback) in parts
+    assert parts.index(str(preferred)) < parts.index(str(fallback))
     assert len(parts) == len(set(parts))
 
 
@@ -49,7 +68,8 @@ def test_bundled_uv_satisfies_uv_and_uvx_catalog_requirements_with_bare_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     fake_uv = _make_executable(tmp_path / "meipass" / "uv")
-    monkeypatch.setattr(launchers, "augmented_search_path", lambda *a, **kw: "/nonexistent-bare-path")
+    bare_path = str(tmp_path / "nonexistent-bare-path")
+    monkeypatch.setattr(launchers, "augmented_search_path", lambda *a, **kw: bare_path)
     monkeypatch.setattr(
         python_env,
         "detect_uv",
@@ -65,26 +85,25 @@ def test_bundled_uv_satisfies_uv_and_uvx_catalog_requirements_with_bare_path(
 
 
 def test_find_launcher_discovers_npx_in_augmented_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, node_dirs: tuple[Path, Path]
 ) -> None:
-    nvm_bin = tmp_path / ".nvm" / "versions" / "node" / "v22.10.0" / "bin"
-    npx_path = _make_executable(nvm_bin / "npx")
+    npx_path = _make_executable(node_dirs[0] / "npx")
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(launchers, "detect_uv_path", lambda *, search_path=None: None)
 
     search = launchers.augmented_search_path("", home=tmp_path)
-    # Only keep tmp_path-scoped entries so the host machine's Homebrew doesn't shadow our fake nvm npx.
+    # Exclude Node installations on the host.
     scoped_search = os.pathsep.join(p for p in search.split(os.pathsep) if p.startswith(str(tmp_path)))
     found = launchers.find_launcher("npx", search_path=scoped_search)
-    assert found == str(npx_path)
+    assert found is not None and Path(found) == npx_path
 
 
 def test_resolve_stdio_launch_rewrites_uv_uvx_and_npx_with_child_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, node_dirs: tuple[Path, Path]
 ) -> None:
     fake_uv = _make_executable(tmp_path / "meipass" / "uv")
-    node_bin = tmp_path / "node-bin"
+    node_bin = node_dirs[0]
     fake_npx = _make_executable(node_bin / "npx")
     monkeypatch.setattr(launchers, "detect_uv_path", lambda *, search_path=None: str(fake_uv))
 
@@ -108,17 +127,18 @@ def test_resolve_stdio_launch_rewrites_uv_uvx_and_npx_with_child_path(
     cmd, args, env = launchers.resolve_stdio_launch(
         "npx", ["-y", "@upstash/context7-mcp"], {"CUSTOM": "1"}, search_path=str(node_bin)
     )
-    assert cmd == str(fake_npx)
+    assert Path(cmd) == fake_npx
     assert args == ["-y", "@upstash/context7-mcp"]
     assert env is not None
     assert env["CUSTOM"] == "1"
     assert env["PATH"].split(os.pathsep)[0] == str(node_bin)
 
     # 4. Explicit user PATH in cfg.env is respected untouched
+    custom_path = str(tmp_path / "custom-bin")
     _, _, custom_env = launchers.resolve_stdio_launch(
-        "npx", ["-y", "pkg"], {"PATH": "/my/custom/bin"}, search_path=str(node_bin)
+        "npx", ["-y", "pkg"], {"PATH": custom_path}, search_path=str(node_bin)
     )
-    assert custom_env == {"PATH": "/my/custom/bin"}
+    assert custom_env == {"PATH": custom_path}
 
 
 @pytest.mark.asyncio
@@ -154,8 +174,6 @@ async def test_open_mcp_session_uses_resolved_uvx_command(
     async def _fake_stdio_client(params: object):
         captured.append(params)
         yield object(), object()
-
-    import sys
 
     mod = ModuleType("mcp")
     mod.ClientSession = _FakeSession

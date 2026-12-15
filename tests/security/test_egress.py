@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
@@ -24,12 +25,18 @@ from tests.test_ui_channel import ui_channel  # noqa: F401 - fixture
 
 
 @pytest.fixture(autouse=True)
-def _fresh_proxy(monkeypatch):
-    monkeypatch.setattr(egress, "_proxy", egress.EgressProxy())
+async def _fresh_proxy(monkeypatch):
+    proxy = egress.EgressProxy()
+    monkeypatch.setattr(egress, "_proxy", proxy)
     egress.configure(None)
     yield
-    egress.proxy().shutdown()
+    # Proactor must stop listening before pytest closes the owning loop.
+    servers = tuple(proxy._servers)
+    proxy.shutdown()
     egress.configure(None)
+    for server in servers:
+        await server.wait_closed()
+    await asyncio.sleep(0)  # Run queued transport close callbacks on this loop.
 
 
 def _send_log() -> list[dict]:
@@ -91,13 +98,21 @@ def test_proxy_token_is_read_from_basic_credentials() -> None:
 # ── the proxy itself ─────────────────────────────────────────────────
 
 
-async def _request(port: int, head: str) -> bytes:
+@asynccontextmanager
+async def _connection(port: int):
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(head.encode())
-    await writer.drain()
-    data = await asyncio.wait_for(reader.read(65536), 5)
-    writer.close()
-    return data
+    try:
+        yield reader, writer
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def _request(port: int, head: str) -> bytes:
+    async with _connection(port) as (reader, writer):
+        writer.write(head.encode())
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(), 5)
 
 
 def _auth(token: str) -> str:
@@ -132,32 +147,35 @@ async def test_allowlisted_names_pointing_inside_are_refused() -> None:
     assert response.startswith(b"HTTP/1.1 403") and b"private address" in response
 
 
-async def _upstream(handler) -> tuple[asyncio.AbstractServer, int]:
-    server = await asyncio.start_server(handler, "127.0.0.1", 0)
-    return server, server.sockets[0].getsockname()[1]
+@asynccontextmanager
+async def _upstream(monkeypatch, handler):
+    async def resolve(host, _port):
+        return "127.0.0.1", ""
+
+    async def serve(reader, writer):
+        try:
+            await handler(reader, writer)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+        yield server.sockets[0].getsockname()[1]
 
 
 async def test_connect_tunnels_to_an_allowed_host(monkeypatch) -> None:
     async def echo(reader, writer):
         writer.write(await reader.read(100))
         await writer.drain()
-        writer.close()
 
-    server, port = await _upstream(echo)
-
-    async def resolve(host, _port):
-        return "127.0.0.1", ""
-
-    monkeypatch.setattr(egress, "_resolve", resolve)
     endpoint = await egress.proxy().open(outbound.TurnScope())
-    reader, writer = await asyncio.open_connection("127.0.0.1", endpoint.port)
-    writer.write(f"CONNECT pypi.org:{port} HTTP/1.1\r\n{_auth(endpoint.token)}\r\n".encode())
-    assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
-    writer.write(b"ping")
-    await writer.drain()
-    assert await asyncio.wait_for(reader.read(100), 5) == b"ping"
-    writer.close()
-    server.close()
+    async with _upstream(monkeypatch, echo) as port, _connection(endpoint.port) as (reader, writer):
+        writer.write(f"CONNECT pypi.org:{port} HTTP/1.1\r\n{_auth(endpoint.token)}\r\n".encode())
+        assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+        writer.write(b"ping")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(100), 5) == b"ping"
     assert _send_log()[-1]["decision"] == "allow"
 
 
@@ -168,18 +186,11 @@ async def test_plain_http_is_forwarded_without_proxy_credentials(monkeypatch) ->
         seen.append(await reader.readuntil(b"\r\n\r\n"))
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
         await writer.drain()
-        writer.close()
 
-    server, port = await _upstream(http)
-
-    async def resolve(host, _port):
-        return "127.0.0.1", ""
-
-    monkeypatch.setattr(egress, "_resolve", resolve)
     endpoint = await egress.proxy().open(outbound.TurnScope())
-    response = await _request(endpoint.port, f"GET http://pypi.org:{port}/simple/?q=1 HTTP/1.1\r\n"
-                                             f"Host: pypi.org\r\n{_auth(endpoint.token)}\r\n")
-    server.close()
+    async with _upstream(monkeypatch, http) as port:
+        response = await _request(endpoint.port, f"GET http://pypi.org:{port}/simple/?q=1 HTTP/1.1\r\n"
+                                                 f"Host: pypi.org\r\n{_auth(endpoint.token)}\r\n")
     assert response.endswith(b"ok")
     assert seen[0].startswith(b"GET /simple/?q=1 HTTP/1.1\r\n")
     assert b"Proxy-Authorization" not in seen[0]
@@ -216,20 +227,23 @@ async def test_the_bwrap_relay_reaches_the_proxy_socket(monkeypatch) -> None:
 
 
 def test_bwrap_argv_runs_the_relay_with_the_socket(tmp_path: Path) -> None:
-    endpoint = egress.Endpoint(token="t", port=1234, socket=Path("/tmp/mira-egress-x/proxy.sock"))
+    socket_path = tmp_path / "mira-egress-x" / "proxy.sock"
+    endpoint = egress.Endpoint(token="t", port=1234, socket=socket_path)
     spec = SandboxSpec.build(tmp_path, network="proxy")
     assert spec.network is False
     argv, env = sandbox.BwrapBackend().argv(spec.__class__(**{**spec.__dict__, "proxy": endpoint}), None, {})
     assert "--unshare-net" in argv
-    assert ("/tmp/mira-egress-x/proxy.sock", "/tmp/mira-egress-x/proxy.sock") in [
+    assert (str(socket_path), str(socket_path)) in [
         (argv[i + 1], argv[i + 2]) for i, token in enumerate(argv) if token == "--bind"]
     after = argv[argv.index("--") + 1:]
-    assert after[1:3] == ["-I", "-c"] and after[-2:] == ["/tmp/mira-egress-x/proxy.sock", str(egress.RELAY_PORT)]
+    assert after[1:3] == ["-I", "-c"] and after[-2:] == [str(socket_path), str(egress.RELAY_PORT)]
     assert env["HTTPS_PROXY"] == f"http://mira:t@127.0.0.1:{egress.RELAY_PORT}"
     assert "NO_PROXY" not in env
 
 
-def test_seatbelt_profile_reaches_only_the_proxy(tmp_path: Path) -> None:
+def test_seatbelt_profile_reaches_only_the_proxy(tmp_path: Path, monkeypatch) -> None:
+    if not hasattr(os, "confstr"):
+        monkeypatch.setattr(sandbox, "_xcrun_cache", lambda: [])
     endpoint = egress.Endpoint(token="t", port=4567, socket=None)
     spec = SandboxSpec.build(tmp_path, network="proxy")
     profile = sandbox.seatbelt_profile(spec.__class__(**{**spec.__dict__, "proxy": endpoint}))
@@ -277,6 +291,7 @@ async def test_pip_install_works_through_the_proxy(tmp_path: Path) -> None:
 
 
 def test_private_turns_stay_offline(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(shell_mod, "_IS_WINDOWS", False)  # Model a working Linux sandbox.
     monkeypatch.setattr(shell_mod, "sandbox_available", lambda network=True: (True, ""))
     monkeypatch.setattr(shell_mod, "_PLATFORM_SANDBOX", "bwrap")
     tool = ExecTool(working_dir=str(tmp_path), sandbox="bwrap", sandbox_network="proxy")
@@ -392,29 +407,22 @@ async def test_plain_http_canonicalizes_host_and_blocks_pipelined_second_request
     received = bytearray()
 
     async def upstream(reader, writer):
-        data = await asyncio.wait_for(reader.read(65536), 2)
+        data = await asyncio.wait_for(reader.read(), 2)
         received.extend(data)
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
         await writer.drain()
-        writer.close()
 
-    server, port = await _upstream(upstream)
-
-    async def resolve(host, _port):
-        return "127.0.0.1", ""
-
-    monkeypatch.setattr(egress, "_resolve", resolve)
     endpoint = await egress.proxy().open(outbound.TurnScope())
-    pipelined = (
-        f"GET http://pypi.org:{port}/simple/ HTTP/1.1\r\n"
-        f"Host: evil.internal\r\n"
-        f"Connection: keep-alive\r\n"
-        f"{_auth(endpoint.token)}\r\n"
-        f"GET http://evil.internal/secret HTTP/1.1\r\n"
-        f"Host: evil.internal\r\n\r\n"
-    )
-    response = await _request(endpoint.port, pipelined)
-    server.close()
+    async with _upstream(monkeypatch, upstream) as port:
+        pipelined = (
+            f"GET http://pypi.org:{port}/simple/ HTTP/1.1\r\n"
+            f"Host: evil.internal\r\n"
+            f"Connection: keep-alive\r\n"
+            f"{_auth(endpoint.token)}\r\n"
+            f"GET http://evil.internal/secret HTTP/1.1\r\n"
+            f"Host: evil.internal\r\n\r\n"
+        )
+        response = await _request(endpoint.port, pipelined)
 
     assert response.endswith(b"ok")
     text = received.decode("latin-1")
@@ -429,28 +437,21 @@ async def test_plain_http_post_forwards_exact_content_length_only(monkeypatch) -
     received = bytearray()
 
     async def upstream(reader, writer):
-        data = await asyncio.wait_for(reader.read(65536), 2)
+        data = await asyncio.wait_for(reader.read(), 2)
         received.extend(data)
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
         await writer.drain()
-        writer.close()
 
-    server, port = await _upstream(upstream)
-
-    async def resolve(host, _port):
-        return "127.0.0.1", ""
-
-    monkeypatch.setattr(egress, "_resolve", resolve)
     endpoint = await egress.proxy().open(outbound.TurnScope())
-    req = (
-        f"POST http://pypi.org:{port}/upload HTTP/1.1\r\n"
-        f"Host: pypi.org\r\n"
-        f"Content-Length: 5\r\n"
-        f"{_auth(endpoint.token)}\r\n"
-        f"helloGET http://evil.internal/smuggled HTTP/1.1\r\nHost: evil.internal\r\n\r\n"
-    )
-    response = await _request(endpoint.port, req)
-    server.close()
+    async with _upstream(monkeypatch, upstream) as port:
+        req = (
+            f"POST http://pypi.org:{port}/upload HTTP/1.1\r\n"
+            f"Host: pypi.org\r\n"
+            f"Content-Length: 5\r\n"
+            f"{_auth(endpoint.token)}\r\n"
+            f"helloGET http://evil.internal/smuggled HTTP/1.1\r\nHost: evil.internal\r\n\r\n"
+        )
+        response = await _request(endpoint.port, req)
 
     assert response.endswith(b"done")
     text = received.decode("latin-1")

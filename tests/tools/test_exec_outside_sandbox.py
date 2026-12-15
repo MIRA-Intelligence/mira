@@ -46,7 +46,8 @@ def _normal_turn(channel: str = "ui", *, attended: bool = True) -> None:
 
 def _fake_tool(tmp_path: Path, monkeypatch, *, sandbox: str | None = None,
                ask_outside: bool = True) -> tuple[ExecTool, list[bool]]:
-    """An exec tool whose commands fail in a sandbox and work outside it."""
+    """Model a working Unix sandbox whose commands fail inside and succeed outside."""
+    monkeypatch.setattr(shell_mod, "_IS_WINDOWS", False)
     tool = ExecTool(working_dir=str(tmp_path), sandbox=sandbox, sandbox_ask_outside=ask_outside)
     runs: list[bool] = []
     monkeypatch.setattr(shell_mod, "_available", lambda backend, network: (True, ""))
@@ -218,6 +219,23 @@ async def test_a_policy_sandbox_is_never_left_in_a_normal_session(tmp_path: Path
 
     ask.assert_not_called()
     assert runs == [True] and not _tool_records()
+
+
+@pytest.mark.asyncio
+async def test_windows_refuses_a_required_sandbox_without_offering_a_retry(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(shell_mod, "_IS_WINDOWS", True)
+    own = _private_turn(tmp_path)
+    tool = ExecTool(working_dir=str(own), sandbox="seatbelt", sandbox_network="proxy")
+    ask, spawn = AsyncMock(return_value=True), AsyncMock()
+    monkeypatch.setattr(broker, "ask", ask)
+    monkeypatch.setattr(tool, "_spawn", spawn)
+
+    assert not tool._offline_for_turn()
+    assert not tool._may_leave_sandbox(background=False)
+    assert "not available on Windows" in await tool.execute(command="dir")
+    spawn.assert_not_called()
+    ask.assert_not_called()
+    assert not _tool_records()
 
 
 _SEATBELT = sys.platform == "darwin" and shutil.which("sandbox-exec") is not None

@@ -176,7 +176,8 @@ def test_discover_enabled_lazy_loads_only_requested_channels() -> None:
 
 
 def test_store_batch_usage_audit_pagination_and_session_cache_bound(tmp_path: Path) -> None:
-    store = Store(tmp_path / "server.db")
+    # Query and pagination behavior do not depend on POSIX file ownership.
+    store = Store(":memory:")
     try:
         store.record_usage("alice", "2026-12-09", "custom", "m1", type("C", (), {
             "input_tokens": 10, "output_tokens": 5, "cached_tokens": 0, "total_tokens": 15,
