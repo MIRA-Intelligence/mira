@@ -20,6 +20,7 @@ from mira_engine.agent.tools.bg import (
     cleanup_old_job_dirs,
     spawn_background_job,
 )
+from mira_engine.agent.tools.registry import ToolTimeout
 from mira_engine.agent.tools.sandbox import (
     BWRAP,
     PROXY_VARIABLES,
@@ -528,7 +529,10 @@ class ExecTool(Tool):
         finally:
             # A background job keeps its proxy token while it runs.
             denied = [] if kwargs.get("background") else [h for t in tokens for h in egress.proxy().close(t)]
-        result += egress.denied_note(list(dict.fromkeys(denied)))
+        note = egress.denied_note(list(dict.fromkeys(denied)))
+        if isinstance(result, ToolTimeout):
+            return ToolTimeout(result + note)
+        result += note
         if may_leave and sandbox_denied(result):
             return await self._offer_outside_sandbox(command, working_dir, result, **kwargs)
         return result
@@ -684,7 +688,7 @@ class ExecTool(Tool):
                 )
             except asyncio.TimeoutError:
                 await self._terminate_process_tree(process)
-                return f"Error: Command timed out after {timeout} seconds"
+                return ToolTimeout(f"Error: Command timed out after {timeout} seconds")
             except asyncio.CancelledError:
                 # Cancelling the agent task must not leave its shell or any
                 # scientific worker processes running after the UI says stop.

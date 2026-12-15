@@ -11,7 +11,7 @@ from mira_engine.agent.guard_context import ReadContext
 from mira_engine.agent.guards.progress import ProgressTracker, fingerprint
 from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
 from mira_engine.agent.tools.filesystem import ReadFileText
-from mira_engine.agent.tools.registry import BlockedToolResult
+from mira_engine.agent.tools.registry import BlockedToolResult, ToolTimeout
 from mira_engine.observability import emit_event
 from mira_engine.utils.runtime import repeated_external_lookup_error
 
@@ -171,6 +171,8 @@ class BudgetManager:
 class GuardEngine:
     """Govern both drivers without replacing their authorization or cancellation policies."""
 
+    _TIMEOUT_PAUSE_THRESHOLD = 3
+
     def __init__(
         self,
         tools: ToolRegistry,
@@ -199,6 +201,8 @@ class GuardEngine:
         self.lookups: dict[str, int] = {}
         self._notes: dict[str, str] = {}
         self._rejections = 0
+        self._exec_timeouts = 0
+        self._pause_exec_through = -1
         self.stop: GuardDecision | None = None
 
     def _record(self, decision: GuardDecision) -> None:
@@ -280,7 +284,27 @@ class GuardEngine:
     def transition(self, stage: str | None) -> None:
         if stage != self.progress.stage:
             self._reset_repeat()
+            self._reset_timeouts()
             self.progress.transition(stage)
+
+    def _reset_timeouts(self) -> None:
+        self._exec_timeouts = 0
+        self._pause_exec_through = -1
+        self._notes.pop("exec_timeout", None)
+
+    def _exec_timed_out(self) -> None:
+        self._exec_timeouts += 1
+        count = self._exec_timeouts
+        note = "Foreground exec timed out." if count == 1 else f"{count} consecutive foreground exec timeouts."
+        if count >= self._TIMEOUT_PAUSE_THRESHOLD:
+            # Bound the pause even for a worker with only exec. Never relaunch
+            # a command automatically: it may already have written output.
+            self._pause_exec_through = self.budget.step + 1
+            note += " Foreground exec is paused for one model step."
+        note += " Check partial output before retrying; diagnose the cause or reduce the workload."
+        if self._anti_drift.has_bg_tool:
+            note += " If safe to restart, use background=true for long jobs and monitor with bg."
+        self._record(GuardDecision(Action.WARN, "exec_timeout", note))
 
     def finish(self, reason: str) -> None:
         # No arguments, paths, content or raw model output in diagnostics.
@@ -333,7 +357,16 @@ class GuardEngine:
                         return "Error: " + decision.guidance
             decision = None
             if isinstance(call.arguments, dict):
-                if reason := await self._anti_drift(name, call.arguments):
+                if (
+                    name == "exec"
+                    and self.budget.step <= self._pause_exec_through
+                    and call.arguments.get("background") is not True
+                ):
+                    decision = GuardDecision(
+                        Action.BLOCK, "exec_timeout_pause",
+                        "Foreground exec paused after consecutive timeouts. Inspect logs or partial output first.",
+                    )
+                elif reason := await self._anti_drift(name, call.arguments):
                     decision = GuardDecision(Action.BLOCK, "anti_drift", reason)
                 elif reason := repeated_external_lookup_error(name, call.arguments, self.lookups):
                     decision = GuardDecision(Action.BLOCK, "external_lookup", reason)
@@ -356,6 +389,10 @@ class GuardEngine:
             self._record(GuardDecision(Action.SHADOW, signal))
         if status == "blocked":
             return
+        if name == "exec" and isinstance(result, ToolTimeout):
+            self._exec_timed_out()
+        elif self._exec_timeouts and status == "ok":
+            self._reset_timeouts()
         if self.delivery and name == "submit_result" and not self.submitted:
             self.reject_submission()
         if isinstance(call.arguments, dict):

@@ -15,6 +15,17 @@ class BlockedToolResult(str):
     """The registered policy refused the call. Its tool did not run."""
 
 
+class ToolTimeout(str):
+    """A timeout observed by the host, not text printed by the command."""
+
+
+def with_error_hint(text: str) -> str:
+    if text.endswith(TOOL_ERROR_HINT):
+        return text
+    hinted = text + TOOL_ERROR_HINT
+    return ToolTimeout(hinted) if isinstance(text, ToolTimeout) else hinted
+
+
 class ToolRegistry:
     """
     Registry for agent tools.
@@ -152,7 +163,7 @@ class ToolRegistry:
                 return blocked
             result = await tool.execute(**params)
             if isinstance(result, str) and result.startswith("Error"):
-                return result + hint
+                return with_error_hint(result)
             return result
         except Exception as e:
             return f"Error executing {name}: {str(e)}" + hint

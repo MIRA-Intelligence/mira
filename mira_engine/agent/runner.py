@@ -500,10 +500,7 @@ class AgentRunner:
         spec: AgentRunSpec,
         tool_call: ToolCallRequest,
     ) -> tuple[Any, dict[str, str], BaseException | None]:
-        from mira_engine.agent.tools.registry import TOOL_ERROR_HINT
-
-        def _with_hint(text: str) -> str:
-            return text if text.endswith(TOOL_ERROR_HINT) else text + TOOL_ERROR_HINT
+        from mira_engine.agent.tools.registry import with_error_hint as _with_hint
 
         prepare_call = getattr(spec.tools, "prepare_call", None)
         tool, params, prep_error = None, tool_call.arguments, None

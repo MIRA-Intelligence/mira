@@ -17,7 +17,7 @@ from mira_engine.agent.runner import AgentRunner, AgentRunSpec
 from mira_engine.agent.subagent import SubagentManager
 from mira_engine.agent.tools.base import Tool
 from mira_engine.agent.tools.filesystem import ReadFileTool
-from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.agent.tools.registry import ToolRegistry, ToolTimeout
 from mira_engine.agent.tools.wait_subagents import compact_wait_for_history
 from mira_engine.bus.events import InboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -178,6 +178,67 @@ async def test_control_calls_are_not_looping_reads(tool):
         assert await guards.before_tool(request) is None
         guards.after_tool(request, "pending", "ok")
     assert guards.stop is None
+
+
+@pytest.mark.parametrize("driver", ["main", "child"])
+async def test_exec_timeouts_pause_only_foreground_and_keep_receipts_plain(driver, tmp_path):
+    class Batch(Tool):
+        name = "exec"
+        description = "Run batch"
+        parameters = {"type": "object", "properties": {"command": {"type": "string"}}}
+
+        def __init__(self):
+            self.executed = []
+
+        async def execute(self, command, **kwargs):
+            self.executed.append(command)
+            if command.startswith("slow"):
+                return ToolTimeout("Error: Command timed out after 1 seconds")
+            return "ok"
+
+    batch = Batch()
+    provider = Provider(
+        *([call(i, "exec", command=f"slow-{i}")] for i in range(1, 4)),
+        [call(4, "exec", command="slow-4"), call(5, "exec", command="slow-5"),
+         call(6, "exec", command="offline", background=True)],
+        [call(7, "exec", command="diagnose")],
+        "complete",
+    )
+    reason, history = await run(driver, tmp_path, provider, batch)
+    assert reason == "completed"
+    assert batch.executed == ["slow-1", "slow-2", "slow-3", "offline", "diagnose"]
+    assert "2 consecutive" in provider.requests[2][-1]["content"]
+    assert "paused" in provider.requests[3][-1]["content"]
+    if driver == "child":  # restricted registry has no bg tool
+        assert "background=true" not in provider.requests[1][-1]["content"]
+    results = [m["content"] for m in history if m["role"] == "tool"]
+    assert len(results) == 7
+    assert all("paused" in text for text in results[3:5])
+    assert all("consecutive" not in text for text in results[:3])
+
+
+@pytest.mark.parametrize("reset", ["stage", "success", "expiry", "text"])
+async def test_timeout_pause_is_local_bounded_and_not_triggered_by_printed_text(reset):
+    g = GuardEngine(ToolRegistry(), workspace=None, limit=20)
+    for i in range(1, 4):
+        g.request([], step=i, limit=20)
+        attempt = call(i, "exec", command=f"run {i}")
+        assert await g.before_tool(attempt) is None
+        text = "Error: Command timed out after 120 seconds"
+        g.after_tool(attempt, text if reset == "text" else ToolTimeout(text), "error")
+    retry = call(4, "exec", command="probe")
+    if reset != "text":
+        assert "paused" in await g.before_tool(retry)
+    if reset == "stage":
+        g.transition("verify")
+    elif reset == "success":
+        g.after_tool(call(5, "list_dir", path="."), "logs", "ok")
+    elif reset == "expiry":
+        g.request([], step=4, limit=20)
+        assert "paused" in await g.before_tool(retry)
+        g.request([], step=5, limit=20)
+    assert await g.before_tool(retry) is None
+    assert not g.stop
 
 
 async def test_turn_scoped_helper_overlays_are_isolated_even_with_same_name():

@@ -15,6 +15,17 @@ iteration budget; a workflow checkpoint, not the repeat counter, crosses turns.
   result digests, the next request carries a warning. Attempt three is blocked
   before execution; attempt four stops this run. Interactive calls, delegation
   and waiting have separate semantics. Web lookup limits are per query/URL.
+* Foreground `exec` timeouts come from the host, never from matching output
+  text. Even when arguments change, the model gets recovery advice on the
+  first timeout, a count on the second, and after three timeouts without a
+  successful tool result, foreground execution pauses for the remainder of
+  this batch and the next model step. A successful diagnostic or stage change
+  clears the pause. Other tools and permitted background work remain available.
+  Commands are never automatically restarted. Exact repeats still use the
+  stricter rule above.
+* Ordinary Quick Chat delegation (`spawn` and `consult`) inherits the chat
+  working directory without creating a project. Verified assignments still
+  take their root from the workflow contract.
 * `agent.guard` events carry a reason, action and step, not arguments or file
   contents. Repeated failures, cycles, sustained exploration, low result
   diversity and overlapping reads are **shadow** observations. They do not stop
