@@ -735,7 +735,6 @@ async def test_runner_batches_read_only_tools_before_exclusive_work():
             ToolCallRequest(id="ro2", name="read_b", arguments={}),
             ToolCallRequest(id="rw1", name="write_a", arguments={}),
         ],
-        {},
     )
 
     assert shared_events[0:2] == ["start:read_a", "start:read_b"]
@@ -801,7 +800,7 @@ async def test_loop_max_iterations_message_stays_stable(tmp_path):
     final_content, _, _ = await loop._run_agent_loop([])
 
     assert final_content == (
-        "I stopped before finishing: this turn reached the limit of 2 tool calls. "
+        "I stopped before finishing: this turn reached the limit of 2 iterations. "
         "Reply \"continue\" and I will pick up where I left off, or break the task "
         "into smaller steps."
     )
@@ -889,7 +888,7 @@ async def test_runner_tool_error_sets_final_content():
 
 
 @pytest.mark.asyncio
-async def test_subagent_max_iterations_announces_existing_fallback(tmp_path, monkeypatch):
+async def test_subagent_max_iterations_announces_incomplete_even_without_tool_errors(tmp_path, monkeypatch):
     from mira_engine.agent.subagent import SubagentManager
     from mira_engine.bus.queue import MessageBus
 
@@ -920,7 +919,7 @@ async def test_subagent_max_iterations_announces_existing_fallback(tmp_path, mon
     args = mgr._announce_result.await_args.args
     assert args[3] == "Stopped after 3 steps before finishing. Work done so far is in the workspace."
     assert provider.chat_with_retry.await_count == 3
-    assert args[5] == "ok"
+    assert args[5] == "stopped"
 
 
 @pytest.mark.asyncio

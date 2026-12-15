@@ -334,11 +334,12 @@ class BackgroundJobRegistry:
                 pass
         self._reapers.clear()
 
-    async def kill_by_session(self, session_id: str) -> int:
-        """Terminate every live job owned by ``session_id``."""
+    async def kill_by_session(self, session_id: str, *, turn_id: str | None = None) -> int:
+        """Terminate jobs belonging to the selected writer or the whole session."""
         jobs = [
             job for job in self._jobs.values()
             if job.owner_session_id == session_id and job.running
+            and (turn_id is None or job.owner_turn_id == turn_id)
         ]
         for job in jobs:
             try:

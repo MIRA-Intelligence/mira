@@ -2590,6 +2590,14 @@ class UiChannel(BaseChannel):
                     chat_commands: list[str] = []
                     allow_result_write = bool(data.get("allow_result_write"))
                     turn_id = data.get("turn_id")
+                    busy_action = data.get("busy_action")
+                    target_turn_id = data.get("target_turn_id")
+                    if busy_action is not None and (
+                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue")
+                        or (target_turn_id is not None and not isinstance(target_turn_id, str))
+                    ):
+                        await ws.send_json({"type": "error", "content": "invalid busy action or target"})
+                        continue
                     selected_skill_ids = data.get("selected_skill_ids")
                     if not isinstance(selected_skill_ids, list):
                         selected_skill_ids = []
@@ -2770,9 +2778,11 @@ class UiChannel(BaseChannel):
                         # turn under the workspace-level session log so history loads.
                         normal_sessions = self._get_session_manager(self.workspace)
                         user_event_meta: dict[str, Any] = {"_user": True}
+                        if busy_action:
+                            user_event_meta.update(busy_action=busy_action, turn_id=turn_id)
                         if agent_profile == "team":
                             user_event_meta["speaker"] = "user"
-                        if "agent_profile" in data:
+                        if "agent_profile" in data and not busy_action and not self._active_turns.get(session_id):
                             sess = normal_sessions.get_or_create(f"ui:{session_id}")
                             if sess.metadata.get("agent_profile") != agent_profile:
                                 sess.metadata["agent_profile"] = agent_profile
@@ -2796,7 +2806,11 @@ class UiChannel(BaseChannel):
                         "turn_id": turn_id,
                         "selected_skill_ids": selected_skill_ids,
                     }
-                    if loop_mode == "normal" and agent_profile == "team":
+                    if busy_action:
+                        metadata["busy_action"] = busy_action
+                        if target_turn_id:
+                            metadata["target_turn_id"] = target_turn_id
+                    if agent_profile == "team":
                         metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True

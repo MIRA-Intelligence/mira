@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from mira_engine.agent.guards import GuardEngine
 from mira_engine.agent.hook import AgentHook, AgentHookContext
 from mira_engine.agent.skills import SKILL_RESULT_MAX_CHARS, SKILL_TOOL_NAME
 from mira_engine.agent.token_usage import record_token_usage
@@ -30,8 +32,10 @@ from mira_engine.utils.runtime import (
     build_length_recovery_message,
     ensure_nonempty_tool_result,
     is_blank_text,
-    repeated_external_lookup_error,
 )
+
+if TYPE_CHECKING:
+    from mira_engine.agent.harness.delivery import SubmitResultTool
 
 _DEFAULT_ERROR_MESSAGE = "Sorry, I encountered an error calling the AI model."
 _MAX_EMPTY_RETRIES = 2
@@ -68,6 +72,8 @@ class AgentRunSpec:
     provider_retry_mode: str = "standard"
     progress_callback: Any | None = None
     checkpoint_callback: Any | None = None
+    delivery: SubmitResultTool | None = None
+    handoff_on_last_step: bool = False
 
 
 @dataclass(slots=True)
@@ -81,6 +87,7 @@ class AgentRunResult:
     stop_reason: str = "completed"
     error: str | None = None
     tool_events: list[dict[str, str]] = field(default_factory=list)
+    iterations: int = 0
 
 
 class AgentRunner:
@@ -98,7 +105,8 @@ class AgentRunner:
         error: str | None = None
         stop_reason = "completed"
         tool_events: list[dict[str, str]] = []
-        external_lookup_counts: dict[str, int] = {}
+        guards = GuardEngine(spec.tools, workspace=spec.workspace, limit=spec.max_iterations, delivery=spec.delivery)
+        handoff = ""
         empty_content_retries = 0
         length_recovery_count = 0
 
@@ -118,9 +126,11 @@ class AgentRunner:
                 messages_for_model = messages
             context = AgentHookContext(iteration=iteration, messages=messages)
             await hook.before_iteration(context)
+            messages_for_model = guards.request(messages_for_model, step=iteration + 1, limit=spec.max_iterations)
             response = await self._request_model(spec, messages_for_model, hook, context)
             await record_token_usage(response.usage, spec.model)
             raw_usage = self._usage_dict(response.usage)
+            guards.progress.usage(raw_usage)
             context.response = response
             context.usage = dict(raw_usage)
             context.tool_calls = list(response.tool_calls)
@@ -155,21 +165,11 @@ class AgentRunner:
                 results, new_events, fatal_error = await self._execute_tools(
                     spec,
                     response.tool_calls,
-                    external_lookup_counts,
+                    guards,
                 )
                 tool_events.extend(new_events)
                 context.tool_results = list(results)
                 context.tool_events = list(new_events)
-                if fatal_error is not None:
-                    error = f"Error: {type(fatal_error).__name__}: {fatal_error}"
-                    final_content = error
-                    stop_reason = "tool_error"
-                    self._append_final_message(messages, final_content)
-                    context.final_content = final_content
-                    context.error = error
-                    context.stop_reason = stop_reason
-                    await hook.after_iteration(context)
-                    break
                 completed_tool_results: list[dict[str, Any]] = []
                 for tool_call, result in zip(response.tool_calls, results):
                     tool_message = {
@@ -196,12 +196,52 @@ class AgentRunner:
                         "pending_tool_calls": [],
                     },
                 )
+                # Always settle every tool_call_id, even on a guard stop.
+                if guards.submitted or guards.stop or fatal_error is not None:
+                    if guards.submitted:
+                        assert spec.delivery is not None
+                        final_content = json.dumps(spec.delivery.receipt, ensure_ascii=False)
+                    elif guards.stop:
+                        stop_reason = guards.stop.reason
+                        final_content = error = guards.stop.guidance
+                    else:
+                        stop_reason = "tool_error"
+                        final_content = error = f"Error: {type(fatal_error).__name__}: {fatal_error}"
+                    self._append_final_message(messages, final_content)
+                    context.final_content, context.stop_reason, context.error = final_content, stop_reason, error
+                    if hook.wants_streaming():
+                        await hook.on_stream_end(context, resuming=False)
+                    await hook.after_iteration(context)
+                    break
                 empty_content_retries = 0
                 length_recovery_count = 0
                 await hook.after_iteration(context)
                 continue
 
             clean = hook.finalize_content(context, response.content)
+            if spec.delivery and response.finish_reason != "error":
+                # Prose is not a receipt. Corrections consume real steps and
+                # share a retry allowance with rejected tool submissions.
+                if clean:
+                    handoff = clean[:1500]
+                    messages.append(build_assistant_message(clean))
+                if hook.wants_streaming():
+                    await hook.on_stream_end(context, resuming=False)
+                if iteration + 1 < spec.max_iterations:
+                    guards.reject_submission()
+                    if guards.stop:
+                        stop_reason = guards.stop.reason
+                        final_content = error = guards.stop.guidance
+                        context.final_content, context.stop_reason, context.error = final_content, stop_reason, error
+                        self._append_final_message(messages, final_content)
+                        await hook.after_iteration(context)
+                        break
+                    messages.append({"role": "user", "content": (
+                        "Missing validated output. Call submit_result with the required result now. "
+                        "Do not substitute prose or an unverified file."
+                    )})
+                await hook.after_iteration(context)
+                continue
             if response.finish_reason != "error" and is_blank_text(clean):
                 empty_content_retries += 1
                 if empty_content_retries < _MAX_EMPTY_RETRIES:
@@ -227,6 +267,7 @@ class AgentRunner:
                 response = await self._request_finalization_retry(spec, messages_for_model)
                 await record_token_usage(response.usage, spec.model)
                 retry_usage = self._usage_dict(response.usage)
+                guards.progress.usage(retry_usage)
                 self._accumulate_usage(usage, retry_usage)
                 raw_usage = self._merge_usage(raw_usage, retry_usage)
                 context.response = response
@@ -279,6 +320,13 @@ class AgentRunner:
                 await hook.after_iteration(context)
                 break
 
+            # Once a delegate was explicitly asked for a budget handoff,
+            # that prose is useful evidence, not a verified completion.
+            if guards.budget.last and spec.handoff_on_last_step and tools_used:
+                handoff = clean[:1500]
+                context.stop_reason = "max_iterations"
+                await hook.after_iteration(context)
+                continue
             messages.append(build_assistant_message(
                 clean,
                 reasoning_content=response.reasoning_content,
@@ -296,6 +344,8 @@ class AgentRunner:
                 },
             )
             final_content = clean
+            if response.finish_reason == "length":
+                stop_reason = "max_tokens"
             context.final_content = final_content
             context.stop_reason = stop_reason
             await hook.after_iteration(context)
@@ -312,8 +362,13 @@ class AgentRunner:
                     strip=True,
                     max_iterations=spec.max_iterations,
                 )
+            if spec.delivery:
+                final_content += " No validated result was submitted."
+            if handoff:
+                final_content += "\nPartial handoff (unverified): " + handoff
             self._append_final_message(messages, final_content)
 
+        guards.finish(stop_reason)
         return AgentRunResult(
             final_content=final_content,
             messages=messages,
@@ -322,6 +377,7 @@ class AgentRunner:
             stop_reason=stop_reason,
             error=error,
             tool_events=tool_events,
+            iterations=guards.budget.step,
         )
 
     def _build_request_kwargs(
@@ -406,19 +462,28 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         tool_calls: list[ToolCallRequest],
-        external_lookup_counts: dict[str, int],
+        guards: GuardEngine | None = None,
     ) -> tuple[list[Any], list[dict[str, str]], BaseException | None]:
+        guards = guards or GuardEngine(spec.tools, workspace=spec.workspace, limit=spec.max_iterations)
         batches = self._partition_tool_batches(spec, tool_calls)
         tool_results: list[tuple[Any, dict[str, str], BaseException | None]] = []
         for batch in batches:
-            if spec.concurrent_tools and len(batch) > 1:
-                tool_results.extend(await asyncio.gather(*(
-                    self._run_tool(spec, tool_call, external_lookup_counts)
-                    for tool_call in batch
-                )))
+            # Decisions and observations follow provider order, not whichever
+            # read happens to finish first. Only the underlying I/O races.
+            decisions = [await guards.before_tool(call) for call in batch]
+            allowed = [call for call, blocked in zip(batch, decisions) if blocked is None]
+            if len(allowed) > 1:
+                results = iter(await asyncio.gather(*(self._run_tool(spec, call) for call in allowed)))
             else:
-                for tool_call in batch:
-                    tool_results.append(await self._run_tool(spec, tool_call, external_lookup_counts))
+                results = iter([await self._run_tool(spec, call) for call in allowed])
+            for call, blocked in zip(batch, decisions):
+                if blocked is not None:
+                    event = {"name": call.name, "status": "blocked", "detail": blocked}
+                    tool_results.append((blocked, event, None))
+                else:
+                    result, event, error = next(results)
+                    guards.after_tool(call, result, event["status"])
+                    tool_results.append((result, event, error))
 
         results: list[Any] = []
         events: list[dict[str, str]] = []
@@ -434,27 +499,9 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         tool_call: ToolCallRequest,
-        external_lookup_counts: dict[str, int],
     ) -> tuple[Any, dict[str, str], BaseException | None]:
-        from mira_engine.agent.tools.registry import TOOL_ERROR_HINT
+        from mira_engine.agent.tools.registry import with_error_hint as _with_hint
 
-        def _with_hint(text: str) -> str:
-            return text if text.endswith(TOOL_ERROR_HINT) else text + TOOL_ERROR_HINT
-
-        lookup_error = repeated_external_lookup_error(
-            tool_call.name,
-            tool_call.arguments,
-            external_lookup_counts,
-        )
-        if lookup_error:
-            event = {
-                "name": tool_call.name,
-                "status": "error",
-                "detail": "repeated external lookup blocked",
-            }
-            if spec.fail_on_tool_error:
-                return _with_hint(lookup_error), event, RuntimeError(lookup_error)
-            return _with_hint(lookup_error), event, None
         prepare_call = getattr(spec.tools, "prepare_call", None)
         tool, params, prep_error = None, tool_call.arguments, None
         if callable(prepare_call):
@@ -490,7 +537,10 @@ class AgentRunner:
                 return f"Error: {type(exc).__name__}: {exc}", event, exc
             return f"Error: {type(exc).__name__}: {exc}", event, None
 
-        if isinstance(result, str) and result.startswith("Error"):
+        status = GuardEngine.tool_status(result)
+        if status == "blocked":
+            return result, {"name": tool_call.name, "status": status, "detail": str(result)[:120]}, None
+        if status == "error":
             event = {
                 "name": tool_call.name,
                 "status": "error",
@@ -728,6 +778,10 @@ class AgentRunner:
             tool = get_tool(tool_call.name) if callable(get_tool) else None
             can_batch = bool(tool and tool.concurrency_safe)
             if can_batch:
+                if current and current[-1].name == tool_call.name and current[-1].arguments == tool_call.arguments:
+                    # A repeated call's disposition depends on the previous result.
+                    batches.append(current)
+                    current = []
                 current.append(tool_call)
                 continue
             if current:

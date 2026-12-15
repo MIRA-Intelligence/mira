@@ -1,0 +1,92 @@
+"""Bind workflow state to the current coordinator, including skills loaded mid-turn."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from mira_engine.agent.harness.base import SubagentCompletionEvent, WorkflowHarness
+from mira_engine.agent.harness.declarative import load_workflow_harness, restore_workflow_harness
+from mira_engine.agent.harness.delivery import assignment_scope
+from mira_engine.agent.tools.skill import skill_loaded_scope
+
+if TYPE_CHECKING:
+    from mira_engine.agent.subagent import SubagentManager, SubagentRecord
+    from mira_engine.agent.tools.base import Tool
+    from mira_engine.agent.tools.registry import ToolRegistry
+
+
+class WorkflowTurn:
+    def __init__(self, workspace: Path, metadata: dict[str, Any]) -> None:
+        self.workspace = workspace
+        self.active: WorkflowHarness | None = None
+        self.extras: dict[str, Tool] = {}
+        saved = metadata.get("_active_harness")
+        if isinstance(saved, dict):
+            # All markers can exist while the completion gate is still pending.
+            self._activate(restore_workflow_harness(saved, workspace=workspace))
+
+    def _activate(self, harness: WorkflowHarness | None) -> None:
+        if harness is None or (self.active and self.active.name == harness.name):
+            return
+        self.active = harness
+        self.extras.clear()
+        self.extras.update((tool.name, tool) for tool in harness.extra_tools())
+
+    def load(self, name: str, directory: Path) -> None:
+        self._activate(
+            load_workflow_harness(directory, workspace=self.workspace, fallback_name=name)
+        )
+
+    def checkpoint(self) -> dict[str, Any] | None:
+        return self.active.to_metadata() if self.active else None
+
+    def persist(self, metadata: dict[str, Any], final: str | None) -> None:
+        if self.active is not None:
+            if self.active.should_clear_on_turn_end(final):
+                metadata.pop("_active_harness", None)
+            else:
+                metadata["_active_harness"] = self.active.to_metadata()
+
+    async def _guard(self, name: str, params: dict[str, Any]) -> str | None:
+        if self.active:
+            return await self.active.execution_guard(name, params)
+        return None
+
+    async def _finished(self, record: SubagentRecord) -> None:
+        if self.active:
+            await self.active.on_subagent_finished(
+                SubagentCompletionEvent(
+                    task_id=record.task_id,
+                    label=record.label,
+                    role=record.role,
+                    status=record.status,
+                    result=record.result,
+                    started_at=record.started_at,
+                    finished_at=record.finished_at or record.started_at,
+                    assignment=record.assignment,
+                    stop_reason=record.stop_reason,
+                    delivery=record.delivery,
+                )
+            )
+
+    @contextmanager
+    def bind(self, tools: ToolRegistry, manager: SubagentManager | None):
+        listener = manager.completion_scope(self._finished) if manager else nullcontext()
+        token = current_workflow.set(self)
+        try:
+            with (
+                tools.extra_tools(self.extras),
+                tools.with_execution_guard(self._guard),
+                skill_loaded_scope(self.load),
+                assignment_scope(lambda: self.active.assignments() if self.active else {}),
+                listener,
+            ):
+                yield
+        finally:
+            current_workflow.reset(token)
+
+
+current_workflow: ContextVar[WorkflowTurn | None] = ContextVar("current_workflow", default=None)

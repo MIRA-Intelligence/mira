@@ -411,7 +411,7 @@ async def test_a_prepared_call_is_gated_too(tmp_path: Path) -> None:
     outbound.set_turn(_private(tmp_path, attended=False))
     spec = AgentRunSpec(initial_messages=[], tools=Tools(), model="m", max_iterations=1, max_tool_result_chars=1000)
     result, _event, _error = await AgentRunner(MagicMock())._run_tool(
-        spec, ToolCallRequest(id="1", name="web_fetch", arguments={}), {})
+        spec, ToolCallRequest(id="1", name="web_fetch", arguments={}))
     assert sent == [] and "blocked" in str(result)
 
 

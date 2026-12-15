@@ -12,11 +12,14 @@ from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
+from mira_engine.agent.guards.session import current_writer
+from mira_engine.agent.harness.delivery import Assignment, AssignmentSpec, SubmitResultTool
 from mira_engine.agent.hook import AgentHook, CompositeHook
 from mira_engine.agent.routing import RoutedProviderManager
 from mira_engine.agent.runner import AgentRunner, AgentRunResult, AgentRunSpec
 from mira_engine.agent.skill_events import skill_loaded, skill_read_details
 from mira_engine.agent.skills import SKILL_TOOL_NAME
+from mira_engine.agent.tools.bg import BackgroundJobRegistry, BgTool
 from mira_engine.agent.tools.filesystem import (
     EditFileTool,
     ListDirTool,
@@ -26,7 +29,7 @@ from mira_engine.agent.tools.filesystem import (
 from mira_engine.agent.tools.registry import ToolRegistry
 from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
-from mira_engine.agent.tools.skill import SkillTool
+from mira_engine.agent.tools.skill import SkillTool, skill_loaded_scope
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
@@ -59,10 +62,57 @@ _STEP_LIMIT_MESSAGE = (
 )
 # Finished subagent records kept for wait_subagents; the oldest go first.
 _MAX_FINISHED_RECORDS = 200
+_WAIT_REFRESH_SECONDS = 10.0
+
+# Only the waiting turn owns the display, including when collecting work
+# spawned on a previous turn. The status stream never enters model messages.
+WaitProgress = Callable[[dict[str, Any] | None], Awaitable[None]]
+wait_progress: ContextVar[WaitProgress | None] = ContextVar("wait_progress", default=None)
 
 
 def _iso(ts: float | None) -> str | None:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds") if ts else None
+
+
+class _TaskActivity(AgentHook):
+    """Keep only display state, never prompts, arguments, provider errors or results."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.label = ""
+        self.step = 0
+        self.phase = "starting"
+        self.tool: str | None = None
+        self.failure: str | None = None
+        self.on_retry: Callable[[], Awaitable[None]] | None = None
+
+    async def before_iteration(self, context):
+        self.step = context.iteration + 1
+        self.phase, self.tool = "model", None
+
+    async def before_execute_tools(self, context):
+        self.phase = "tools"
+        self.tool = context.tool_calls[0].name if len(context.tool_calls) == 1 else None
+
+    async def retrying(self, _message: str) -> None:
+        # The provider can repeat this callback during a long backoff.
+        if self.phase != "retrying":
+            self.phase, self.tool = "retrying", None
+            if self.on_retry:
+                await self.on_retry()
+
+    async def after_iteration(self, context):
+        response = context.response
+        if response and response.finish_reason == "error":
+            # No raw provider text, request data or tool output in the side channel.
+            if "disconnected without sending a response" in (response.content or "").lower():
+                self.failure = "provider disconnected before responding"
+            elif response.error_kind in ("connection", "timeout"):
+                self.failure = f"provider {response.error_kind} error"
+            elif isinstance(response.error_status_code, int):
+                self.failure = f"provider HTTP {response.error_status_code}"
+            else:
+                self.failure = "provider error"
 
 
 @dataclass
@@ -81,6 +131,23 @@ class SubagentRecord:
     # Set while a wait_subagents call owns the result: the subagent then skips
     # its background announcement, and a queued one is dropped.
     collected: bool = False
+    stop_reason: str | None = None
+    assignment: str | None = None
+    delivery: dict[str, Any] | None = None
+    iterations: int = 0
+    tool_attempts: int = 0
+    activity: _TaskActivity = field(default_factory=_TaskActivity, repr=False)
+    owner_turn_id: str | None = None
+
+    def wait_status(self) -> dict[str, Any]:
+        return {
+            "id": self.task_id,
+            "label": self.activity.label or self.assignment or self.task_id,
+            "status": self.status,
+            "step": self.activity.step,
+            "phase": self.activity.phase,
+            **({"tool": self.activity.tool} if self.activity.tool and self.status == "running" else {}),
+        }
 
     def to_dict(self) -> dict[str, Any]:
         duration = (self.finished_at or time.time()) - self.started_at
@@ -93,6 +160,11 @@ class SubagentRecord:
             "finished_at": _iso(self.finished_at),
             "duration_s": round(duration, 1),
             "result": self.result,
+            "stop_reason": self.stop_reason,
+            "iterations": self.iterations,
+            "tool_attempts": self.tool_attempts,
+            **({"assignment": self.assignment} if self.assignment else {}),
+            **({"delivery": self.delivery} if self.delivery else {}),
         }
 
 
@@ -164,6 +236,7 @@ class SubagentManager:
         role_provider_factory: "Callable[[str], tuple[LLMProvider, str, tuple[str, ...]]] | None" = None,
         max_tool_result_chars: int = 16_000,
         max_iterations: int = 500,
+        background_registry: BackgroundJobRegistry | None = None,
     ):
         from mira_engine.config.schema import ExecToolConfig, WebSearchConfig
         self.provider = provider
@@ -189,6 +262,9 @@ class SubagentManager:
         # Delegates get the same step budget as the main loop: a student runs
         # whole experiments, and a short cap ends them mid-run.
         self.max_iterations = max_iterations
+        self.background_registry = (
+            background_registry if background_registry is not None else BackgroundJobRegistry()
+        )
         self.runner = AgentRunner(provider)
         self._session_runtimes: dict[str, RoutedProviderManager] = {}
         self._running_tasks: dict[str, asyncio.Task[None]] = {}
@@ -201,9 +277,24 @@ class SubagentManager:
         self._delegation_policy: ContextVar[DelegationPolicy | None] = ContextVar(
             f"delegation_policy_{id(self)}", default=None
         )
+        self._completion_listener: ContextVar[
+            Callable[[SubagentRecord], Awaitable[None]] | None
+        ] = ContextVar(f"subagent_completion_listener_{id(self)}", default=None)
         self._skill_audit: ContextVar[Any] = ContextVar(f"skill_audit_{id(self)}", default=None)
+        self._team_presentation: ContextVar[Any] = ContextVar(
+            f"team_presentation_{id(self)}", default=None
+        )
         # The main loop's registry: delegates get its MCP tools (connected there).
         self.shared_tools: ToolRegistry | None = None
+
+    @contextmanager
+    def team_presentation_scope(self, presentation: Any):
+        """Attach turn-scoped multi-role group-chat presentation to spawned/consulted delegates."""
+        token = self._team_presentation.set(presentation)
+        try:
+            yield
+        finally:
+            self._team_presentation.reset(token)
 
     @contextmanager
     def skill_audit_scope(self, callback):
@@ -229,17 +320,29 @@ class SubagentManager:
         finally:
             self._delegation_policy.reset(token)
 
+    @contextmanager
+    def completion_scope(self, listener: Callable[[SubagentRecord], Awaitable[None]] | None):
+        """Observe finished subagents (used by SkillHarness host-side run recording)."""
+        token = self._completion_listener.set(listener)
+        try:
+            yield
+        finally:
+            self._completion_listener.reset(token)
+
     async def _run_delegate(self, runner: AgentRunner, spec: AgentRunSpec) -> AgentRunResult:
         policy = self._delegation_policy.get()
-        if policy is None:
-            return await runner.run(spec)
-        spec.hook = CompositeHook([_DelegationHook(policy), spec.hook] if spec.hook else [_DelegationHook(policy)])
-        try:
-            with spec.tools.restrict_to(policy.allowed_tools, execution_guard=policy.execution_guard):
+        # Background tasks inherit ContextVars; loading a reference skill in
+        # a delegate must not replace its coordinator's active workflow.
+        with skill_loaded_scope(None):
+            if policy is None:
                 return await runner.run(spec)
-        except _DelegationStoppedError as exc:
-            return AgentRunResult(final_content=str(exc), messages=spec.initial_messages,
-                                  stop_reason="parent_closed")
+            spec.hook = CompositeHook([_DelegationHook(policy), spec.hook] if spec.hook else [_DelegationHook(policy)])
+            try:
+                with spec.tools.restrict_to(policy.allowed_tools, execution_guard=policy.execution_guard):
+                    return await runner.run(spec)
+            except _DelegationStoppedError as exc:
+                return AgentRunResult(final_content=str(exc), messages=spec.initial_messages,
+                                      stop_reason="parent_closed")
 
     def _resolve_role(self, role: str | None) -> tuple[LLMProvider, str, AgentRunner]:
         """Return (provider, model, runner) for a role, falling back to defaults."""
@@ -271,6 +374,7 @@ class SubagentManager:
         *,
         provider: LLMProvider | None = None,
         model: str | None = None,
+        session_key: str | None = None,
     ) -> ToolRegistry:
         """Build the subagent toolset, restricted by role allowlist when set."""
         allowed = ROLE_CONFIGS.get(role or "", {}).get("allowed_tools")
@@ -305,7 +409,7 @@ class SubagentManager:
                 from mira_engine.agent.skills import skill_access_dirs
 
                 sandbox_dirs = [*skill_access_dirs(run_workspace), *(Path(p) for p in read_paths)]
-            tools.register(ExecTool(
+            exec_tool = ExecTool(
                 working_dir=str(run_workspace),
                 timeout=self.exec_config.timeout,
                 restrict_to_workspace=self.restrict_to_workspace,
@@ -315,8 +419,16 @@ class SubagentManager:
                 sandbox_read_only_paths=self.exec_config.sandbox_read_only_paths,
                 sandbox_extra_dirs=sandbox_dirs,
                 sandbox_ask_outside=self.exec_config.sandbox_ask_outside,
+                background_registry=self.background_registry,
+                enable_background=True,
                 python_runtime=self.exec_config.python,
-            ))
+            )
+            if session_key:
+                owner = current_writer.get()
+                exec_tool.set_session_context(session_key, owner.turn_id if owner else None)
+            tools.register(exec_tool)
+            if _permitted("bg"):
+                tools.register(BgTool(registry=self.background_registry))
         if _permitted("web_search"):
             tools.register(WebSearchTool(config=self.web_search_config, proxy=self.web_proxy))
         if _permitted("web_fetch"):
@@ -343,8 +455,25 @@ class SubagentManager:
         workspace: Path | None = None,
         project_id: str | None = None,
         role: str | None = None,
+        assignment: Assignment | None = None,
     ) -> str:
         """Spawn a subagent to execute a task in the background."""
+        job_name = None
+        delivery_contract = None
+        if assignment:
+            spec, root = assignment
+            if isinstance(spec, AssignmentSpec):
+                policy = self._delegation_policy.get()
+                if role == "critic" or (policy and not {"write_file", "submit_result"} <= policy.allowed_tools):
+                    return "Error: This delegate cannot submit artifacts under its current tool policy."
+                job_name = spec.role
+                delivery_contract = (spec, root)
+            else:
+                job_name = spec
+            if any(r.status == "running" and r.session_key == session_key and r.assignment == job_name
+                   for r in self._records.values()):
+                return "Error: This assignment is still running. Collect it with wait_subagents first."
+            workspace = root
         task_id = str(uuid.uuid4())[:8]
         display_label = label or task[:30] + ("..." if len(task) > 30 else "")
         origin = {"channel": origin_channel, "chat_id": origin_chat_id}
@@ -352,11 +481,17 @@ class SubagentManager:
 
         runtime_key = session_key or f"subagent:{task_id}"
         record = SubagentRecord(task_id, display_label, role, session_key, time.time())
+        record.assignment = job_name
+        if owner := current_writer.get():
+            record.owner_turn_id = owner.turn_id
+        # display_label falls back to a slice of the task prompt; do not broadcast that.
+        record.activity.label = " ".join((label or "").split())[:80]
         self._records[task_id] = record
         self._prune_records()
         # The task copies the session's outbound scope but runs after the turn
         # ends, when nobody is there to confirm what it sends.
         scope_token = outbound.current_turn.set(replace(outbound.get_turn(), attended=False))
+        team_presentation = self._team_presentation.get()
         try:
             bg_task = asyncio.create_task(
                 self._run_subagent(
@@ -368,6 +503,9 @@ class SubagentManager:
                     workspace=run_workspace,
                     project_id=project_id,
                     role=role,
+                    team_presentation=team_presentation,
+                    session_key=session_key,
+                    assignment=delivery_contract,
                 )
             )
         finally:
@@ -396,6 +534,8 @@ class SubagentManager:
 
     def _finish(self, record: SubagentRecord, status: str, result: str) -> None:
         record.status = status
+        if not record.stop_reason:
+            record.stop_reason = "completed" if status == "ok" else status
         record.result = result
         record.finished_at = time.time()
 
@@ -408,6 +548,14 @@ class SubagentManager:
         """Whether wait_subagents already handed this subagent's result to the coordinator."""
         record = self._records.get(task_id)
         return record is not None and record.collected
+
+    def turn_status(self, session_key: str, turn_id: str) -> list[dict[str, Any]]:
+        """Read host facts only. Unlike wait(), this never claims a result."""
+        return [
+            {**r.wait_status(), "stop_reason": r.stop_reason, "failure": r.activity.failure}
+            for r in self._records.values()
+            if r.session_key == session_key and r.owner_turn_id == turn_id
+        ][-24:]
 
     async def wait(
         self,
@@ -440,7 +588,10 @@ class SubagentManager:
             record.collected = True
         pending = {r.task for r in records if r.status == "running" and r.task is not None}
         try:
-            if pending:
+            progress = wait_progress.get()
+            if progress is not None and pending:
+                await self._wait_with_progress(records, pending, timeout, progress)
+            elif pending:
                 await asyncio.wait(pending, timeout=timeout)
         finally:
             for record in records:
@@ -452,6 +603,54 @@ class SubagentManager:
             for tid in unknown
         ]
 
+    @staticmethod
+    async def _wait_with_progress(
+        records: list[SubagentRecord], pending: set[asyncio.Task[None]],
+        timeout: float, progress: WaitProgress,
+    ) -> None:
+        """Observe the same barrier with one deadline, never cancel children on timeout."""
+        start = time.monotonic()
+
+        async def publish(snapshot: dict[str, Any] | None) -> None:
+            try:
+                await progress(snapshot)
+            except Exception:
+                logger.debug("Could not publish wait progress")
+
+        async def refresh() -> None:
+            await publish({
+                "elapsed_s": int(time.monotonic() - start),
+                "timeout_s": timeout,
+                "tasks": [r.wait_status() for r in records],
+            })
+
+        owner = current_writer.get()
+        wake = asyncio.create_task(owner.wake.wait()) if owner else None
+        for record in records:
+            record.activity.on_retry = refresh
+        try:
+            while pending:
+                await refresh()
+                remaining = timeout - (time.monotonic() - start)
+                if remaining <= 0:
+                    break
+                done, _ = await asyncio.wait(
+                    pending | {wake} if wake else pending,
+                    timeout=min(_WAIT_REFRESH_SECONDS, remaining),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if wake and wake in done:
+                    break  # return live statuses, exactly as on an early timeout
+                pending.difference_update(done)
+        finally:
+            if wake:
+                wake.cancel()
+                await asyncio.gather(wake, return_exceptions=True)
+            for record in records:
+                if record.activity.on_retry is refresh:
+                    record.activity.on_retry = None
+            await publish(None)
+
     async def _run_subagent(
         self,
         task_id: str,
@@ -462,6 +661,9 @@ class SubagentManager:
         workspace: Path | None = None,
         project_id: str | None = None,
         role: str | None = None,
+        team_presentation: Any = None,
+        session_key: str | None = None,
+        assignment: tuple[AssignmentSpec, Path] | None = None,
     ) -> None:
         """Execute the subagent task and announce the result."""
         logger.info("Subagent [{}] starting task: {}", task_id, label)
@@ -469,22 +671,67 @@ class SubagentManager:
 
         try:
             provider, model, runner = self._resolve_role(role)
-            tools = self._build_tools(run_workspace, role, provider=provider, model=model)
+            tools = self._build_tools(
+                run_workspace, role, provider=provider, model=model, session_key=session_key
+            )
             role_temperature = ROLE_CONFIGS.get(role or "", {}).get("temperature", self.temperature)
 
             loaded_skills: list[str] = []
             system_prompt = self._build_subagent_prompt(run_workspace, role, loaded_skills)
+            delivery = None
+            limit = self.max_iterations
+            if assignment:
+                spec, root = assignment
+                delivery = SubmitResultTool(spec, root=root)
+                tools.register(delivery)
+                limit = min(limit, spec.max_iterations or limit)
+                system_prompt += (
+                    f"\n\nAssignment: {spec.role}. Budget: {limit} steps. "
+                    f"Call submit_result(result=...) to deliver {spec.destination}. "
+                    "The host validates and saves it. Text or a file alone cannot satisfy this assignment. "
+                    "Submit as soon as the evidence is sufficient. Never invent evidence."
+                )
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": task},
             ]
 
+            base_hook = await self._skill_hook(f"{role or 'subagent'}:{task_id}", loaded_skills)
+            team_hook = None
+            bubble_meta: dict[str, Any] | None = None
+            speaker = role if role in ("student", "critic") else "student"
+            message_kind = "critique" if speaker == "critic" else "task_report"
+            if team_presentation is not None:
+                from mira_engine.agent.team_chat import TeamSpeakerHook
+
+                stream_id = f"{speaker}-{uuid.uuid4().hex[:8]}"
+                bubble_meta = team_presentation.bubble_meta(
+                    speaker=speaker,
+                    speaker_model=model,
+                    message_kind=message_kind,
+                    stream_id=stream_id,
+                    task_id=task_id,
+                    task_label=label,
+                )
+                team_hook = TeamSpeakerHook(
+                    publish=self.bus.publish_outbound,
+                    channel=team_presentation.channel,
+                    chat_id=team_presentation.chat_id,
+                    base_meta=bubble_meta,
+                    wants_stream=team_presentation.wants_stream and delivery is None,
+                )
+
+            record = self._records.get(task_id)
+            activity = record.activity if record else None
+            hooks = [hook for hook in (activity, base_hook, team_hook) if hook is not None]
             result = await self._run_delegate(runner,
                 AgentRunSpec(
                     initial_messages=messages,
                     tools=tools,
                     model=model,
-                    max_iterations=self.max_iterations,
+                    max_iterations=limit,
+                    delivery=delivery,
+                    handoff_on_last_step=True,
                     max_iterations_message=_STEP_LIMIT_MESSAGE,
                     max_tool_result_chars=self.max_tool_result_chars,
                     temperature=role_temperature,
@@ -493,24 +740,40 @@ class SubagentManager:
                     fail_on_tool_error=False,
                     workspace=run_workspace,
                     context_window_tokens=getattr(self, "context_window_tokens", None),
-                    hook=await self._skill_hook(f"{role or 'subagent'}:{task_id}", loaded_skills),
+                    hook=CompositeHook(hooks) if hooks else None,
+                    progress_callback=activity.retrying if activity else None,
                 )
             )
             has_final_answer = bool((result.final_content or "").strip())
             final_result = result.final_content or "Task completed but no final response was generated."
-            status = "ok" if result.stop_reason != "parent_closed" else "stopped"
-            recovered = result.stop_reason == "completed" and has_final_answer
-            if any(e.get("status") == "error" for e in result.tool_events) and not recovered:
+            reason = result.stop_reason
+            if reason == "completed" and delivery and not delivery.submitted:
+                reason = "delivery_failed"
+            if reason == "completed" and not has_final_answer:
+                reason = "empty_final_response"
+            if reason == "completed":
+                status = "ok"
+            elif reason in {"parent_closed", "max_iterations", "max_tokens"}:
+                status = "stopped"
+            else:
+                status = "error"
+            if record := self._records.get(task_id):
+                record.stop_reason = reason
+                record.iterations = result.iterations
+                record.tool_attempts = len(result.tools_used)
+                if delivery and delivery.submitted and status == "ok":
+                    record.delivery = delivery.receipt
+            if any(e.get("status") == "error" for e in result.tool_events) and status != "ok":
                 completed = [e for e in result.tool_events if e.get("status") == "ok"]
                 errors = [e for e in result.tool_events if e.get("status") == "error"]
-                lines = []
+                lines = [final_result]
                 if completed:
                     lines.append("Completed steps:")
-                    for e in completed:
+                    for e in completed[-8:]:
                         lines.append(f"- {e.get('name')}: {e.get('detail')}")
                 if errors:
                     lines.append("Failure:")
-                    for e in errors:
+                    for e in errors[-4:]:
                         detail = str(e.get("detail") or "")
                         if detail.startswith("Error executing ") and ": " in detail:
                             detail = detail.split(": ", 1)[1]
@@ -518,9 +781,31 @@ class SubagentManager:
                             detail = detail.split(" [Analyze the error above and try a different approach.]", 1)[0]
                         lines.append(f"- {e.get('name')}: {detail}")
                 final_result = "\n".join(lines) if lines else final_result
-                status = "error"
 
-            logger.info("Subagent [{}] completed successfully", task_id)
+            if team_presentation is not None and bubble_meta is not None:
+                team_presentation.delegate_ran = True
+                if speaker == "critic":
+                    team_presentation.critic_interventions += 1
+                if team_hook is not None and not team_hook.streamed_any and final_result:
+                    await self.bus.publish_outbound(
+                        OutboundMessage(
+                            channel=team_presentation.channel,
+                            chat_id=team_presentation.chat_id,
+                            content=final_result,
+                            metadata=bubble_meta,
+                        )
+                    )
+                if final_result:
+                    team_presentation.record_bubble(
+                        speaker=speaker,
+                        speaker_model=model,
+                        content=final_result,
+                        message_kind=message_kind,
+                        task_id=task_id,
+                        task_label=label,
+                    )
+
+            logger.info("Subagent [{}] ended: {} ({})", task_id, status, reason)
             await self._announce_result(
                 task_id,
                 label,
@@ -530,6 +815,7 @@ class SubagentManager:
                 status,
                 run_workspace,
                 project_id,
+                suppress_system_turn=team_presentation is not None,
             )
 
         except Exception as e:
@@ -556,12 +842,23 @@ class SubagentManager:
         status: str,
         workspace: Path | None = None,
         project_id: str | None = None,
+        *,
+        suppress_system_turn: bool = False,
     ) -> None:
         """Announce the subagent result to the main agent via the message bus."""
-        status_text = {"ok": "completed successfully", "stopped": "stopped with its parent Run"}.get(status, "failed")
         record = self._records.get(task_id)
+        reason = record.stop_reason if record else None
+        status_text = {"ok": "completed successfully", "stopped": f"stopped ({reason or 'incomplete'})"}.get(
+            status, "failed"
+        )
         if record is not None:
             self._finish(record, status, result)
+            listener = self._completion_listener.get()
+            if listener is not None:
+                try:
+                    await listener(record)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Subagent completion listener error for [{}]: {}", task_id, exc)
 
         policy = self._delegation_policy.get()
         if policy is not None:
@@ -573,6 +870,9 @@ class SubagentManager:
                 metadata={"project_id": project_id, "workflow_run_id": policy.run_id,
                           "_progress": True, "_subagent_result": True},
             ))
+            return
+        if suppress_system_turn:
+            logger.debug("Subagent [{}] already projected into team chat; skipping system turn", task_id)
             return
         if record is not None and record.collected:
             logger.debug("Subagent [{}] result went to wait_subagents; not announcing", task_id)
@@ -597,7 +897,8 @@ Summarize this naturally for the user. Keep it brief (1-2 sentences). Do not men
                 key: value
                 for key, value in {
                     "project_id": project_id,
-                    "project_dir": str(workspace) if workspace else None,
+                    "project_dir": str(workspace) if workspace and project_id else None,
+                    "chat_dir": str(workspace) if workspace and not project_id and origin["channel"] == "ui" else None,
                     # The report-back turn keeps the spawning session's privacy.
                     "sensitivity": outbound.SENSITIVE if outbound.get_turn().sensitive else None,
                     "_unattended": True,
@@ -740,6 +1041,34 @@ Stay focused on the assigned task. Your final response will be reported back to 
         messages = list(history)
         messages.append({"role": "user", "content": task})
 
+        base_hook = await self._skill_hook(consult_id, loaded_skills)
+        team_presentation = self._team_presentation.get()
+        team_hook = None
+        bubble_meta: dict[str, Any] | None = None
+        speaker = role if role in ("student", "critic") else "student"
+        message_kind = "critique" if speaker == "critic" else "task_report"
+        if team_presentation is not None:
+            from mira_engine.agent.team_chat import TeamSpeakerHook
+
+            stream_id = f"{speaker}-{uuid.uuid4().hex[:8]}"
+            bubble_meta = team_presentation.bubble_meta(
+                speaker=speaker,
+                speaker_model=model,
+                message_kind=message_kind,
+                stream_id=stream_id,
+                task_id=consult_id,
+            )
+            team_hook = TeamSpeakerHook(
+                publish=self.bus.publish_outbound,
+                channel=team_presentation.channel,
+                chat_id=team_presentation.chat_id,
+                base_meta=bubble_meta,
+                wants_stream=team_presentation.wants_stream,
+            )
+            run_hook = CompositeHook([base_hook, team_hook]) if base_hook is not None else team_hook
+        else:
+            run_hook = base_hook
+
         result = await self._run_delegate(runner,
             AgentRunSpec(
                 initial_messages=messages,
@@ -754,13 +1083,34 @@ Stay focused on the assigned task. Your final response will be reported back to 
                 fail_on_tool_error=False,
                 workspace=run_workspace,
                 context_window_tokens=getattr(self, "context_window_tokens", None),
-                hook=await self._skill_hook(consult_id, loaded_skills),
+                hook=run_hook,
             )
         )
         # Persist the accumulated conversation so a follow-up consult with the
         # same session_id continues the debate instead of restarting it.
         self._consult_sessions[consult_id] = result.messages
         final = result.final_content or "Consult finished without a final response."
+        if team_presentation is not None and bubble_meta is not None:
+            team_presentation.delegate_ran = True
+            if speaker == "critic":
+                team_presentation.critic_interventions += 1
+            if team_hook is not None and not team_hook.streamed_any and final:
+                await self.bus.publish_outbound(
+                    OutboundMessage(
+                        channel=team_presentation.channel,
+                        chat_id=team_presentation.chat_id,
+                        content=final,
+                        metadata=bubble_meta,
+                    )
+                )
+            if final:
+                team_presentation.record_bubble(
+                    speaker=speaker,
+                    speaker_model=model,
+                    content=final,
+                    message_kind=message_kind,
+                    task_id=consult_id,
+                )
         return final, consult_id
 
     def clear_consult_session(self, session_id: str) -> None:
@@ -768,10 +1118,11 @@ Stay focused on the assigned task. Your final response will be reported back to 
         self._consult_sessions.pop(session_id, None)
         self._consult_scopes.pop(session_id, None)
 
-    async def cancel_by_session(self, session_key: str) -> int:
-        """Cancel all subagents for the given session. Returns count cancelled."""
+    async def cancel_by_session(self, session_key: str, *, turn_id: str | None = None) -> int:
+        """Cancel delegates for one writer, or the entire session on legacy stop."""
         tasks = [self._running_tasks[tid] for tid in self._session_tasks.get(session_key, [])
-                 if tid in self._running_tasks and not self._running_tasks[tid].done()]
+                 if tid in self._running_tasks and not self._running_tasks[tid].done()
+                 and (turn_id is None or self._records[tid].owner_turn_id == turn_id)]
         for t in tasks:
             t.cancel()
         if tasks:

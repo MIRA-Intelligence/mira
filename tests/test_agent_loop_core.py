@@ -147,6 +147,7 @@ class _RuntimeStub:
 
     async def chat(self, route: RoutedModel, **kwargs: Any):
         self.chat_calls += 1
+        self.last_chat_messages = list(kwargs.get("messages", []))
         if self._responses:
             response = self._responses.pop(0)
         else:
@@ -499,17 +500,20 @@ async def test_run_agent_loop_warns_on_second_identical_tool_result(
     ]
     responses.append(LLMResponse(content="final answer"))
 
+    runtime = _RuntimeStub(responses)
     final, tools_used, messages = await loop._run_agent_loop(
         [{"role": "user", "content": "repeat twice"}],
-        model_runtime=_RuntimeStub(responses),
+        model_runtime=runtime,
     )
 
     assert final == "final answer"
     assert tools_used == ["echo", "echo"]
     assert _turn_stop_reason.get() == "completed"
     tool_messages = [m for m in messages if m.get("role") == "tool"]
-    assert len(tool_messages) == 2
-    assert "Duplicate call warning" in tool_messages[-1]["content"]
+    assert [m["content"] for m in tool_messages] == ["value=1", "value=1"]
+    assert "Duplicate call warning" not in str(messages)
+    assert runtime.last_chat_messages[-1]["role"] == "user"
+    assert "Duplicate call warning" in runtime.last_chat_messages[-1]["content"]
 
 
 async def test_run_agent_loop_blocks_third_identical_call_before_execution(
@@ -735,7 +739,7 @@ async def test_run_agent_loop_error_and_max_iterations(tmp_path: Path) -> None:
         [{"role": "user", "content": "go"}],
         model_runtime=runtime_max,
     )
-    assert "limit of 1 tool calls" in final2
+    assert "limit of 1 iteration." in final2
     # The transcript ends on the notice, not on a bare tool result.
     assert messages2[-1] == {"role": "assistant", "content": final2}
 
@@ -769,7 +773,7 @@ async def test_run_agent_loop_reports_whether_final_text_was_streamed(tmp_path: 
         on_stream=_noop,
         on_stream_end=_noop,
     )
-    assert "limit of 1 tool calls" in final2
+    assert "limit of 1 iteration." in final2
     assert _final_content_streamed.get() is False
 
 

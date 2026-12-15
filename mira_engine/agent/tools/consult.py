@@ -37,6 +37,10 @@ class ConsultRoleTool(Tool):
         self._project_dir = None
         self._runtime_project_dir.set(None)
 
+    def set_default_cwd(self, path: Path) -> None:
+        """Keep synchronous teammates in the same chat as spawned workers."""
+        self._runtime_project_dir.set(path)
+
     @property
     def name(self) -> str:
         return "consult"

@@ -217,8 +217,8 @@ def repeated_external_lookup_error(
     if count <= _MAX_REPEAT_EXTERNAL_LOOKUPS:
         return None
     logger.warning(
-        "Blocking repeated external lookup {} on attempt {}",
-        signature[:160],
+        "Blocking repeated {} lookup on attempt {}",
+        tool_name,
         count,
     )
     return (
