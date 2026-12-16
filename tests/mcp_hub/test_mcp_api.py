@@ -384,6 +384,19 @@ def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch)
     assert not next(x for x in mcp_api.catalog_payload() if x["id"] == "TotalSegmentator")["missing"]
 
 
+def test_totalsegmentator_install_page_defaults_only_the_pypi_mirror(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    entry = next(item for item in mcp_api.catalog_payload() if item["id"] == "TotalSegmentator")
+    fields = {field["key"]: field for field in entry["inputs"]}
+    defaults = {key: field["default"] for key, field in fields.items() if "default" in field}
+    mirror = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+    assert defaults == {"PYPI_INDEX_URL": mirror}
+    assert fields["PYPI_INDEX_URL"]["placeholder"] == mirror
+    server = catalog_entry("TotalSegmentator")
+    assert build_server_config(server, defaults).env == {"CUDA_VISIBLE_DEVICES": "0", "UV_DEFAULT_INDEX": mirror}
+    assert build_server_config(server, {"PYPI_INDEX_URL": ""}).env == {"CUDA_VISIBLE_DEVICES": "0"}
+
+
 async def test_totalsegmentator_install_saves_optional_mirror(mcp_client, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: None)
     client, applied, _ = mcp_client

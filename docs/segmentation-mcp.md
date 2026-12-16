@@ -4,7 +4,9 @@ Open **MCP Servers**, find **TotalSegmentator**, and choose **Install and test**
 
 **Test connection** shows elapsed time and a scrolling log. When uv reports downloads, the log shows the interpreter or package name and the total size of that download. A cached start can skip those steps. The initial wait is 15 minutes. Once uv reports a download, the interactive test allows up to one hour in total. Choose **Cancel test** to stop it without removing the server configuration. The test finishes when the server returns its tool list. It does not download segmentation weights. If an engine administrator has disabled Python downloads or enabled offline mode, those settings still apply.
 
-The **Python download mirror** field controls the interpreter download. Use a trusted uv-compatible `python-build-standalone` release root (the parent directory of the dated releases). The **PyPI index / mirror** field controls Python packages, for example `https://pypi.tuna.tsinghua.edu.cn/simple`. The engine also respects `UV_PYTHON_INSTALL_MIRROR` and `UV_DEFAULT_INDEX` when those fields are blank. An offline engine needs the interpreter and packages available in advance.
+The **PyPI index / mirror** field defaults to `https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple` for new installations. Focus the empty field and press **Tab** to fill in the address, or type your own index. To use the engine's index settings instead, clear the filled address and click **Install and test**.
+
+The **Python download mirror** field controls the interpreter download. Use a trusted uv-compatible `python-build-standalone` release root (the parent directory of the dated releases). The engine respects `UV_PYTHON_INSTALL_MIRROR` when this field is blank. An offline engine needs the interpreter and packages available in advance.
 
 To install the tool ahead of time on the engine host, run the following commands before adding the catalog entry.
 

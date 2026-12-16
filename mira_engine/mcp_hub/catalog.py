@@ -15,6 +15,7 @@ from mira_engine.config.schema import MCPServerConfig
 from mira_engine.mcp_hub import launchers, totalsegmentator
 
 _PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+_TOTALSEG_PYPI_INDEX = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 
 
 def _text(en: str, zh: str) -> dict[str, str]:
@@ -41,7 +42,8 @@ CATALOG: list[dict[str, Any]] = [
                 "key": "PYPI_INDEX_URL",
                 "label": _text("PyPI index / mirror (optional)", "PyPI 安装源 / 镜像（可选）"),
                 "required": False,
-                "placeholder": "https://pypi.tuna.tsinghua.edu.cn/simple",
+                "placeholder": _TOTALSEG_PYPI_INDEX,
+                "default": _TOTALSEG_PYPI_INDEX,
             },
             {
                 "key": "UV_PYTHON_INSTALL_MIRROR",
