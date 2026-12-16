@@ -31,7 +31,9 @@ a = Analysis(
         )
         + copy_metadata('mira-engine')
     ),
-    hiddenimports=['mira_engine.channels.ui', 'tiktoken_ext.openai_public'],
+    # The certifi hook collects cacert.pem for machines without the
+    # OpenSSL trust paths compiled into the build runner's Python.
+    hiddenimports=['mira_engine.channels.ui', 'tiktoken_ext.openai_public', 'certifi'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
