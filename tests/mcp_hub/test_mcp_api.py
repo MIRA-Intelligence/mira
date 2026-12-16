@@ -246,10 +246,76 @@ def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch)
     entry = catalog_entry("TotalSegmentator")
     cfg = build_server_config(entry, {})
     assert cfg.command == "uv"
-    assert cfg.args == ["run", "--no-project", "--isolated", "--python", "3.11", "--with", "TotalSegmentator[mcp]==2.18.0", "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio"]
+    assert cfg.args[:2] == ["tool", "run"]
+    assert "--no-python-downloads" in cfg.args
+    assert cfg.args[cfg.args.index("--from") + 1] == "TotalSegmentator[mcp]==2.18.0"
+    assert cfg.args[cfg.args.index("--with") + 1] == "mcp>=2,<3"
+    assert cfg.args[-3:] == ["totalseg_mcp", "--transport", "stdio"]
+    assert "github" not in " ".join(cfg.args).lower()
+    assert cfg.env == {"CUDA_VISIBLE_DEVICES": "0"}
+    mirrored = build_server_config(entry, {"PYPI_INDEX_URL": " https://mirror.example/simple "})
+    assert mirrored.env == {"CUDA_VISIBLE_DEVICES": "0", "UV_DEFAULT_INDEX": "https://mirror.example/simple"}
     assert cfg.tool_timeout >= 3600
     monkeypatch.setattr("shutil.which", lambda name: "/tools/totalseg_mcp" if name == "totalseg_mcp" else None)
-    installed = build_server_config(entry, {})
+    installed = build_server_config(entry, {
+        "PYPI_INDEX_URL": "https://mirror.example/simple",
+        "TOTALSEG_WEIGHTS_PATH": "/data/weights",
+    })
     assert installed.command == "/tools/totalseg_mcp"
+    assert installed.env == {"CUDA_VISIBLE_DEVICES": "0", "TOTALSEG_WEIGHTS_PATH": "/data/weights"}
     assert installed.args == ["--transport", "stdio"]
     assert not next(x for x in mcp_api.catalog_payload() if x["id"] == "TotalSegmentator")["missing"]
+
+
+async def test_totalsegmentator_install_saves_optional_mirror(mcp_client, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    client, applied, _ = mcp_client
+    response = await client.post("/api/mcp/servers", json={
+        "catalog_id": "TotalSegmentator",
+        "inputs": {
+            "PYPI_INDEX_URL": "https://mirror.example/simple",
+            "TOTALSEG_WEIGHTS_PATH": "/data/nnunet/results",
+        },
+    })
+    assert response.status == 200
+    cfg = applied[-1].tools.mcp_servers["TotalSegmentator"]
+    assert cfg.env == {
+        "CUDA_VISIBLE_DEVICES": "0",
+        "UV_DEFAULT_INDEX": "https://mirror.example/simple",
+        "TOTALSEG_WEIGHTS_PATH": "/data/nnunet/results",
+    }
+    assert _saved_servers()["TotalSegmentator"]["env"] == cfg.env
+
+
+@pytest.mark.parametrize("installed", [None, "/tools/totalseg_mcp"])
+def test_saved_totalsegmentator_default_is_upgraded_without_overwriting_edits(tmp_path, monkeypatch, installed):
+    monkeypatch.setattr("shutil.which", lambda name: installed if name == "totalseg_mcp" else None)
+    old = {
+        "catalogId": "TotalSegmentator",
+        "command": "uv",
+        "args": [
+            "run", "--no-project", "--isolated", "--python", "3.11",
+            "--with", "TotalSegmentator[mcp]==2.18.0",
+            "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio",
+        ],
+        "permission": "confirm",
+        "enabled": False,
+        "env": {"UV_INDEX_URL": "https://my.example/simple"},
+    }
+    entries = {
+        "renamed": old,
+        "custom": {**old, "catalogId": ""},
+        "edited": {**old, "args": [*old["args"], "--custom"]},
+        "external": {**old, "command": "/tools/uv"},
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"tools": {"mcpServers": entries}}))
+    cfg = config_loader.load_config(path)
+    updated = cfg.tools.mcp_servers["renamed"]
+    expected = build_server_config(catalog_entry("TotalSegmentator"), {})
+    assert (updated.command, updated.args) == (expected.command, expected.args)
+    assert not updated.enabled and updated.permission == "confirm" and updated.env == old["env"]
+    for name in ("custom", "edited", "external"):
+        assert cfg.tools.mcp_servers[name].args == entries[name]["args"]
+    config_loader.save_config(cfg, path)
+    assert config_loader.load_config(path).tools.mcp_servers == cfg.tools.mcp_servers

@@ -18,6 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from mira_engine.mcp_hub import totalsegmentator
 from mira_engine.runtime import python_env
 
 _UNSET = object()
@@ -247,6 +248,8 @@ def resolve_stdio_launch(
             resolved_dir = str(Path(hit).parent)
 
     child_env: dict[str, str] = dict(env) if env else {}
+    if bare == "uv" and args == totalsegmentator.UV_ARGS:
+        child_env = totalsegmentator.download_env(child_env)
     if not _has_explicit_path(child_env) and (effective_path or resolved_dir):
         child_env["PATH"] = _prepend_dir_to_path(resolved_dir, effective_path)
 

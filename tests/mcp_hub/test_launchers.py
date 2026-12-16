@@ -121,6 +121,40 @@ def test_resolve_stdio_launch_rewrites_uv_uvx_and_npx_with_child_path(
     assert custom_env == {"PATH": "/my/custom/bin"}
 
 
+def test_totalsegmentator_download_settings_are_scoped_and_respect_overrides(monkeypatch):
+    monkeypatch.setattr(launchers, "detect_uv_path", lambda **kw: "/tools/uv")
+    args = catalog.catalog_entry("TotalSegmentator")["server"]["args"]
+    monkeypatch.delenv("UV_HTTP_TIMEOUT", raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("UV_DEFAULT_INDEX", "https://mirror.example/simple")
+    monkeypatch.setenv("ALL_PROXY", "http://user:password@proxy.example")
+    monkeypatch.setenv("SSL_CERT_FILE", "/certs/company.pem")
+    monkeypatch.setenv("MIRA_API_KEY", "engine-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("HTTP_PROXY", "() { unsafe; }")
+    _, _, env = launchers.resolve_stdio_launch("uv", args, search_path="/usr/bin")
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert env["UV_HTTP_TIMEOUT"] == "120"
+    assert env["UV_DEFAULT_INDEX"] == "https://mirror.example/simple"
+    assert "ALL_PROXY" not in env
+    assert env["SSL_CERT_FILE"] == "/certs/company.pem"
+    assert "MIRA_API_KEY" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    assert "HTTP_PROXY" not in env
+
+    monkeypatch.setenv("UV_HTTP_TIMEOUT", "60")
+    _, _, overridden = launchers.resolve_stdio_launch(
+        "uv", args, {"HTTPS_PROXY": "", "UV_DEFAULT_INDEX": "https://other.example/simple"},
+        search_path="/usr/bin",
+    )
+    assert overridden["HTTPS_PROXY"] == ""
+    assert overridden["UV_HTTP_TIMEOUT"] == "60"
+    assert overridden["UV_DEFAULT_INDEX"] == "https://other.example/simple"
+    for cmd, other_args in [("uv", ["tool", "run", "other"]), ("other", args)]:
+        _, _, other = launchers.resolve_stdio_launch(cmd, other_args, search_path="/usr/bin")
+        assert set(other) == {"PATH"}
+
+
 @pytest.mark.asyncio
 async def test_open_mcp_session_uses_resolved_uvx_command(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
