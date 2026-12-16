@@ -180,8 +180,14 @@ def _env_replace(match: re.Match[str]) -> str:
 
 def _migrate_config(data: dict) -> dict:
     """Migrate old config formats to current."""
-    # Move tools.exec.restrictToWorkspace → tools.restrictToWorkspace
     tools = data.get("tools", {})
+    servers = tools.get("mcpServers", tools.get("mcp_servers"))
+    if isinstance(servers, dict) and servers:
+        from mira_engine.mcp_hub.totalsegmentator import migrate_servers
+
+        migrate_servers(servers)
+
+    # Move tools.exec.restrictToWorkspace → tools.restrictToWorkspace
     exec_cfg = tools.get("exec", {})
     if "restrictToWorkspace" in exec_cfg and "restrictToWorkspace" not in tools:
         tools["restrictToWorkspace"] = exec_cfg.pop("restrictToWorkspace")
