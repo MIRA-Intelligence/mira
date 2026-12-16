@@ -280,6 +280,13 @@ jobs:
                       proc.wait(timeout=10)
           PY
 
+      - name: Verify packaged CA roots and HTTPS / Mesh WSS trust
+        # Install the local test CA helper only after packaging. No certificate
+        # or test helper is added to the distributed application.
+        run: |
+          python -m pip install "trustme>=1.2,<2"
+          python scripts/smoke_frozen_tls.py
+
       - name: Collect release artifacts
         shell: bash
         run: |

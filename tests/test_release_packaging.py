@@ -1,6 +1,5 @@
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,6 +23,22 @@ def test_pyinstaller_spec_uses_windows_onedir_only() -> None:
     assert "COLLECT(" not in non_windows_branch
     assert "a.binaries" in non_windows_branch
     assert "a.datas" in non_windows_branch
+
+
+def test_frozen_bootstrap_precedes_facade_and_includes_ca_bundle() -> None:
+    # The public facade imports the HTTP clients, some of which cache contexts.
+    init = _read("mira_engine/__init__.py")
+    assert init.index("ensure_ca_bundle()") < init.index("from mira_engine.mira_engine import")
+    assert "'certifi'" in _read("mira-engine.spec")
+
+
+def test_release_checks_frozen_tls_before_collecting_assets() -> None:
+    workflow = _read(".github/workflows/agent-release.yml")
+    assert (
+        workflow.index("pyinstaller --clean mira-engine.spec")
+        < workflow.index("python scripts/smoke_frozen_tls.py")
+        < workflow.index("Collect release artifacts")
+    )
 
 
 def test_agent_release_uses_windows_onedir_zip_artifact() -> None:
