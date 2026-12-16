@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
@@ -202,7 +203,7 @@ async def test_test_endpoint_lists_tools(mcp_client, monkeypatch) -> None:
     client, _, audit = mcp_client
     await client.post("/api/mcp/servers", json={"catalog_id": "time"})
 
-    async def fake_open(cfg, stack):
+    async def fake_open(cfg, stack, *, progress=None):
         async def list_tools():
             return SimpleNamespace(tools=[SimpleNamespace(name="get_current_time", description=" Now. ")])
 
@@ -220,8 +221,99 @@ async def test_test_endpoint_lists_tools(mcp_client, monkeypatch) -> None:
     assert (await client.post("/api/mcp/servers/nope/test")).status == 404
 
 
+async def test_streams_before_completion_and_keeps_gateway_cors(tmp_path, monkeypatch):
+    from mira_engine.bus.queue import MessageBus
+    from mira_engine.channels.ui import UiChannel
+    from mira_engine.config.schema import UiChannelConfig
+
+    release = asyncio.Event()
+
+    async def fake_open(cfg, stack, *, progress=None):
+        await release.wait()
+
+        async def list_tools():
+            return SimpleNamespace(tools=[SimpleNamespace(name="available", description="")])
+
+        return SimpleNamespace(list_tools=list_tools)
+
+    monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
+    cfg = Config()
+    cfg.tools.mcp_servers["time"] = MCPServerConfig(command="uvx")
+    monkeypatch.setattr(config_loader, "load_config", lambda *args, **kwargs: cfg)
+    origin = "http://127.0.0.1:5176"
+    channel = UiChannel(
+        UiChannelConfig(enabled=True, cors_origins=[origin]), MessageBus(),
+        workspace=tmp_path, auth_token="tok-test",
+    )
+    headers = {"Authorization": "Bearer tok-test", "Origin": origin, "Accept": "application/x-ndjson"}
+    async with TestClient(TestServer(channel._build_app())) as client, asyncio.timeout(5):
+        resp = await client.post("/api/mcp/servers/time/test", headers=headers)
+        assert resp.content_type == "application/x-ndjson"
+        assert resp.headers["Access-Control-Allow-Origin"] == origin
+        assert json.loads(await resp.content.readline()) == {"type": "progress", "stage": "starting"}
+        release.set()
+        assert json.loads(await resp.content.readline())["stage"] == "list_tools"
+        assert json.loads(await resp.content.readline()) == {
+            "type": "result",
+            "result": {"ok": True, "tools": [{"name": "available", "description": ""}], "error": ""},
+        }
+
+
+async def test_stream_disconnect_cancels_probe(mcp_client, monkeypatch):
+    client, _, _ = mcp_client
+    await client.post("/api/mcp/servers", json={"catalog_id": "time"})
+    closed = asyncio.Event()
+
+    async def fake_open(cfg, stack, *, progress=None):
+        stack.callback(closed.set)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
+    headers = {"Accept": "application/x-ndjson"}
+    async with asyncio.timeout(5):
+        resp = await client.post("/api/mcp/servers/time/test", headers=headers)
+        assert await resp.content.readline()
+        resp.close()
+        await closed.wait()
+
+
+async def test_stream_reports_uv_startup_and_failure_without_raw_output(mcp_client, monkeypatch):
+    import sys
+
+    from mira_engine.mcp_hub import launchers, stdio_progress
+
+    client, _, audit = mcp_client
+    monkeypatch.setattr(launchers, "find_launcher", lambda *a, **kw: None)
+    await client.post("/api/mcp/servers", json={"catalog_id": "TotalSegmentator"})
+    output = ("Downloading cpython-3.12.13-windows-x86_64-none (download) (23.8MiB)\r\n"
+              " Downloaded cpython-3.12.13-windows-x86_64-none (download)\r\n"
+              "Downloading https://user:token@private.example/tool.whl (123MiB)\n"
+              "Downloading torch (80.1MiB)\nDownloading numpy (5.3MiB)\n Downloaded torch\n Downloaded numpy\n"
+              "Installed 130 packages in 1.15s\nImportError: private.example\n")
+    monkeypatch.setattr(stdio_progress, "sys", SimpleNamespace(stderr=None))
+
+    def fake_launch(command, args, env):
+        assert command == "uv" and "--no-python-downloads" not in args
+        return sys.executable, ["-c", f"import sys; sys.stderr.write({output!r}); sys.exit(2)"], {}
+
+    monkeypatch.setattr(launchers, "resolve_stdio_launch", fake_launch)
+    resp = await client.post("/api/mcp/servers/TotalSegmentator/test", headers={"Accept": "application/x-ndjson"})
+    text = await resp.text()
+    assert "private.example" not in text and "token" not in text
+    *steps, final = [json.loads(line) for line in text.splitlines() if line]
+    assert "uv" in [step["stage"] for step in steps]
+    assert [step["stage"] for step in steps if step["stage"] not in ("starting", "uv", "initializing")] == [
+        "python_downloading", "python_downloaded", "downloading", "downloading", "downloaded", "downloaded", "installed",
+    ]
+    assert [step["pending"] for step in steps if "pending" in step] == ["1", "2", "1", "0"]
+    assert steps[-1]["count"] == "130"
+    assert final["type"] == "result" and not final["result"]["ok"]
+    assert "SDK" in final["result"]["error"]
+    assert audit[-1] == ("api_mcp_server_tested", {"name": "TotalSegmentator", "ok": False})
+
+
 async def test_probe_unwraps_exception_groups(monkeypatch) -> None:
-    async def fake_open(cfg, stack):
+    async def fake_open(cfg, stack, *, progress=None):
         raise ExceptionGroup("task group", [FileNotFoundError("No such file: 'uvx'")])
 
     monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
@@ -229,10 +321,26 @@ async def test_probe_unwraps_exception_groups(monkeypatch) -> None:
     assert result == {"ok": False, "tools": [], "error": "FileNotFoundError: No such file: 'uvx'"}
 
 
-async def test_probe_times_out(monkeypatch) -> None:
-    import asyncio
+@pytest.mark.parametrize("stage", ["python_downloading", "downloading", "uv"])
+async def test_only_actual_downloads_extend_the_handshake_deadline(monkeypatch, stage):
+    async def fake_open(cfg, stack, *, progress=None):
+        await asyncio.to_thread(progress, {"stage": stage})
+        await asyncio.sleep(0.18)
 
-    async def fake_open(cfg, stack):
+        async def list_tools():
+            return SimpleNamespace(tools=[])
+
+        return SimpleNamespace(list_tools=list_tools)
+
+    monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
+    result = await mcp_api.probe_server(
+        MCPServerConfig(command="uv"), timeout=0.1, download_timeout=2, progress=lambda event: None,
+    )
+    assert result["ok"] is (stage != "uv")
+
+
+async def test_probe_times_out(monkeypatch) -> None:
+    async def fake_open(cfg, stack, *, progress=None):
         await asyncio.sleep(10)
 
     monkeypatch.setattr(mcp_tools, "open_mcp_session", fake_open)
@@ -247,7 +355,9 @@ def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch)
     cfg = build_server_config(entry, {})
     assert cfg.command == "uv"
     assert cfg.args[:2] == ["tool", "run"]
-    assert "--no-python-downloads" in cfg.args
+    assert "--no-python-downloads" not in cfg.args
+    assert "--managed-python" not in cfg.args
+    assert cfg.args[cfg.args.index("--python") + 1] in (">=3.11,<3.13", "cpython->=3.11,<3.13-windows-x86_64-none")
     assert cfg.args[cfg.args.index("--from") + 1] == "TotalSegmentator[mcp]==2.18.0"
     assert cfg.args[cfg.args.index("--with") + 1] == "mcp>=2,<3"
     assert cfg.args[-3:] == ["totalseg_mcp", "--transport", "stdio"]
@@ -259,6 +369,7 @@ def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch)
     monkeypatch.setattr("shutil.which", lambda name: "/tools/totalseg_mcp" if name == "totalseg_mcp" else None)
     installed = build_server_config(entry, {
         "PYPI_INDEX_URL": "https://mirror.example/simple",
+        "UV_PYTHON_INSTALL_MIRROR": "https://mirror.example/py",
         "TOTALSEG_WEIGHTS_PATH": "/data/weights",
     })
     assert installed.command == "/tools/totalseg_mcp"
@@ -274,6 +385,7 @@ async def test_totalsegmentator_install_saves_optional_mirror(mcp_client, monkey
         "catalog_id": "TotalSegmentator",
         "inputs": {
             "PYPI_INDEX_URL": "https://mirror.example/simple",
+            "UV_PYTHON_INSTALL_MIRROR": "https://mirror.example/py",
             "TOTALSEG_WEIGHTS_PATH": "/data/nnunet/results",
         },
     })
@@ -282,13 +394,15 @@ async def test_totalsegmentator_install_saves_optional_mirror(mcp_client, monkey
     assert cfg.env == {
         "CUDA_VISIBLE_DEVICES": "0",
         "UV_DEFAULT_INDEX": "https://mirror.example/simple",
+        "UV_PYTHON_INSTALL_MIRROR": "https://mirror.example/py",
         "TOTALSEG_WEIGHTS_PATH": "/data/nnunet/results",
     }
     assert _saved_servers()["TotalSegmentator"]["env"] == cfg.env
 
 
 @pytest.mark.parametrize("installed", [None, "/tools/totalseg_mcp"])
-def test_saved_totalsegmentator_default_is_upgraded_without_overwriting_edits(tmp_path, monkeypatch, installed):
+@pytest.mark.parametrize("rc8", [False, True])
+def test_saved_totalsegmentator_default_is_upgraded_without_overwriting_edits(tmp_path, monkeypatch, installed, rc8):
     monkeypatch.setattr("shutil.which", lambda name: installed if name == "totalseg_mcp" else None)
     old = {
         "catalogId": "TotalSegmentator",
@@ -302,6 +416,12 @@ def test_saved_totalsegmentator_default_is_upgraded_without_overwriting_edits(tm
         "enabled": False,
         "env": {"UV_INDEX_URL": "https://my.example/simple"},
     }
+    if rc8:
+        old["args"] = [
+            "tool", "run", "--no-python-downloads", "--python", ">=3.11,<3.13",
+            "--with", "mcp>=2,<3", "--from", "TotalSegmentator[mcp]==2.18.0",
+            "totalseg_mcp", "--transport", "stdio",
+        ]
     entries = {
         "renamed": old,
         "custom": {**old, "catalogId": ""},
