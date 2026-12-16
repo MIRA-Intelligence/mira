@@ -30,8 +30,8 @@ CATALOG: list[dict[str, Any]] = [
         "icon": "🩻",
         "homepage": "https://pypi.org/project/TotalSegmentator/2.18.0/",
         "description": _text(
-            "Segment CT and MR images locally. Mira uses an installed totalseg_mcp or installs from PyPI with local Python 3.11 or 3.12. If GitHub is unavailable, supply the model weights locally.",
-            "本地分割 CT 和 MR 图像。优先使用已安装的 totalseg_mcp，否则用本机 Python 3.11 或 3.12 从 PyPI 安装。无法访问 GitHub 时，请提前准备所需的模型权重。",
+            "Segment CT and MR images locally. Mira uses an installed totalseg_mcp if available. Otherwise uv reuses or downloads a compatible Python and prepares an isolated environment from PyPI. Model weights can be supplied locally.",
+            "本地分割 CT 和 MR 图像。优先使用已安装的 totalseg_mcp。否则 uv 会复用或自动下载兼容的 Python，并从 PyPI 安装依赖到隔离环境。模型权重可提前放到本地。",
         ),
         "requires": ["uv"],
         "installed_command": totalsegmentator.COMMAND,
@@ -42,6 +42,12 @@ CATALOG: list[dict[str, Any]] = [
                 "label": _text("PyPI index / mirror (optional)", "PyPI 安装源 / 镜像（可选）"),
                 "required": False,
                 "placeholder": "https://pypi.tuna.tsinghua.edu.cn/simple",
+            },
+            {
+                "key": "UV_PYTHON_INSTALL_MIRROR",
+                "label": _text("Python download mirror (optional)", "Python 解释器下载镜像（可选）"),
+                "required": False,
+                "placeholder": "https://mirror.example/python-build-standalone",
             },
             {
                 "key": "TOTALSEG_WEIGHTS_PATH",
@@ -57,6 +63,7 @@ CATALOG: list[dict[str, Any]] = [
             "env": {
                 "CUDA_VISIBLE_DEVICES": "0",
                 "UV_DEFAULT_INDEX": "{{PYPI_INDEX_URL}}",
+                "UV_PYTHON_INSTALL_MIRROR": "{{UV_PYTHON_INSTALL_MIRROR}}",
                 "TOTALSEG_WEIGHTS_PATH": "{{TOTALSEG_WEIGHTS_PATH}}",
             },
             "tool_timeout": 3600,
@@ -346,6 +353,7 @@ def build_server_config(entry: dict[str, Any], inputs: dict[str, str]) -> MCPSer
         env = {key: value for key, value in env.items() if value}
         if installed:
             env.pop("UV_DEFAULT_INDEX", None)
+            env.pop("UV_PYTHON_INSTALL_MIRROR", None)
     return MCPServerConfig(
         catalog_id=entry["id"],
         command=installed or server.get("command", ""),

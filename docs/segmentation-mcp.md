@@ -1,15 +1,21 @@
 # TotalSegmentator in Mira
 
-Open **MCP Servers**, find **TotalSegmentator**, and choose **Install**. Mira runs an existing `totalseg_mcp --transport stdio` if available. Otherwise, the first connection uses `uv tool run` to install [TotalSegmentator 2.18.0](https://pypi.org/project/TotalSegmentator/2.18.0/) and MCP SDK 2 in an isolated environment. The engine host needs a local Python 3.11 or 3.12. Mira disables automatic Python downloads so installation does not need GitHub. You can use the **PyPI index / mirror** field to select a package index such as `https://pypi.tuna.tsinghua.edu.cn/simple`.
+Open **MCP Servers**, find **TotalSegmentator**, and choose **Install and test**. Mira runs an existing `totalseg_mcp --transport stdio` if available. Otherwise, the first connection uses `uv tool run` to install [TotalSegmentator 2.18.0](https://pypi.org/project/TotalSegmentator/2.18.0/) and MCP SDK 2 in an isolated environment. uv reuses a compatible Python 3.11 or 3.12 when available and downloads a managed interpreter when needed. Windows uses x86-64 Python for compatibility with the imaging wheels. No system Python installation or manual PATH changes are required.
+
+**Test connection** shows elapsed time and a scrolling log. When uv reports downloads, the log shows the interpreter or package name and the total size of that download. A cached start can skip those steps. The initial wait is 15 minutes. Once uv reports a download, the interactive test allows up to one hour in total. Choose **Cancel test** to stop it without removing the server configuration. The test finishes when the server returns its tool list. It does not download segmentation weights. If an engine administrator has disabled Python downloads or enabled offline mode, those settings still apply.
+
+The **Python download mirror** field controls the interpreter download. Use a trusted uv-compatible `python-build-standalone` release root (the parent directory of the dated releases). The **PyPI index / mirror** field controls Python packages, for example `https://pypi.tuna.tsinghua.edu.cn/simple`. The engine also respects `UV_PYTHON_INSTALL_MIRROR` and `UV_DEFAULT_INDEX` when those fields are blank. An offline engine needs the interpreter and packages available in advance.
 
 To install the tool ahead of time on the engine host, run the following commands before adding the catalog entry.
 
 ```sh
-uv tool install --no-python-downloads --python '>=3.11,<3.13' --with 'mcp>=2,<3' 'TotalSegmentator[mcp]==2.18.0'
+uv tool install --python '>=3.11,<3.13' --with 'mcp>=2,<3' 'TotalSegmentator[mcp]==2.18.0'
 totalseg_mcp --help
 ```
 
-Choose **Test** and run `list_all_tasks` to check the connection without downloading model weights. Some tasks fetch missing weights from GitHub Releases on first inference. A PyPI mirror only supplies Python packages. If GitHub is blocked, copy the required extracted weights to the engine host and set **Local model weights folder** to the absolute path of the directory containing the model folders. Mira passes this as `TOTALSEG_WEIGHTS_PATH`. Leave it blank to use the default `~/.totalsegmentator/nnunet/results`. Input and output paths also refer to the engine host.
+On Windows, use `--python 'cpython->=3.11,<3.13-windows-x86_64-none'` in the optional installation command to match Mira's x86-64 selection.
+
+Choose **Test connection** and run `list_all_tasks` to check the connection without downloading model weights. Some tasks fetch missing weights from GitHub Releases on first inference. A PyPI mirror only supplies Python packages. If GitHub is blocked, copy the required extracted weights to the engine host and set **Local model weights folder** to the absolute path of the directory containing the model folders. Mira passes this as `TOTALSEG_WEIGHTS_PATH`. Leave it blank to use the default `~/.totalsegmentator/nnunet/results`. Input and output paths also refer to the engine host.
 
 In **Run MCP tool**, use `list_all_tasks` or `get_task_details` to explore the supported tasks. For a segmentation, choose `run_segmentation`, enter the image path and output directory, and set the task, device and speed. The optional `roi_subset` accepts class names. The server runs the job during the call and returns its report on completion. Mira gives the call up to one hour. The same tools are available to the agent after installation.
 

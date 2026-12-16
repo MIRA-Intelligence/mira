@@ -19,7 +19,6 @@ from mira_engine.bus.events import OutboundMessage
 from mira_engine.security import outbound
 from mira_engine.security.outbound import OutboundRequest
 
-
 _MCP_CHANNEL: ContextVar[str] = ContextVar("mcp_tool_channel", default="")
 _MCP_CHAT_ID: ContextVar[str] = ContextVar("mcp_tool_chat_id", default="")
 
@@ -647,25 +646,39 @@ def mcp_transport(cfg) -> str | None:
     return None
 
 
-async def open_mcp_session(cfg, stack: AsyncExitStack):
+# Called both on the event loop and by the uv stderr reader thread.
+McpProgress = Callable[[dict[str, str]], None]
+
+
+async def open_mcp_session(cfg, stack: AsyncExitStack, *, progress: McpProgress | None = None):
     """Start one MCP server's transport and return its initialized ClientSession."""
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.sse import sse_client
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
 
+    read_tail = None
+    is_totalseg = getattr(cfg, "catalog_id", "") == "TotalSegmentator"
     transport_type = mcp_transport(cfg)
     if transport_type is None:
         raise ValueError("no command or url configured")
 
     if transport_type == "stdio":
         from mira_engine.mcp_hub.launchers import resolve_stdio_launch
+        from mira_engine.mcp_hub.stdio_progress import startup_stderr, uses_uv
 
         command, args, env = resolve_stdio_launch(cfg.command, list(cfg.args), cfg.env or None)
         params = StdioServerParameters(
             command=command, args=args, env=env, cwd=cfg.cwd or None
         )
-        read, write = await stack.enter_async_context(stdio_client(params))
+        uv_progress = progress if uses_uv(cfg.command) else None
+        if uv_progress:
+            uv_progress({"stage": "uv"})
+        if is_totalseg or uv_progress:
+            with startup_stderr(uv_progress) as (errlog, read_tail):
+                read, write = await stack.enter_async_context(stdio_client(params, errlog=errlog))
+        else:
+            read, write = await stack.enter_async_context(stdio_client(params))
     elif transport_type == "sse":
         def httpx_client_factory(
             headers: dict[str, str] | None = None,
@@ -699,8 +712,19 @@ async def open_mcp_session(cfg, stack: AsyncExitStack):
     else:
         raise ValueError(f"unknown transport type '{transport_type}'")
 
+    if progress:
+        progress({"stage": "initializing"})
     session = await stack.enter_async_context(ClientSession(read, write))
-    await session.initialize()
+    try:
+        await session.initialize()
+    except Exception as exc:
+        if is_totalseg and read_tail and "connection closed" in str(exc).lower():
+            from mira_engine.mcp_hub.totalsegmentator import startup_hint
+
+            hint = startup_hint(await read_tail())
+            if hint:
+                raise MCPConnectError(hint) from exc
+        raise
     return session
 
 
@@ -714,10 +738,12 @@ def describe_mcp_error(exc: BaseException) -> str:
         exc = exc.exceptions[0]
     if isinstance(exc, asyncio.CancelledError):
         return "the server closed the connection during initialization"
+    if isinstance(exc, MCPConnectError):
+        return str(exc)
     return f"{type(exc).__name__}: {exc}"
 
 
-async def connect_mcp_session(cfg, stack: AsyncExitStack):
+async def connect_mcp_session(cfg, stack: AsyncExitStack, *, progress: McpProgress | None = None):
     """Open one server on its own exit stack, so a failing server cannot take down the caller.
 
     When an HTTP server rejects the request (e.g. an expired token), the MCP SDK
@@ -728,7 +754,7 @@ async def connect_mcp_session(cfg, stack: AsyncExitStack):
     """
     server_stack = AsyncExitStack()
     try:
-        session = await open_mcp_session(cfg, server_stack)
+        session = await open_mcp_session(cfg, server_stack, progress=progress)
     except BaseException as exc:
         cause: BaseException = exc
         try:
