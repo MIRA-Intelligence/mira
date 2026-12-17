@@ -51,6 +51,7 @@ from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
 from mira_engine.knowledge.api import KnowledgeHttpApi
 from mira_engine.knowledge.service import KnowledgeService
 from mira_engine.account.api import AccountHttpApi
+from mira_engine.account.speech import SpeechHttpApi
 from mira_engine.mcp_hub.api import McpHttpApi
 from mira_engine.mesh.api import MeshHttpApi
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
@@ -1244,6 +1245,7 @@ class UiChannel(BaseChannel):
             apply_runtime=self._apply_account_runtime,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
+        self._speech_api = SpeechHttpApi(self._resolve_project_dir)
         self._mesh_api = MeshHttpApi(mesh_runtime)
         self._workflow_executor_id = uuid4().hex
         # Auto-mode experiment forms answer themselves with the recommended choice.
@@ -1605,6 +1607,7 @@ class UiChannel(BaseChannel):
         self._workflow_api.add_routes(self._app)
         self._mcp_api.add_routes(self._app)
         self._account_api.add_routes(self._app)
+        self._speech_api.add_routes(self._app)
         self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
         self._mesh_api.add_routes(self._app)
         if _knowledge_config().enabled:
