@@ -6,6 +6,7 @@ import io
 import json
 import zipfile
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, call
 
@@ -310,7 +311,12 @@ async def test_attachment_install_revalidates_and_invalidates_stale_tokens(
     elif problem == "lost-binding":
         api._attachments.clear()  # a gateway restart must not turn a token into a manual upload
     elif problem == "expired":
-        monkeypatch.setattr(mcp_api, "STAGING_MAX_AGE_S", 0)
+        # Two requests can share a monotonic clock tick on Windows. Age the
+        # actual record past the production TTL instead of assuming time passed.
+        stage = api._attachments[plan["token"]]
+        api._attachments[plan["token"]] = replace(
+            stage, created_at=stage.created_at - mcp_api.STAGING_MAX_AGE_S - 1,
+        )
     elif problem in ("pruned", "linked-stage"):
         bundle.discard(plan["token"])
         if problem == "linked-stage":

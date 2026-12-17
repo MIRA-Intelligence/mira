@@ -344,7 +344,7 @@ def test_validate_paths(tmp_path: Path, vault_dir: Path) -> None:
     assert vault.validate_paths([str(vault_dir), str(vault_dir)], config) == [str(vault_dir)]
     for bad, message in [
         ("relative/path", "absolute"),
-        ("/", "whole disk"),
+        (tmp_path.anchor, "whole disk"),
         (str(tmp_path / "a"), "workspace"),
         (os.environ["MIRA_HOME"] + "/sub", "Mira's own folder"),
     ]:
@@ -418,7 +418,8 @@ async def test_find_routes_only_names_to_local_ui_and_refs_to_model(vault_dir, u
     await ui_channel.send(msg)
     frame = ws.send_json.await_args.args[0]
     assert frame["type"] == "progress" and frame["session_id"] == "lookup"
-    assert str(public) in frame["content"] and "patient details" not in frame["content"]
+    assert json.dumps(str(public), ensure_ascii=False) in frame["content"]
+    assert "patient details" not in frame["content"]
 
 
 @pytest.mark.asyncio

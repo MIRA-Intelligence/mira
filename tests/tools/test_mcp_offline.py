@@ -96,8 +96,9 @@ def _bundle_cfg(name: str = "probe") -> MCPServerConfig:
     folder = get_home_dir() / "mcp" / name
     (folder / "src").mkdir(parents=True, exist_ok=True)
     (folder / "server.py").write_text(PROBE_SERVER)
+    pythonpath = os.pathsep.join(("src", str(get_home_dir() / "lib")))
     return MCPServerConfig(command=sys.executable, args=[str(folder / "server.py")], cwd=str(folder),
-                           bundle=name, env={"PYTHONPATH": "src:/abs/lib"}, tool_timeout=60)
+                           bundle=name, env={"PYTHONPATH": pythonpath}, tool_timeout=60)
 
 
 class _SharedSession:
@@ -149,10 +150,10 @@ def test_without_a_sandbox_a_private_call_is_confirmed(tmp_path, monkeypatch) ->
     assert outbound.decide(req, outbound.get_turn(), outbound.effective_policy()).action == "confirm"
 
 
-def test_bundle_pythonpath_is_resolved_against_its_folder() -> None:
+def test_bundle_pythonpath_is_resolved_against_its_folder(tmp_path: Path) -> None:
     cfg = _bundle_cfg()
-    env = mcp_offline._server_env(cfg, Path("/own"))
-    assert env["PYTHONPATH"].split(os.pathsep) == [str(Path(cfg.cwd) / "src"), "/abs/lib"]
+    env = mcp_offline._server_env(cfg, tmp_path / "own")
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(Path(cfg.cwd) / "src"), str(get_home_dir() / "lib")]
     assert env["PYTHONDONTWRITEBYTECODE"] == "1"
 
 

@@ -363,6 +363,12 @@ class VaultTool(Tool):
             while True:
                 name = path.name if n == 0 else f"{path.stem} ({n}){path.suffix}"
                 target = target_dir / name
+                # Windows path-based creation can follow a dangling symlink.
+                # Treat the link itself as a reserved name; keep O_EXCL for
+                # concurrent writers racing to claim the next free name.
+                if directory is None and os.path.lexists(target):
+                    n += 1
+                    continue
                 entry = target if directory is None else name
                 try:
                     fd = os.open(entry, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
