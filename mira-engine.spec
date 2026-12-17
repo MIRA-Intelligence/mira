@@ -29,8 +29,11 @@ a = Analysis(
             'mira_engine',
             includes=[
                 'templates/**/*',
-                'skills/**/*',
+                'skills/builtin_skills/**/*',
             ],
+            # Workflow helpers run as external files, not as imports from PYZ.
+            include_py_files=True,
+            excludes=['**/__pycache__/**', '**/*.pyc', '**/*.pyo'],
         )
         + copy_metadata('mira-engine')
         + _totalseg_data
