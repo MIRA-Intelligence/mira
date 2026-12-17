@@ -30,8 +30,19 @@ from mira_engine.agent.harness.base import (
 )
 from mira_engine.agent.harness.delivery import Assignments, AssignmentSpec, contained_path
 from mira_engine.agent.tools.base import Tool
+from mira_engine.runtime.python_env import detect_uv
 
 CoordinatorMode = Literal["direct", "delegate"]
+
+
+async def _workflow_argv(argv: list[str]) -> list[str]:
+    """Resolve bare uv for bundled apps where neither uv nor Python is on PATH."""
+    if argv and argv[0] in ("uv", "uv.exe"):
+        uv = await asyncio.to_thread(detect_uv)
+        if uv is not None:
+            return [str(uv.path), *argv[1:]]
+    return argv
+
 
 _BLOCKED_MARKERS = (
     "blocked:",
@@ -371,7 +382,7 @@ class DeclarativeScriptTool(Tool):
         env["MIRA_HARNESS_WORKSPACE"] = str(workspace)
         try:
             proc = await asyncio.create_subprocess_exec(
-                *argv,
+                *await _workflow_argv(argv),
                 cwd=str(workspace),
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
@@ -629,7 +640,7 @@ class DeclarativeWorkflowHarness(WorkflowHarness):
         if root is not None and root.is_dir():
             for child in sorted(root.iterdir()):
                 if child.is_dir() and (child.name.endswith("-env") or child.name in {".venv", "venv"}):
-                    cand = child / "bin" / "python"
+                    cand = child / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
                     if cand.exists():
                         return str(cand)
         return sys.executable
@@ -853,17 +864,19 @@ class DeclarativeWorkflowHarness(WorkflowHarness):
         return bool(re.search(r"[?？]\s*$", text))
 
     async def _run_gate_command(self, gate: CompletionGateSpec) -> tuple[bool, str]:
-        rendered = gate.command.format(**self._template_context())
+        ctx = self._template_context()
         try:
-            argv = shlex.split(rendered)
+            # Parse before substituting paths; spaces and backslashes are data.
+            argv = [part.format(**ctx) for part in shlex.split(gate.command)]
         except ValueError as exc:
-            return False, f"Invalid completion gate command '{rendered}': {exc}"
+            return False, f"Invalid completion gate command '{gate.command}': {exc}"
         if not argv:
             return True, ""
+        rendered = shlex.join(argv)
         cwd = str(self.discover_project_root() or self.workspace)
         try:
             proc = await asyncio.create_subprocess_exec(
-                *argv,
+                *await _workflow_argv(argv),
                 cwd=cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
