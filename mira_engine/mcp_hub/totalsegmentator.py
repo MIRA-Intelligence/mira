@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
+from pathlib import Path
 
 COMMAND = "totalseg_mcp"
 STDIO_ARGS = ["--transport", "stdio"]
@@ -26,6 +28,19 @@ _OLD_ARGS = [
     "--with", "TotalSegmentator[mcp]==2.18.0",
     "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio",
 ]
+
+
+def windows_tool_args() -> list[str]:
+    """Run the packaged entry point in uv's Python, never in the gateway."""
+    source_at = UV_ARGS.index("--from")
+    command_at = UV_ARGS.index(COMMAND)
+    entry = Path(__file__).with_name("_totalseg_windows") / "sitecustomize.py"
+    # Keep the C++ redistributables inside this tool's environment. The
+    # user's catalog command stays portable and the engine needs no VC setup.
+    return [
+        *UV_ARGS[:source_at], "--with", "msvc-runtime>=14.44,<15",
+        *UV_ARGS[source_at:command_at], "python", "-I", str(entry), *STDIO_ARGS,
+    ]
 
 
 def migrate_servers(servers: dict) -> None:
@@ -71,9 +86,50 @@ def download_env(overrides: dict[str, str]) -> dict[str, str]:
     return env
 
 
+# PyTorch appends a path to the OS error, even on non-English Windows.
+# Only return known library names. stderr can contain credentials and user paths.
+_TORCH_DLL = re.compile(
+    rb'[/\\]torch[/\\]lib[/\\](libiomp5md|libiompstubs5md|c10(?:_cuda)?|shm|'
+    rb'torch(?:_cpu|_cuda|_python|_global_deps)?|fbgemm|uv)\.dll["\']'
+)
+_SETUP_DLL = re.compile(
+    rb"totalsegmentator dll setup: (wintrust|imagehlp|vcruntime140(?:_1)?|msvcp140|ucrtbase|libiomp5md)"
+    rb"\.dll \[winerror (\d{1,5})\]"
+)
+
+
+def _dll_hint(text: bytes) -> str:
+    for line in reversed(text.splitlines()):
+        if setup := _SETUP_DLL.search(line):
+            return (
+                f"TotalSegmentator could not preload {setup[1].decode()}.dll. "
+                f"Windows DLL setup failed (WinError {setup[2].decode()}) before importing PyTorch."
+            )
+        if not (error := re.search(rb"\bwinerror (126|127|193|1114)\b", line)):
+            continue
+        code = error[1].decode()
+        dll = _TORCH_DLL.search(line)
+        name = f"PyTorch {dll[1].decode()}.dll" if dll else "a native DLL"
+        if code == "126":
+            return (
+                f"WinError 126: Windows could not find {name} or one of its dependencies. "
+                "Check the DLL dependencies in the engine service environment."
+            )
+        if code == "127":
+            return f"WinError 127: A required function was not found while loading {name}. Check for conflicting DLL versions."
+        if code == "193":
+            return f"WinError 193: Invalid binary format for {name}. Check that Python and its native packages use the same architecture."
+        return f"WinError 1114: Initialization of {name} or a dependency failed. Check the engine log for DLL conflicts."
+    if b"dll load failed" in text:
+        return "TotalSegmentator could not load a native DLL. Check the engine log for the failing import."
+    return ""
+
+
 def startup_hint(stderr: bytes) -> str:
     """Classify diagnostics without exposing paths, proxy URLs or index credentials."""
     text = stderr.lower()
+    if hint := _dll_hint(text):
+        return hint
     if b"failed to acquire lock" in text or b"when waiting for lock" in text:
         return "The uv cache is busy. Wait for other installations on the engine host to finish, then retry."
     if b"python downloads are set to" in text or b"python downloads are disabled" in text:
@@ -85,8 +141,6 @@ def startup_hint(stderr: bytes) -> str:
         return "TotalSegmentator dependencies could not be resolved. Check the Python architecture and PyPI mirror."
     if b"permission denied" in text or b"access is denied" in text or b"os error 5)" in text:
         return "TotalSegmentator access denied. Check the engine account's permissions for Python and the uv cache."
-    if b"dll load failed" in text or b"winerror 126" in text or b"winerror 1114" in text:
-        return "TotalSegmentator failed to load a native DLL. Check the Python and PyTorch architectures."
     if b"modulenotfounderror" in text or b"importerror" in text:
         return "TotalSegmentator could not import a dependency. Check its isolated Python environment and MCP SDK 2."
     if any(s in text for s in (b"failed to download", b"failed to fetch", b"timed out", b"connection timeout",

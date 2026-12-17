@@ -235,6 +235,7 @@ def _cache_to_payload(cache: ModelCache) -> dict[str, Any]:
 
 
 def _cache_from_payload(payload: dict[str, Any]) -> ModelCache:
+    provider = str(payload.get("provider") or "")
     models = []
     for item in payload.get("models") or []:
         if not isinstance(item, dict):
@@ -256,8 +257,11 @@ def _cache_from_payload(payload: dict[str, Any]) -> ModelCache:
                 reasoning_effort_options=_effort_options(item),
             )
         )
+    # RC9 and older caches were alphabetized even for account catalogs.
+    if provider == "mira_ai":
+        models = _dedupe_models(models, provider)
     return ModelCache(
-        provider=str(payload.get("provider") or ""),
+        provider=provider,
         api_base=payload.get("api_base") or payload.get("apiBase") or None,
         configured_base=payload.get("configured_base") or None,
         account_id=payload.get("account_id") or payload.get("accountId") or None,
@@ -364,7 +368,7 @@ async def _fetch_ollama_models(config: Config) -> ModelCache:
                 capabilities=["chat"],
             )
         )
-    return _new_cache(provider="ollama", models=_dedupe_models(models), api_base=base)
+    return _new_cache(provider="ollama", models=models, api_base=base)
 
 
 async def _fetch_openai_compatible_models(config: Config, provider_name: str) -> ModelCache:
@@ -431,7 +435,8 @@ def _parse_openai_compatible_models(payload: dict[str, Any], provider_name: str)
             models.append(model)
     if not models:
         raise ModelFetchError("Provider returned no usable models.")
-    return _dedupe_models(models)
+    # Order once in _new_cache, after account availability has been attached.
+    return models
 
 
 def _model_from_payload_item(item: Any, provider_name: str) -> ModelInfo | None:
@@ -566,7 +571,7 @@ def _new_cache(
         account_id=account_id,
         configured_base=configured_base,
         fetched_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        models=_dedupe_models(models),
+        models=_dedupe_models(models, provider),
     )
 
 
@@ -589,15 +594,21 @@ def _normalize_provider_name(provider_name: str) -> str:
     return (provider_name or "").strip().replace("-", "_").lower()
 
 
-def _dedupe_models(models: list[ModelInfo]) -> list[ModelInfo]:
+def _dedupe_models(models: list[ModelInfo], provider: str) -> list[ModelInfo]:
     seen: set[str] = set()
     result: list[ModelInfo] = []
-    for model in sorted(models, key=lambda item: item.config_model.lower()):
+    for model in models:
         key = model.config_model
         if key in seen:
             continue
         seen.add(key)
         result.append(model)
+    if provider == "mira_ai":
+        # Stable partition: preserve gateway order inside each group. Older
+        # gateways may omit allowed; only an explicit false locks a model.
+        result.sort(key=lambda item: item.metadata.get("allowed") is False)
+    else:
+        result.sort(key=lambda item: item.config_model.lower())
     return result
 
 

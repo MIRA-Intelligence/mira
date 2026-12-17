@@ -277,7 +277,12 @@ async def test_stream_disconnect_cancels_probe(mcp_client, monkeypatch):
         await closed.wait()
 
 
-async def test_stream_reports_uv_startup_and_failure_without_raw_output(mcp_client, monkeypatch):
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("ImportError: private.example", "SDK"),
+    (r'OSError: [WinError 126] Error loading "C:\private.example\torch\lib\libiomp5md.dll" '
+     "or one of its dependencies.", "libiomp5md.dll"),
+])
+async def test_stream_reports_uv_startup_and_failure_without_raw_output(mcp_client, monkeypatch, failure, expected):
     import sys
 
     from mira_engine.mcp_hub import launchers, stdio_progress
@@ -289,7 +294,7 @@ async def test_stream_reports_uv_startup_and_failure_without_raw_output(mcp_clie
               " Downloaded cpython-3.12.13-windows-x86_64-none (download)\r\n"
               "Downloading https://user:token@private.example/tool.whl (123MiB)\n"
               "Downloading torch (80.1MiB)\nDownloading numpy (5.3MiB)\n Downloaded torch\n Downloaded numpy\n"
-              "Installed 130 packages in 1.15s\nImportError: private.example\n")
+              f"Installed 130 packages in 1.15s\n{failure}\n")
     monkeypatch.setattr(stdio_progress, "sys", SimpleNamespace(stderr=None))
 
     def fake_launch(command, args, env):
@@ -306,9 +311,10 @@ async def test_stream_reports_uv_startup_and_failure_without_raw_output(mcp_clie
         "python_downloading", "python_downloaded", "downloading", "downloading", "downloaded", "downloaded", "installed",
     ]
     assert [step["pending"] for step in steps if "pending" in step] == ["1", "2", "1", "0"]
-    assert steps[-1]["count"] == "130"
+    # The SDK initialization event can race the child's final stderr line.
+    assert [step["count"] for step in steps if step["stage"] == "installed"] == ["130"]
     assert final["type"] == "result" and not final["result"]["ok"]
-    assert "SDK" in final["result"]["error"]
+    assert expected in final["result"]["error"]
     assert audit[-1] == ("api_mcp_server_tested", {"name": "TotalSegmentator", "ok": False})
 
 
@@ -376,6 +382,19 @@ def test_totalsegmentator_catalog_uses_the_official_isolated_server(monkeypatch)
     assert installed.env == {"CUDA_VISIBLE_DEVICES": "0", "TOTALSEG_WEIGHTS_PATH": "/data/weights"}
     assert installed.args == ["--transport", "stdio"]
     assert not next(x for x in mcp_api.catalog_payload() if x["id"] == "TotalSegmentator")["missing"]
+
+
+def test_totalsegmentator_install_page_defaults_only_the_pypi_mirror(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    entry = next(item for item in mcp_api.catalog_payload() if item["id"] == "TotalSegmentator")
+    fields = {field["key"]: field for field in entry["inputs"]}
+    defaults = {key: field["default"] for key, field in fields.items() if "default" in field}
+    mirror = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+    assert defaults == {"PYPI_INDEX_URL": mirror}
+    assert fields["PYPI_INDEX_URL"]["placeholder"] == mirror
+    server = catalog_entry("TotalSegmentator")
+    assert build_server_config(server, defaults).env == {"CUDA_VISIBLE_DEVICES": "0", "UV_DEFAULT_INDEX": mirror}
+    assert build_server_config(server, {"PYPI_INDEX_URL": ""}).env == {"CUDA_VISIBLE_DEVICES": "0"}
 
 
 async def test_totalsegmentator_install_saves_optional_mirror(mcp_client, monkeypatch):
