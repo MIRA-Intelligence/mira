@@ -79,32 +79,35 @@ def test_legacy_session_only_project_marks_protect_history_and_new_sessions(tmp_
     assert saved["projects"] == [str(project)]
 
 
-@pytest.mark.parametrize("link_level", [0, 1, 2])
-def test_untrusted_private_directory_blocks_upgrade_and_later_private_turn(tmp_path, link_level):
+@pytest.mark.parametrize("link_level", [0, 1])
+def test_untrusted_chat_directory_blocks_upgrade_and_later_private_turn(tmp_path, link_level):
     normal = tmp_path / "ordinary"
     normal.mkdir()
-    private = private_chat_workdir("chat")
-    enter(tmp_path, "chat", normal_dir=normal)
-    directory = (private.parent.parent, private.parent, private)[link_level]
+    linked = tmp_path / "linked"
+    directory = linked if link_level == 0 else linked / "chat"
     directory.parent.mkdir(parents=True, exist_ok=True)
     try:
         directory.symlink_to(normal, target_is_directory=True)
     except OSError:
         pytest.skip("host cannot create test directory links")
+    chat_dir = linked / "chat" if link_level == 0 else directory
+    enter(tmp_path, "chat", normal_dir=chat_dir)
     with pytest.raises(PermissionError):
         outbound.upgrade_turn("read the vault")
     with pytest.raises(PermissionError):
-        enter(tmp_path, "chat", normal_dir=normal, sensitive=True)
+        enter(tmp_path, "chat", normal_dir=chat_dir, sensitive=True)
     assert not list(normal.iterdir())
 
 
-def test_persisted_quick_chat_cannot_fall_back_to_ordinary_metadata(tmp_path):
+def test_persisted_quick_chat_cannot_fall_back_to_ordinary_metadata(tmp_path, monkeypatch):
     normal = tmp_path / "ordinary"
     normal.mkdir()
     enter(tmp_path, "chat", normal_dir=normal)
     private = outbound.upgrade_turn("read the vault")
+    monkeypatch.setattr(outbound, "_upgraded", {})
     resumed = enter(tmp_path, "chat", normal_dir=normal)
-    assert resumed.write_root == private.write_root == str(private_chat_workdir("chat"))
+    assert resumed.write_root == private.write_root == str(normal)
+    assert private_chat_workdir("chat") == normal
 
 
 def test_non_ui_private_chat_has_its_own_persistent_root(tmp_path):
@@ -156,7 +159,9 @@ def test_marks_writers_from_distinct_processes_share_one_lock(tmp_path):
     assert outbound.get_turn().sensitive  # in-flight parent sees the child process's mark
 
 
-@pytest.mark.parametrize("content", ["{", '[]', '{}', '{"sessions":"wrong"}', '{"projects":[null]}'])
+@pytest.mark.parametrize("content", ["{", '[]', '{}', '{"sessions":"wrong"}', '{"projects":[null]}',
+                                    '{"sessions":[],"chat_roots":[]}',
+                                    '{"sessions":[],"chat_roots":{"ui:chat":"relative"}}'])
 def test_corrupt_marks_block_access_and_remain_intact(tmp_path, content):
     path = get_home_dir() / "private" / "marks.json"
     path.parent.mkdir(parents=True, exist_ok=True)

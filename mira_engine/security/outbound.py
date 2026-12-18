@@ -83,7 +83,7 @@ def set_turn(scope: TurnScope) -> Token:
 
 
 # Sessions that became private during a turn (by reading the vault), with their
-# new folder. Tool calls and subagents run in their own tasks, so the turn's
+# working folder. Tool calls and subagents run in their own tasks, so the turn's
 # context variable cannot carry this; later turns start private (marks.json).
 _upgraded: dict[str, str] = {}
 _private_projects: set[str] = set()
@@ -106,6 +106,9 @@ def get_turn() -> TurnScope:
             write_root = scope.project_dir
             with _upgrade_lock:
                 _private_projects.add(_project_identity(write_root))
+    if write_root is None and not scope.project_dir and scope.channel == "ui":
+        if root := private_chat_root(scope.chat_id):
+            write_root = str(root)
     if write_root is None:
         return scope
     return replace(scope, sensitivity=SENSITIVE, write_root=write_root)
@@ -119,17 +122,19 @@ def private_write_root(scope: TurnScope) -> str:
 
     try:
         if scope.channel == "ui":
-            return str(ensure_private_chat_workdir(scope.chat_id))
+            return str(ensure_private_chat_workdir(
+                scope.chat_id, existing_dir=Path(scope.write_root) if scope.write_root else None,
+            ))
         return str(ensure_private_channel_workdir(scope.session_key))
     except (OSError, ValueError) as exc:
-        raise PermissionError("Cannot open the private session folder; Vault access is blocked.") from exc
+        raise PermissionError(f"Cannot open the private session folder; Vault access is blocked. {exc}") from exc
 
 
 def upgrade_turn(reason: str) -> TurnScope:
     """Make the current session private for good, from this moment on.
 
     Used when a normal session reads the vault: the rest of the turn is gated
-    like a private one, and a chat moves its work to its private folder.
+    like a private one, keeping an existing chat's working folder.
     """
     scope = get_turn()
     if scope.sensitive or not scope.session_key:
@@ -291,14 +296,14 @@ def _marks_path() -> Path:
 _MARK_KEYS = ("sessions", "projects", "vault_projects")
 
 
-def _read_marks() -> dict[str, list[str]]:
+def _read_marks() -> dict:
     path = _marks_path()
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise PermissionError("Unexpected link in private session records")
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {key: [] for key in _MARK_KEYS}
+        return {**{key: [] for key in _MARK_KEYS}, "chat_roots": {}}
     except (OSError, ValueError) as exc:
         raise PermissionError("Cannot read private session records; access is blocked.") from exc
     if not isinstance(data, dict) or not {"sessions", "projects"}.intersection(data):
@@ -309,7 +314,33 @@ def _read_marks() -> dict[str, list[str]]:
         values = data.setdefault(key, [])
         if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
             raise PermissionError("Invalid private session records; access is blocked.")
+    roots = data.setdefault("chat_roots", {})
+    if not isinstance(roots, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, str) and Path(v).is_absolute()
+        for k, v in roots.items()
+    ):
+        raise PermissionError("Invalid private session records; access is blocked.")
     return data
+
+
+def private_chat_root(chat_id: str) -> Path | None:
+    root = _read_marks()["chat_roots"].get(f"ui:{chat_id}")
+    return Path(root) if root else None
+
+
+def private_chat_roots() -> tuple[Path, ...]:
+    """Chat folders protected in place, including those outside MIRA_HOME."""
+    return tuple(Path(root) for root in _read_marks()["chat_roots"].values())
+
+
+def mark_private_chat_root(chat_id: str, root: Path) -> None:
+    from mira_engine.security.command_leases import folder_transition
+
+    if private_chat_root(chat_id) is None and not root.is_relative_to(_private_dir().resolve()):
+        with folder_transition():
+            _add_marks(session_key=f"ui:{chat_id}", chat_root=root)
+    else:
+        _add_marks(session_key=f"ui:{chat_id}", chat_root=root)
 
 
 def _project_key(project_dir: str | Path) -> str:
@@ -348,7 +379,7 @@ def mark_private(*, session_key: str | None = None, project_dir: str | Path | No
 
 
 def _add_marks(*, session_key: str | None = None, project_dir: str | Path | None = None,
-               vault_project: bool = False) -> None:
+               vault_project: bool = False, chat_root: Path | None = None) -> None:
     from mira_engine.utils.locks import atomic_write_text, interprocess_lock
     from mira_engine.utils.private_dirs import open_private_directory
 
@@ -357,6 +388,14 @@ def _add_marks(*, session_key: str | None = None, project_dir: str | Path | None
     with open_private_directory(path.parent), interprocess_lock(path):
         marks = _read_marks()
         changed = False
+        if chat_root is not None:
+            root = str(chat_root)
+            previous = marks["chat_roots"].get(session_key)
+            if previous is not None and previous != root:
+                raise PermissionError("A private chat's working directory cannot change")
+            if previous is None:
+                marks["chat_roots"][session_key] = root
+                changed = True
         for field, value in (("sessions", session_key), ("projects", project),
                              ("vault_projects", project if vault_project else None)):
             if value and value not in marks[field]:
@@ -367,10 +406,13 @@ def _add_marks(*, session_key: str | None = None, project_dir: str | Path | None
         if project:
             with _upgrade_lock:
                 _private_projects.add(_project_identity(project))
+        if chat_root is not None:
+            with _upgrade_lock:
+                _upgraded[session_key] = str(chat_root)
 
 
 def own_private_chat_dir() -> Path | None:
-    """This private turn's own folder in ``MIRA_HOME/private/chats``, if it has one.
+    """This private turn's own registered or legacy private folder, if it has one.
 
     It is the only place in the private compartment a turn's tools may write.
     """
@@ -379,7 +421,8 @@ def own_private_chat_dir() -> Path | None:
         return None
     root = Path(turn.write_root).resolve(strict=False)
     private = _private_dir().resolve(strict=False)
-    return root if root.parent in (private / "chats", private / "channels") else None
+    registered = private_chat_root(turn.chat_id) if turn.channel == "ui" else None
+    return root if root == registered or root.parent in (private / "chats", private / "channels") else None
 
 
 def private_readable(path: Path) -> bool:

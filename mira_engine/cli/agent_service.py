@@ -1256,6 +1256,31 @@ class LaunchdServiceManager(LocalServiceManager):
             timeout=LIFECYCLE_TIMEOUT,
         )
 
+    def _fallback_plist_path(self) -> Path:
+        return self.paths.runtime_dir / f"{LAUNCHD_LABEL}.plist"
+
+    def launchd_plist_path(self) -> Path:
+        """Return the plist path backing the installed LaunchAgent.
+
+        ~/Library/LaunchAgents is preferred so launchd also starts the engine
+        at login. When that location is not writable (managed Macs, a stale
+        root-owned plist, or restrictive ACLs), install_service falls back to
+        MIRA_HOME/runtime and records the path in state.
+        """
+        stored = self.load_state().get("launchd_plist")
+        if isinstance(stored, str) and stored:
+            candidate = Path(stored).expanduser()
+            try:
+                allowed = {
+                    self.paths.launchd_plist.resolve(),
+                    self._fallback_plist_path().resolve(),
+                }
+                if candidate.resolve() in allowed:
+                    return candidate
+            except (OSError, RuntimeError):
+                pass
+        return self.paths.launchd_plist
+
     def _write_plist(
         self,
         host: str,
@@ -1263,8 +1288,10 @@ class LaunchdServiceManager(LocalServiceManager):
         *,
         home: str | None,
         config_path: str | None,
-    ) -> None:
-        self.paths.launchd_plist.parent.mkdir(parents=True, exist_ok=True)
+        plist_path: Path | None = None,
+    ) -> Path:
+        target = plist_path or self.paths.launchd_plist
+        target.parent.mkdir(parents=True, exist_ok=True)
         home_path = Path(home).expanduser() if home else Path.home()
         config_file = (
             Path(config_path).expanduser()
@@ -1290,14 +1317,16 @@ class LaunchdServiceManager(LocalServiceManager):
                 "PYTHONUNBUFFERED": "1",
             },
         }
-        with self.paths.launchd_plist.open("wb") as fp:
+        with target.open("wb") as fp:
             plistlib.dump(payload, fp)
+        return target
 
     def _ownership_error(self) -> str | None:
-        if not self.paths.launchd_plist.exists():
+        plist_path = self.launchd_plist_path()
+        if not plist_path.exists():
             return None
         try:
-            plist = plistlib.loads(self.paths.launchd_plist.read_bytes())
+            plist = plistlib.loads(plist_path.read_bytes())
             env = plist.get("EnvironmentVariables", {})
             state = self.load_state()
             expected = Path(state.get("config_path") or self.paths.root / "config.json").resolve()
@@ -1361,24 +1390,56 @@ class LaunchdServiceManager(LocalServiceManager):
         service_home = home if home is not None else previous_state.get("home")
         service_config_path = config_path if config_path is not None else previous_state.get("config_path")
 
-        # Remember whether a plist already exists so we can restore it if the
-        # bootstrap below fails (rollback for the transactional install).
-        plist_path = self.paths.launchd_plist
-        previous_plist: bytes | None = None
-        if plist_path.is_file():
-            try:
-                previous_plist = plist_path.read_bytes()
-            except OSError:
-                previous_plist = None
-
         if not self._teardown_existing_job():
             return EXIT_ERROR, "launchd teardown failed or timed out; service definition was not changed"
-        self._write_plist(
-            service_host,
-            service_port,
-            home=service_home,
-            config_path=service_config_path,
-        )
+
+        primary_plist = self.paths.launchd_plist
+        fallback_plist = self._fallback_plist_path()
+        plist_path = primary_plist
+        fallback_reason: str | None = None
+
+        def remember_current(path: Path) -> bytes | None:
+            if not path.is_file():
+                return None
+            try:
+                return path.read_bytes()
+            except OSError:
+                return None
+
+        # Remember whether a plist already exists so we can restore it if the
+        # bootstrap below fails (rollback for the transactional install).
+        previous_plist = remember_current(plist_path)
+        try:
+            self._write_plist(
+                service_host,
+                service_port,
+                home=service_home,
+                config_path=service_config_path,
+                plist_path=plist_path,
+            )
+        except OSError as primary_exc:
+            # Managed Macs and stale root-owned files can make
+            # ~/Library/LaunchAgents unwritable. A plist under MIRA_HOME still
+            # lets launchctl bootstrap the job for the current session; the
+            # desktop UI installs/starts it again after the next login.
+            fallback_reason = str(primary_exc)
+            plist_path = fallback_plist
+            previous_plist = remember_current(plist_path)
+            try:
+                self._write_plist(
+                    service_host,
+                    service_port,
+                    home=service_home,
+                    config_path=service_config_path,
+                    plist_path=plist_path,
+                )
+            except OSError as fallback_exc:
+                return EXIT_ERROR, (
+                    f"failed to write launchd service definition to {primary_plist}: {primary_exc}; "
+                    f"fallback {fallback_plist} also failed: {fallback_exc}. "
+                    "Check that ~/Library/LaunchAgents is owned by the current user and writable."
+                )
+
         bootstrap = self._run_launchctl("bootstrap", self._domain, str(plist_path))
         # Retry once after another cleanup pass — launchctl occasionally races
         # with its own shutdown when the previous job exits during bootout.
@@ -1403,13 +1464,38 @@ class LaunchdServiceManager(LocalServiceManager):
         # Bootstrap succeeded — persist the new identity. If the base class
         # state write somehow fails, undo the launchd job so the on-disk
         # state stays consistent with what is actually running.
-        code, msg = super().install_service(host, port, home, config_path)
+        try:
+            code, msg = super().install_service(host, port, home, config_path)
+        except OSError as exc:
+            self._teardown_existing_job()
+            return EXIT_ERROR, f"failed to persist service metadata: {exc}"
         if code != EXIT_OK:
             self._teardown_existing_job()
             return code, msg
         state = self.load_state()
         state["service_mode"] = "launchd"
-        self.save_state(state)
+        state["launchd_plist"] = str(plist_path)
+        try:
+            self.save_state(state)
+        except OSError as exc:
+            self._teardown_existing_job()
+            return EXIT_ERROR, f"failed to persist launchd service state: {exc}"
+        if plist_path == primary_plist:
+            try:
+                fallback_plist.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if fallback_reason is not None:
+            self._append_log(
+                "launchd_install_service",
+                plist=str(plist_path),
+                fallback=True,
+                primary_error=fallback_reason,
+            )
+            return EXIT_OK, (
+                f"launchd service installed ({plist_path}); "
+                f"{primary_plist} is not writable ({fallback_reason}), using MIRA_HOME fallback"
+            )
         self._append_log("launchd_install_service", plist=str(plist_path))
         return EXIT_OK, f"launchd service installed ({plist_path})"
 
@@ -1419,12 +1505,13 @@ class LaunchdServiceManager(LocalServiceManager):
         # clean slate.
         if not self._teardown_existing_job():
             return EXIT_ERROR, "launchd teardown failed or timed out; service definition was not removed"
+        plist_path = self.launchd_plist_path()
         try:
-            self.paths.launchd_plist.unlink(missing_ok=True)
+            plist_path.unlink(missing_ok=True)
         except OSError as exc:
             return EXIT_ERROR, f"failed to remove plist: {exc}"
         code, msg = super().uninstall_service()
-        self._append_log("launchd_uninstall_service", plist=str(self.paths.launchd_plist))
+        self._append_log("launchd_uninstall_service", plist=str(plist_path))
         return code, msg
 
     def start(self) -> tuple[int, str]:
@@ -1439,9 +1526,10 @@ class LaunchdServiceManager(LocalServiceManager):
         if current["loaded"]:
             result = self._run_launchctl("kickstart", self._service_target)
         else:
-            if not self.paths.launchd_plist.is_file():
+            plist_path = self.launchd_plist_path()
+            if not plist_path.is_file():
                 return EXIT_NOT_INSTALLED, "service plist is missing; run install-service first"
-            result = self._run_launchctl("bootstrap", self._domain, str(self.paths.launchd_plist))
+            result = self._run_launchctl("bootstrap", self._domain, str(plist_path))
         if result.returncode != 0:
             self._append_log("launchd_start_failed", error=result.stderr.strip())
             return EXIT_ERROR, result.stderr.strip() or "failed to start launchd service"
@@ -1483,9 +1571,10 @@ class LaunchdServiceManager(LocalServiceManager):
         )
         payload["service_mode"] = "launchd"
         payload["launchd_label"] = LAUNCHD_LABEL
-        payload["launchd_plist"] = str(self.paths.launchd_plist)
+        plist_path = self.launchd_plist_path()
+        payload["launchd_plist"] = str(plist_path)
         try:
-            with self.paths.launchd_plist.open("rb") as fp:
+            with plist_path.open("rb") as fp:
                 plist = plistlib.load(fp)
             args = plist.get("ProgramArguments") if isinstance(plist, dict) else None
             if isinstance(args, list) and args:
@@ -1501,13 +1590,14 @@ class LaunchdServiceManager(LocalServiceManager):
     def doctor(self) -> tuple[int, dict[str, Any]]:
         code, payload = super().doctor()
         checks = payload.get("checks", {})
+        plist_path = self.launchd_plist_path()
         if isinstance(checks, dict):
-            checks["launchd_plist_present"] = self.paths.launchd_plist.exists()
+            checks["launchd_plist_present"] = plist_path.exists()
             launchctl = self._run_launchctl("print", self._service_target)
             checks["launchctl_query_ok"] = launchctl.returncode in {0, 113}
             payload["checks"] = checks
             payload["healthy"] = all(bool(v) for v in checks.values())
-        payload["launchd_plist"] = str(self.paths.launchd_plist)
+        payload["launchd_plist"] = str(plist_path)
         return (EXIT_OK if payload.get("healthy") else EXIT_ERROR), payload
 
 
@@ -1619,12 +1709,15 @@ def install_service(
         help="Config path for Windows service environment.",
     ),
 ) -> None:
-    code, message = _manager_for_home(home).install_service(
-        host=host,
-        port=port,
-        home=home,
-        config_path=config_path,
-    )
+    try:
+        code, message = _manager_for_home(home).install_service(
+            host=host,
+            port=port,
+            home=home,
+            config_path=config_path,
+        )
+    except (OSError, RuntimeError, ValueError, psutil.Error, subprocess.SubprocessError) as exc:
+        code, message = EXIT_ERROR, f"install-service failed: {exc}"
     console.print(message)
     raise typer.Exit(code)
 
@@ -1633,7 +1726,10 @@ def install_service(
 def uninstall_service(
     home: str | None = typer.Option(None, "--home", help="User home directory for service state."),
 ) -> None:
-    code, message = _manager_for_home(home).uninstall_service()
+    try:
+        code, message = _manager_for_home(home).uninstall_service()
+    except (OSError, RuntimeError, ValueError, psutil.Error, subprocess.SubprocessError) as exc:
+        code, message = EXIT_ERROR, f"uninstall-service failed: {exc}"
     console.print(message)
     raise typer.Exit(code)
 
@@ -1671,7 +1767,7 @@ def _lifecycle_command(home: str | None, action: str, *, gateway: bool = False,
     try:
         # One transaction covers restart's stop + start. The lock is never
         # removed on disk: unlinking lock files permits concurrent owners.
-        lock_target = (manager.paths.launchd_plist.with_suffix(".lifecycle")
+        lock_target = (manager.launchd_plist_path().with_suffix(".lifecycle")
                        if isinstance(manager, LaunchdServiceManager) and not gateway
                        else manager.paths.runtime_dir / "service-lifecycle")
         with interprocess_lock(lock_target, timeout=1):

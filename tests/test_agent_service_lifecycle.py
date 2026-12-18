@@ -160,6 +160,116 @@ def test_mac_explicit_install_config_wins_over_old_metadata(mac, monkeypatch, tm
     assert mac.load_state()["config_path"] == new_config
 
 
+def test_mac_install_falls_back_when_launchagents_is_unwritable(mac, monkeypatch):
+    calls = []
+
+    def fake_launchctl(*args):
+        calls.append(args)
+        return cp(113) if args[0] == "print" else cp()
+
+    original_write = mac._write_plist
+
+    def deny_primary_write(host, port, *, home, config_path, plist_path=None):
+        if plist_path == mac.paths.launchd_plist:
+            raise PermissionError(13, "Permission denied", str(plist_path))
+        return original_write(
+            host, port, home=home, config_path=config_path, plist_path=plist_path,
+        )
+
+    monkeypatch.setattr(mac, "_run_launchctl", fake_launchctl)
+    monkeypatch.setattr(mac, "_write_plist", deny_primary_write)
+
+    code, message = mac.install_service(port=23456)
+    fallback = mac.paths.runtime_dir / f"{svc.LAUNCHD_LABEL}.plist"
+
+    assert code == svc.EXIT_OK
+    assert "launchd service installed" in message
+    assert "MIRA_HOME fallback" in message
+    assert not mac.paths.launchd_plist.exists()
+    assert fallback.is_file()
+    assert mac.launchd_plist_path() == fallback
+    assert mac.load_state()["launchd_plist"] == str(fallback)
+    assert ("bootstrap", mac._domain, str(fallback)) in calls
+    assert plistlib.loads(fallback.read_bytes())["Label"] == svc.LAUNCHD_LABEL
+
+    status_code, payload = mac.status()
+    assert status_code == svc.EXIT_OK
+    assert payload["launchd_plist"] == str(fallback)
+
+    assert mac.start()[0] == svc.EXIT_OK
+    assert ("bootstrap", mac._domain, str(fallback)) in calls
+
+    assert mac.uninstall_service()[0] == svc.EXIT_OK
+    assert not fallback.exists()
+
+
+def test_mac_install_reports_permission_error_when_fallback_also_fails(mac, monkeypatch):
+    monkeypatch.setattr(
+        mac,
+        "_run_launchctl",
+        lambda *args: cp(113) if args[0] == "print" else cp(),
+    )
+
+    def deny_write(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", "plist")
+
+    monkeypatch.setattr(mac, "_write_plist", deny_write)
+
+    code, message = mac.install_service(port=23456)
+
+    assert code == svc.EXIT_ERROR
+    assert f"failed to write launchd service definition to {mac.paths.launchd_plist}" in message
+    assert "fallback" in message
+    assert "Permission denied" in message
+    assert "~/Library/LaunchAgents" in message
+    assert not mac.paths.launchd_plist.exists()
+    assert not (mac.paths.runtime_dir / f"{svc.LAUNCHD_LABEL}.plist").exists()
+
+
+def test_mac_lifecycle_lock_follows_fallback_plist(mac, monkeypatch):
+    from contextlib import contextmanager
+
+    fallback = mac.paths.runtime_dir / f"{svc.LAUNCHD_LABEL}.plist"
+    state = mac.load_state()
+    state["launchd_plist"] = str(fallback)
+    mac.save_state(state)
+    mac._write_plist("127.0.0.1", 23456, home=None, config_path=None, plist_path=fallback)
+    monkeypatch.setattr(mac, "_run_launchctl", lambda *args: cp(113) if args[0] == "print" else cp())
+
+    lock_targets = []
+
+    @contextmanager
+    def fake_lock(target, timeout=1):
+        lock_targets.append(target)
+        yield True
+
+    monkeypatch.setattr(svc, "interprocess_lock", fake_lock)
+    monkeypatch.setattr(svc, "_manager_for_home", lambda home=None: mac)
+
+    code, _ = svc._lifecycle_command(str(mac.paths.root.parent), "start")
+
+    assert code == svc.EXIT_OK
+    assert lock_targets == [fallback.with_suffix(".lifecycle")]
+
+
+def test_cli_install_service_reports_oserror_without_traceback(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_AGENT_SERVICE_MODE", "launchd")
+
+    def deny_install(*args, **kwargs):
+        raise PermissionError(
+            13, "Permission denied", "/Users/x/Library/LaunchAgents/com.projectmira.engine.plist",
+        )
+
+    monkeypatch.setattr(svc.LaunchdServiceManager, "install_service", deny_install)
+
+    result = CliRunner().invoke(svc.app, ["install-service", "--home", str(tmp_path)])
+
+    assert result.exit_code == svc.EXIT_ERROR
+    assert "install-service failed" in result.output
+    assert "Permission denied" in result.output
+    assert "Traceback" not in result.output
+
+
 @pytest.mark.parametrize("manager_type", [svc.LaunchdServiceManager, svc.WindowsServiceManager])
 def test_start_timeout_does_not_claim_success(tmp_path, monkeypatch, manager_type):
     manager = manager_type(svc.AgentPaths.for_home(tmp_path))

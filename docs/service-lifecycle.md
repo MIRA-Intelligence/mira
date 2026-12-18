@@ -20,6 +20,8 @@ mira-engine restart
 
 macOS 的 stop 不会删除 plist，也不改变下次登录的自动启动设置。如需永久移除自启动，请使用 `uninstall-service`。
 
+macOS 的 `install-service` 优先写入 `~/Library/LaunchAgents/com.projectmira.engine.plist`，这样 launchd 会在登录时自动启动引擎。如果该目录或文件不可写（受管 Mac、遗留的 root 所属 plist、受限 ACL 等），会回退到 `<MIRA_HOME>/runtime/com.projectmira.engine.plist` 并在状态中记录实际路径；此时 launchd 仍会在当前登录会话内保持引擎运行，桌面端下次启动时会重新拉起。两个位置都不可写时返回明确的权限错误，而不是未处理的异常。
+
 ## 独立启动的 gateway
 
 用 `mira gateway` 启动的进程不一定属于系统服务。控制时必须使用与该进程相同的 `MIRA_HOME`：
