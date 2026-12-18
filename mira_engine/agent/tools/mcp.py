@@ -789,6 +789,7 @@ async def connect_mcp_servers(
             session = deferred or await connect_mcp_session(cfg, stack)
 
             tools = await session.list_tools()
+            used_names.update(registry.tool_names)
             enabled_tools = set(cfg.enabled_tools)
             allow_all_tools = "*" in enabled_tools
             registered_count = 0
@@ -873,6 +874,7 @@ async def connect_mcp_servers(
                 except Exception as exc:
                     logger.warning("MCP server '{}': list_prompts failed: {}", name, exc)
 
+            used_names.update(registry.tool_names)
             for resource_def in resources:
                 registered_name = unique_tool_name(
                     sanitize_tool_name(

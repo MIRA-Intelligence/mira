@@ -880,7 +880,7 @@ class BaseAgentLoop:
 
                             pending = []
                             for name, cfg in servers.items():
-                                session = cached(name, cfg) if cfg.enabled else None
+                                session = await asyncio.to_thread(cached, name, cfg) if cfg.enabled and cfg.bundle else None
                                 if session is None and cfg.enabled:
                                     pending.append((name, cfg))
                                 else:

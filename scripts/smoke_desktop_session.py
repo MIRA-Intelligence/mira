@@ -47,7 +47,7 @@ def main():
             ) as resp:
                 assert json.load(resp)["running"]
             print("desktop handshake ms", round((time.monotonic() - start) * 1000))
-            proc.stdin.write(b"stop\n")
+            proc.stdin.write(b"drain\n")
             proc.stdin.flush()
             assert proc.wait(timeout=20) == 0
         finally:

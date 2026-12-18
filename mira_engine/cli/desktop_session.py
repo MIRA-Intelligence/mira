@@ -63,13 +63,25 @@ def report(event: str, **data) -> None:
             pass  # parent closed the control pipe
 
 
-def supervise(shutdown, agent) -> None:
+def busy(agent, channels) -> bool:
+    ui = channels.channels.get("ui")
+    api = getattr(ui, "_mcp_api", None)
+    return bool(
+        any(agent._active_tasks.values())
+        or agent._processing_lock.locked()
+        or agent.subagents.get_running_count()
+        or any(job.running for job in agent._bg_registry.list())
+        or (api and api.installing)
+    )
+
+
+def supervise(shutdown, agent, channels) -> None:
     if not active():
         return
     loop = asyncio.get_running_loop()
 
     async def drain():
-        while any(agent._active_tasks.values()) or agent._processing_lock.locked():
+        while busy(agent, channels):
             await asyncio.sleep(0.25)
         stop()
 
@@ -79,13 +91,16 @@ def supervise(shutdown, agent) -> None:
 
     def read():
         try:
-            while True:
-                command = os.read(0, 128)
-                if command.strip() == b"drain":
-                    loop.call_soon_threadsafe(lambda: asyncio.create_task(drain()))
-                    continue
-                if not command or command.strip() == b"stop":
-                    break
+            # A pipe read may split or combine control messages.
+            with os.fdopen(os.dup(0), "rb") as control:
+                draining = False
+                while True:
+                    command = control.readline(128)
+                    if not command or command.strip() == b"stop":
+                        break
+                    if command.strip() == b"drain" and not draining:
+                        draining = True
+                        loop.call_soon_threadsafe(lambda: asyncio.create_task(drain()))
         except OSError:
             pass
         if not loop.is_closed():

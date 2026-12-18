@@ -417,6 +417,10 @@ class McpHttpApi:
             )
         return None
 
+    @property
+    def installing(self) -> bool:
+        return bool(self._installing)
+
     async def inspect_bundle(self, request: web.Request) -> web.Response:
         """Stage an upload, local path or verified attachment and return the install plan."""
         if (locked := self._policy_error()) is not None:

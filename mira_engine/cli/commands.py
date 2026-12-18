@@ -1725,7 +1725,7 @@ def gateway(
         if diagnostics is not None:
             diagnostics.install_asyncio_handler(loop)
         stop_requested = shutdown.bind(loop)
-        desktop_session.supervise(shutdown, agent)
+        desktop_session.supervise(shutdown, agent, channels)
         emit_event("gateway.starting", host=gateway_host, port=gateway_port)
         main: asyncio.Future | None = None
         stop_wait = asyncio.create_task(stop_requested.wait())

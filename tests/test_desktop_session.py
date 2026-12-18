@@ -45,3 +45,20 @@ async def test_cached_bundle_revalidates_definitions_before_execution(monkeypatc
         await session.call_tool("predict", arguments={})
     live.call_tool.assert_awaited_once()
     assert lazy.cached("mr", cfg) is None
+
+
+def test_drain_includes_background_jobs_and_bundle_install():
+    from types import SimpleNamespace
+
+    active = SimpleNamespace(running=True)
+    agent = SimpleNamespace(
+        _active_tasks={}, _processing_lock=SimpleNamespace(locked=lambda: False),
+        subagents=SimpleNamespace(get_running_count=lambda: 0), _bg_registry=SimpleNamespace(list=lambda: [active]),
+    )
+    api = SimpleNamespace(installing=False)
+    channels = SimpleNamespace(channels={"ui": SimpleNamespace(_mcp_api=api)})
+    assert desktop_session.busy(agent, channels)
+    active.running = False
+    assert not desktop_session.busy(agent, channels)
+    api.installing = True
+    assert desktop_session.busy(agent, channels)
