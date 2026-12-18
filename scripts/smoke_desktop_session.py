@@ -46,6 +46,13 @@ def main():
                 f"http://127.0.0.1:{live}/health", timeout=5
             ) as resp:
                 assert json.load(resp)["running"]
+            if expected := os.environ.get("MIRA_EXPECT_ENGINE_VERSION"):
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                    f"http://127.0.0.1:{live}/version", timeout=5
+                ) as resp:
+                    version = json.load(resp)["agent_version"]
+                    print("frozen engine version", version)
+                    assert version == expected, (version, expected)
             print("desktop handshake ms", round((time.monotonic() - start) * 1000))
             proc.stdin.write(b"drain\n")
             proc.stdin.flush()
