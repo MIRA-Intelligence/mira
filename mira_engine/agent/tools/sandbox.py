@@ -114,10 +114,11 @@ def private_dirs() -> tuple[Path, ...]:
     (private chats' history, the send log) and the vault folders.
     """
     from mira_engine.config.paths import get_home_dir, get_mind_dir
-    from mira_engine.security import vault
+    from mira_engine.security import outbound, vault
 
     home = get_home_dir().expanduser().resolve()
-    return (get_mind_dir().resolve(), home / "private", *legacy_private_sandbox_dirs(home), *vault.roots())
+    return (get_mind_dir().resolve(), home / "private", *legacy_private_sandbox_dirs(home),
+            *vault.roots(), *outbound.private_chat_roots())
 
 
 def _exposes(path: Path, private: tuple[Path, ...]) -> bool:

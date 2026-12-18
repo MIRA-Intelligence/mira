@@ -40,7 +40,7 @@ from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
+from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir
 from mira_engine.channels.base import BaseChannel
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
@@ -1356,16 +1356,18 @@ class UiChannel(BaseChannel):
         return is_marked(session_key=f"ui:{chat_id}")
 
     def _chat_folder(self, chat_id: str) -> Path:
-        """A chat's folder: in MIRA_HOME/private once the chat is private."""
+        """Use the same folder before and after an existing chat becomes private."""
         if self._chat_is_private(chat_id):
-            return private_chat_workdir(chat_id)
+            normal = chat_workdir(self.projects_root, chat_id)
+            return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
         return chat_workdir(self.projects_root, chat_id)
 
     def _ensure_chat_dir(self, chat_id: str, *, private: bool = False) -> Path | None:
         """Create the Quick Chat working directory; ``None`` if the id or disk refuses."""
         try:
             if private or self._chat_is_private(chat_id):
-                return ensure_private_chat_workdir(chat_id)
+                normal = chat_workdir(self.projects_root, chat_id)
+                return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
             return ensure_chat_workdir(self.projects_root, chat_id)
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)

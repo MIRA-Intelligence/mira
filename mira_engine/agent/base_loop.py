@@ -1131,7 +1131,7 @@ class BaseAgentLoop:
             chat_id=chat_id,
             sensitivity=outbound.SENSITIVE if sensitive else "normal",
             attended=attended,
-            write_root=str(project_dir or chat_dir or self.workspace),
+            write_root=str(project_dir or chat_dir or (self.workspace if channel != "ui" else "")),
             project_dir=str(project_dir) if project_dir else "",
         )
         if sensitive:
