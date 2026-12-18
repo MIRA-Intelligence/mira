@@ -18,6 +18,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from mira_engine.mcp_hub import totalsegmentator
 from mira_engine.runtime import python_env
 
 _UNSET = object()
@@ -247,7 +248,29 @@ def resolve_stdio_launch(
             resolved_dir = str(Path(hit).parent)
 
     child_env: dict[str, str] = dict(env) if env else {}
+    is_totalseg = bare == "uv" and args == totalsegmentator.UV_ARGS
+    if is_totalseg:
+        child_env = totalsegmentator.download_env(child_env)
+        if sys.platform == "win32" and getattr(sys, "_MEIPASS", None):
+            resolved_args = totalsegmentator.windows_tool_args()
+    if sys.platform == "win32" and (is_totalseg or Path(command).stem.lower() == totalsegmentator.COMMAND):
+        # The MCP SDK passes SYSTEMROOT but omits WINDIR. Preserve it in the
+        # service and its CLI children without copying the engine environment.
+        if not any(key.upper() == "WINDIR" for key in child_env):
+            windir = os.environ.get("WINDIR") or os.environ.get("SYSTEMROOT")
+            if windir:
+                child_env["WINDIR"] = windir
     if not _has_explicit_path(child_env) and (effective_path or resolved_dir):
         child_env["PATH"] = _prepend_dir_to_path(resolved_dir, effective_path)
+        # uv is already invoked by absolute path. Its PyInstaller directory
+        # also contains the engine's DLLs, which must not take precedence
+        # over the external interpreter's own native libraries on Windows.
+        bundle = getattr(sys, "_MEIPASS", None)
+        if is_totalseg and sys.platform == "win32" and bundle:
+            root = Path(bundle)
+            child_env["PATH"] = os.pathsep.join(
+                part for part in child_env["PATH"].split(os.pathsep)
+                if part and not Path(part.strip('"')).is_relative_to(root)
+            )
 
     return resolved_command, resolved_args, child_env or None

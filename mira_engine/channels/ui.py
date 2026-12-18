@@ -1224,6 +1224,7 @@ class UiChannel(BaseChannel):
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
         self._mcp_api = McpHttpApi(
+            apply_cors=self._apply_cors_headers,
             on_config_updated=self._apply_mcp_config,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
             resolve_attachment=self._resolve_mcp_attachment,

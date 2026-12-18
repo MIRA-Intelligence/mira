@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,8 @@ from mira_engine.config.schema import MeshConfig
 from mira_engine.mesh.client import MeshCallError, MeshNodeClient
 from mira_engine.mesh.executor import MeshToolExecutor
 from mira_engine.mesh.hub import MeshHub
+
+_PYTHON = "python" if sys.platform == "win32" else "python3"
 
 
 async def _make_node(
@@ -120,7 +123,7 @@ async def test_symmetric_three_node_mesh_tools_and_transfer(tmp_path: Path) -> N
         exec_res = await node_a.call_tool(
             node_id="hospital-b",
             tool="exec",
-            params={"command": "python3 analysis.py"},
+            params={"command": f"{_PYTHON} analysis.py"},
         )
         assert "cohort=99" in exec_res
 
@@ -133,10 +136,12 @@ async def test_symmetric_three_node_mesh_tools_and_transfer(tmp_path: Path) -> N
         assert "from_b.txt" in b_to_a or "Successfully" in b_to_a
         assert (ws_a / "from_b.txt").read_text(encoding="utf-8") == "hello from B"
 
+        # Use a script so the command does not depend on shell-specific -c quoting.
+        (ws_c / "compute.py").write_text("print(6 * 7)\n", encoding="utf-8")
         a_to_c = await node_a.call_tool(
             node_id="lab-c",
             tool="exec",
-            params={"command": 'python3 -c "print(6 * 7)"'},
+            params={"command": f"{_PYTHON} compute.py"},
         )
         assert "42" in a_to_c
 
@@ -206,11 +211,12 @@ async def test_duplicate_node_id_rejected_and_tool_cancel_propagates(tmp_path: P
         assert "duplicate_node_id" in dup_b.last_error
 
         # Start a slow command on B and cancel it from A -> cancels quickly via tool_cancel.
+        (tmp_path / "b" / "slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
         task = asyncio.create_task(
             node_a.call_tool(
                 node_id="node-b",
                 tool="exec",
-                params={"command": 'python3 -c "import time; time.sleep(30)"'},
+                params={"command": f"{_PYTHON} slow.py"},
                 timeout_s=30.0,
             )
         )

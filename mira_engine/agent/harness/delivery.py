@@ -27,7 +27,7 @@ def _relative_path(value: str) -> Path:
     path = Path(value)
     if (
         not path.name
-        or path.is_absolute()
+        or path.anchor  # On Windows, "/file" is rooted but not absolute without a drive.
         or ".." in path.parts
         or any(c in value for c in ("\\", ":", "\0"))
     ):

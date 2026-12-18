@@ -121,9 +121,11 @@ async def test_submit_result_strict_object_schema_atomic_receipt(tmp_path: Path)
         assert tool.attempts == i and not tool.submitted and not tool.receipt
         assert path.read_text() == "untouched"
     result = {"items": [1, 2]}
-    with path.open() as old:
-        receipt = json.loads(await reg.execute(tool.name, {"result": result}))
-        assert old.read() == "untouched"
+    # Keep the old file observable without an open handle blocking replacement on Windows.
+    old = path.with_name("original.json")
+    old.hardlink_to(path)
+    receipt = json.loads(await reg.execute(tool.name, {"result": result}))
+    assert old.read_text() == "untouched"
     assert tool.submitted and tool.receipt == receipt and tool.attempts == i
     assert receipt["path"] == spec.destination
     assert receipt["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import AsyncExitStack
 
 import pytest
@@ -77,4 +78,8 @@ async def test_one_rejected_server_does_not_stop_the_others(http_server: str) ->
     assert "401" in status["github"]["error"]
     # The loop went on to the next server after the rejected one.
     assert status["later"]["state"] == "failed"
-    assert "no-such-mcp-command" in status["later"]["error"]
+    error = status["later"]["error"]
+    assert error.startswith("FileNotFoundError:")
+    # Windows CreateProcess reports the error code without the command name.
+    expected = "[WinError 2]" if sys.platform == "win32" else "no-such-mcp-command"
+    assert expected in error

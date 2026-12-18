@@ -12,9 +12,10 @@ import re
 from typing import Any
 
 from mira_engine.config.schema import MCPServerConfig
-from mira_engine.mcp_hub import launchers
+from mira_engine.mcp_hub import launchers, totalsegmentator
 
 _PLACEHOLDER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+_TOTALSEG_PYPI_INDEX = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 
 
 def _text(en: str, zh: str) -> dict[str, str]:
@@ -28,19 +29,45 @@ CATALOG: list[dict[str, Any]] = [
         "author": "TotalSegmentator",
         "category": "research",
         "icon": "🩻",
-        "homepage": "https://github.com/wasserth/TotalSegmentator/blob/v2.18.0/totalsegmentator_mcp/README.md",
+        "homepage": "https://pypi.org/project/TotalSegmentator/2.18.0/",
         "description": _text(
-            "Segment CT and MR images with the official local MCP server. The first run installs imaging libraries on the engine machine. The first segmentation may download model weights.",
-            "通过官方本地 MCP 服务分割 CT 和 MR 图像。首次启动会在引擎所在机器上安装影像处理依赖，首次分割可能需要下载模型权重。",
+            "Segment CT and MR images locally. Mira uses an installed totalseg_mcp if available. Otherwise uv reuses or downloads a compatible Python and prepares an isolated environment from PyPI. Model weights can be supplied locally.",
+            "本地分割 CT 和 MR 图像。优先使用已安装的 totalseg_mcp。否则 uv 会复用或自动下载兼容的 Python，并从 PyPI 安装依赖到隔离环境。模型权重可提前放到本地。",
         ),
         "requires": ["uv"],
-        "installed_command": "totalseg_mcp",
-        "installed_args": ["--transport", "stdio"],
+        "installed_command": totalsegmentator.COMMAND,
+        "installed_args": totalsegmentator.STDIO_ARGS,
+        "inputs": [
+            {
+                "key": "PYPI_INDEX_URL",
+                "label": _text("PyPI index / mirror (optional)", "PyPI 安装源 / 镜像（可选）"),
+                "required": False,
+                "placeholder": _TOTALSEG_PYPI_INDEX,
+                "default": _TOTALSEG_PYPI_INDEX,
+            },
+            {
+                "key": "UV_PYTHON_INSTALL_MIRROR",
+                "label": _text("Python download mirror (optional)", "Python 解释器下载镜像（可选）"),
+                "required": False,
+                "placeholder": "https://mirror.example/python-build-standalone",
+            },
+            {
+                "key": "TOTALSEG_WEIGHTS_PATH",
+                "label": _text("Local model weights folder (optional)", "本地模型权重目录（可选）"),
+                "required": False,
+                "placeholder": "/data/nnunet/results",
+            },
+        ],
         "startup_timeout": 900,
         "server": {
             "command": "uv",
-            "args": ["run", "--no-project", "--isolated", "--python", "3.11", "--with", "TotalSegmentator[mcp]==2.18.0", "python", "-m", "totalsegmentator_mcp.mcp_server", "--transport", "stdio"],
-            "env": {"CUDA_VISIBLE_DEVICES": "0"},
+            "args": totalsegmentator.UV_ARGS,
+            "env": {
+                "CUDA_VISIBLE_DEVICES": "0",
+                "UV_DEFAULT_INDEX": "{{PYPI_INDEX_URL}}",
+                "UV_PYTHON_INSTALL_MIRROR": "{{UV_PYTHON_INSTALL_MIRROR}}",
+                "TOTALSEG_WEIGHTS_PATH": "{{TOTALSEG_WEIGHTS_PATH}}",
+            },
             "tool_timeout": 3600,
         },
     },
@@ -322,11 +349,18 @@ def build_server_config(entry: dict[str, Any], inputs: dict[str, str]) -> MCPSer
             raise ValueError(f"missing required input: {item['key']}")
     server = entry["server"]
     installed = launchers.find_launcher(entry["installed_command"]) if entry.get("installed_command") else None
+    env = {k: _fill(v, values) for k, v in server.get("env", {}).items()}
+    if entry["id"] == "TotalSegmentator":
+        # An empty weights path would point to the working directory.
+        env = {key: value for key, value in env.items() if value}
+        if installed:
+            env.pop("UV_DEFAULT_INDEX", None)
+            env.pop("UV_PYTHON_INSTALL_MIRROR", None)
     return MCPServerConfig(
         catalog_id=entry["id"],
         command=installed or server.get("command", ""),
         args=list(entry["installed_args"]) if installed else [_fill(arg, values) for arg in server.get("args", [])],
-        env={k: _fill(v, values) for k, v in server.get("env", {}).items()},
+        env=env,
         url=_fill(server.get("url", ""), values),
         headers={k: _fill(v, values) for k, v in server.get("headers", {}).items()},
         tool_timeout=server.get("tool_timeout", 30),

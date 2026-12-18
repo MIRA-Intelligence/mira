@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from loguru import logger
 
 from mira_engine.agent.tools.mcp import (
     MCPConnectError,
+    McpProgress,
     connect_mcp_session,
     describe_mcp_error,
     mcp_status_snapshot,
@@ -41,6 +43,9 @@ ConfigUpdatedFn = Callable[[Config], Awaitable[None]]
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 # First runs of npx/uvx download the package, so a test may take a while.
 TEST_TIMEOUT_S = 120
+# Large imaging wheels can take longer than an ordinary MCP handshake.
+# Only a confirmed uv transfer in a cancellable test gets the extra time.
+DOWNLOAD_TEST_TIMEOUT_S = 3600
 # A freshly installed bundle's first start also builds caches (fonts, numba, ...).
 BUNDLE_FIRST_START_TIMEOUT_S = 600
 # Fields a PATCH may change; everything else in the config is left as is.
@@ -102,9 +107,11 @@ class McpHttpApi:
         *,
         on_config_updated: ConfigUpdatedFn | None = None,
         audit: AuditFn | None = None,
+        apply_cors: Callable[[web.Request, web.StreamResponse], None] | None = None,
         resolve_attachment: Callable[[str, str], Awaitable[tuple[Path, str]]] | None = None,
     ):
         self._on_config_updated = on_config_updated
+        self._apply_cors = apply_cors
         self._audit = audit or (lambda action, details: None)
         self._resolve_attachment = resolve_attachment
         self._attachments: dict[str, _AttachmentStage] = {}
@@ -325,7 +332,7 @@ class McpHttpApi:
             await asyncio.to_thread(bundle.remove_bundle, removed[0].bundle)
         return response
 
-    async def test(self, request: web.Request) -> web.Response:
+    async def test(self, request: web.Request) -> web.StreamResponse:
         """Start the server on its own, list what it offers, then stop it again."""
         if (locked := self._policy_error()) is not None:
             return locked
@@ -336,9 +343,60 @@ class McpHttpApi:
             return _error(f"no MCP server named '{name}'", 404)
         if not cfg.enabled:
             return _error(f"MCP server '{name}' is disabled", 403)
-        result = await probe_server(cfg, timeout=startup_timeout(cfg, TEST_TIMEOUT_S))
+        timeout = startup_timeout(cfg, TEST_TIMEOUT_S)
+        if "application/x-ndjson" in request.headers.get("Accept", ""):
+            return await self._stream_test(request, name, cfg, timeout)
+        result = await probe_server(cfg, timeout=timeout)
         self._audit("api_mcp_server_tested", {"name": name, "ok": result["ok"]})
         return web.json_response(result)
+
+    async def _stream_test(
+        self, request: web.Request, name: str, cfg: MCPServerConfig, timeout: float,
+    ) -> web.StreamResponse:
+        response = web.StreamResponse(headers={
+            "Content-Type": "application/x-ndjson",
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        })
+        if self._apply_cors:
+            self._apply_cors(request, response)
+        await response.prepare(request)
+
+        # deque.append/popleft are thread-safe. Batch bursts of uv output so a slow
+        # client never blocks the child's stderr pipe or grows an unbounded queue.
+        events: deque[dict[str, str]] = deque(maxlen=128)
+        probe = asyncio.create_task(probe_server(
+            cfg, timeout=timeout, progress=events.append,
+            download_timeout=DOWNLOAD_TEST_TIMEOUT_S if cfg.catalog_id == "TotalSegmentator" else None,
+        ))
+        last_write = time.monotonic()
+        try:
+            while True:
+                if request.transport is None or request.transport.is_closing():
+                    break
+                done, _ = await asyncio.wait({probe}, timeout=0.2)
+                if events:
+                    batch = [events.popleft() for _ in range(len(events))]
+                    await response.write(b"".join(
+                        (json.dumps({"type": "progress", **event}) + "\n").encode() for event in batch
+                    ))
+                    last_write = time.monotonic()
+                elif time.monotonic() - last_write >= 10:
+                    await response.write(b"\n")
+                    last_write = time.monotonic()
+                if done:
+                    result = probe.result()
+                    self._audit("api_mcp_server_tested", {"name": name, "ok": result["ok"]})
+                    await response.write((json.dumps({"type": "result", "result": result}) + "\n").encode())
+                    break
+        except ConnectionError:
+            pass  # Client disconnected mid-write.
+        finally:
+            # The task that opened the SDK's cancel scopes must close them.
+            if not probe.done():
+                probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+        return response
 
 
     # ── Bundles: stage, then install as a background job ──
@@ -613,12 +671,43 @@ def _prune_staging(in_use: set[str]) -> None:
             pass
 
 
-async def probe_server(cfg: MCPServerConfig, *, timeout: float) -> dict[str, Any]:
+async def probe_server(
+    cfg: MCPServerConfig, *, timeout: float, progress: McpProgress | None = None,
+    download_timeout: float | None = None,
+) -> dict[str, Any]:
     """Connect to one server and list its tools: ``{ok, tools, error}``."""
     stack = AsyncExitStack()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    timer = asyncio.timeout_at(started + timeout)
+    limit = timeout
+    connecting = True
+
+    def allow_download_time() -> None:
+        nonlocal limit
+        if connecting and download_timeout and limit < download_timeout and not timer.expired():
+            limit = download_timeout
+            timer.reschedule(started + limit)
+
+    def report(event: dict[str, str]) -> None:
+        if progress:
+            progress(event)
+        # uv events arrive on the stderr thread. Set a fixed upper bound from
+        # the start of the test, so repeated messages cannot keep it alive.
+        if download_timeout and event["stage"] in ("python_downloading", "downloading"):
+            loop.call_soon_threadsafe(allow_download_time)
+
     try:
-        async with asyncio.timeout(timeout):
-            session = await connect_mcp_session(cfg, stack)
+        async with timer:
+            report({"stage": "starting" if cfg.command else "connecting"})
+            try:
+                session = await connect_mcp_session(cfg, stack, progress=report if progress else None)
+            finally:
+                connecting = False
+            if limit > timeout:
+                limit = min(limit, loop.time() - started + timeout)
+                timer.reschedule(started + limit)
+            report({"stage": "list_tools"})
             listed = await session.list_tools()
         tools = [
             {"name": tool.name, "description": (tool.description or "").strip()}
@@ -626,7 +715,7 @@ async def probe_server(cfg: MCPServerConfig, *, timeout: float) -> dict[str, Any
         ]
         return {"ok": True, "tools": tools, "error": ""}
     except TimeoutError:
-        return {"ok": False, "tools": [], "error": f"no answer within {timeout:g}s"}
+        return {"ok": False, "tools": [], "error": f"no answer within {limit:g}s"}
     except MCPConnectError as exc:
         return {"ok": False, "tools": [], "error": str(exc)}
     except Exception as exc:

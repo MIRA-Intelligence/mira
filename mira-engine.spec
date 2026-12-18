@@ -13,6 +13,9 @@ from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 _UV_BINARY_NAME = "uv.exe" if sys.platform == "win32" else "uv"
 _BUNDLED_UV = Path(SPECPATH) / "bundled" / _UV_BINARY_NAME  # noqa: F821 - SPECPATH is injected by PyInstaller
 _extra_binaries = [(str(_BUNDLED_UV), ".")] if _BUNDLED_UV.exists() else []
+# uv runs this file with its own Python, outside the frozen archive.
+_totalseg_dir = "mira_engine/mcp_hub/_totalseg_windows"
+_totalseg_data = [(f"{_totalseg_dir}/sitecustomize.py", _totalseg_dir)] if sys.platform == "win32" else []
 
 
 a = Analysis(
@@ -26,10 +29,14 @@ a = Analysis(
             'mira_engine',
             includes=[
                 'templates/**/*',
-                'skills/**/*',
+                'skills/builtin_skills/**/*',
             ],
+            # Workflow helpers run as external files, not as imports from PYZ.
+            include_py_files=True,
+            excludes=['**/__pycache__/**', '**/*.pyc', '**/*.pyo'],
         )
         + copy_metadata('mira-engine')
+        + _totalseg_data
     ),
     # The certifi hook collects cacert.pem for machines without the
     # OpenSSL trust paths compiled into the build runner's Python.

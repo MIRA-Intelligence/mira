@@ -227,6 +227,34 @@ def test_config_model_for_mira_ai_always_prefixes() -> None:
     assert config_model_for_provider("mira_ai/deepseek-v3.2", "mira_ai") == "mira_ai/deepseek-v3.2"
 
 
+def test_mira_ai_pins_available_models_preserving_gateway_order(tmp_path) -> None:
+    payload = {"data": [
+        {"id": "DeepSeek-V4.1-Flash-1214", "allowed": False},
+        {"id": "Z/model", "allowed": True},
+        {"id": "A-locked", "allowed": False},
+        {"id": "GLM-4.5-Flash", "allowed": True, "recommended": True},
+        {"id": "Z/model", "allowed": True},
+    ]}
+    cache = model_fetch.mira_ai_model_cache(payload, api_base="https://api.mira-intelligence.com/v1")
+    assert [m.id for m in cache.models] == ["Z/model", "GLM-4.5-Flash", "DeepSeek-V4.1-Flash-1214", "A-locked"]
+    assert cache.models[1].metadata["recommended"] is True
+
+    # Simulate an alphabetical RC9 cache: it must be usable before another fetch.
+    cache.models.sort(key=lambda m: m.config_model.lower())
+    config_path = tmp_path / "config.json"
+    write_model_cache(cache, config_path)
+    for loaded in (read_model_cache("mira_ai", config_path), *model_fetch.read_all_model_caches(config_path)):
+        assert loaded is not None
+        assert [m.id for m in loaded.models] == ["GLM-4.5-Flash", "Z/model", "A-locked", "DeepSeek-V4.1-Flash-1214"]
+        assert [m.metadata["allowed"] for m in loaded.models] == [True, True, False, False]
+
+
+def test_non_account_catalog_keeps_case_insensitive_alphabetical_order() -> None:
+    models = [ModelInfo(id=name, config_model=name) for name in ("Z", "a", "Z", "B")]
+    cache = model_fetch._new_cache("custom", models)
+    assert [m.id for m in cache.models] == ["a", "B", "Z"]
+
+
 @pytest.mark.asyncio
 async def test_fetch_mira_ai_models_uses_the_account_token(monkeypatch, tmp_path) -> None:
     from mira_engine.account import store

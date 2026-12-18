@@ -135,7 +135,8 @@ async def test_mira_server_engine_stop_marks_stopping_before_spawner_returns(tmp
     from mira_server.engines import EngineHandle, EngineManager, RUNNING, STOPPING
     from mira_server.store import Store
 
-    store = Store(tmp_path / "server.db")
+    # This exercises the stop transition, not the Linux server's directory ownership.
+    store = Store(":memory:")
     stop_started = asyncio.Event()
     release_stop = asyncio.Event()
 
