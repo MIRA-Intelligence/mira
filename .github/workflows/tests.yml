@@ -69,7 +69,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
 
   seatbelt:
-    runs-on: macos-15
+    runs-on: macos-latest
     name: seatbelt (macOS)
 
     steps:
