@@ -861,7 +861,43 @@ class BaseAgentLoop:
             try:
                 async with AsyncExitStack() as stack:
                     try:
-                        await connect_mcp_servers(servers, tools, stack, send_callback=self.bus.publish_outbound)
+                        from mira_engine.cli import desktop_session
+
+                        if desktop_session.active():
+                            from mira_engine.mcp_hub.lazy import cached
+
+                            async def discover(name, cfg):
+                                async with AsyncExitStack() as own:
+                                    try:
+                                        async with asyncio.timeout(120):
+                                            await connect_mcp_servers(
+                                                {name: cfg}, tools, own, send_callback=self.bus.publish_outbound,
+                                            )
+                                    except TimeoutError:
+                                        logger.warning("MCP discovery timed out for {}", name)
+                                        return
+                                    await release.wait()
+
+                            pending = []
+                            for name, cfg in servers.items():
+                                session = cached(name, cfg) if cfg.enabled else None
+                                if session is None and cfg.enabled:
+                                    pending.append((name, cfg))
+                                else:
+                                    await connect_mcp_servers(
+                                        {name: cfg}, tools, stack, send_callback=self.bus.publish_outbound,
+                                        deferred=session,
+                                    )
+                            workers = [asyncio.create_task(discover(*item)) for item in pending]
+
+                            async def close_workers():
+                                for worker in workers:
+                                    worker.cancel()
+                                await asyncio.gather(*workers, return_exceptions=True)
+
+                            stack.push_async_callback(close_workers)
+                        else:
+                            await connect_mcp_servers(servers, tools, stack, send_callback=self.bus.publish_outbound)
                     except Exception as exc:
                         ready.set_exception(exc)
                         return
@@ -1807,7 +1843,12 @@ class BaseAgentLoop:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
         self._running = True
         await self._connect_mcp()
-        await self._warm_skill_scan_cache()
+        from mira_engine.cli import desktop_session
+        if desktop_session.active():
+            self._desktop_skill_warmup = asyncio.create_task(self._warm_skill_scan_cache())
+            desktop_session.report("agent-ready")
+        else:
+            await self._warm_skill_scan_cache()
         logger.info("Agent loop started")
 
         while self._running:

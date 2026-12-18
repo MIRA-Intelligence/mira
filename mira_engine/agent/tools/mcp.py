@@ -773,6 +773,7 @@ async def connect_mcp_session(cfg, stack: AsyncExitStack, *, progress: McpProgre
 async def connect_mcp_servers(
     mcp_servers: dict, registry: ToolRegistry, stack: AsyncExitStack, *,
     send_callback: Callable[[OutboundMessage], Awaitable[None]] | None = None,
+    deferred=None,
 ) -> None:
     """Connect to configured MCP servers and register tools/resources/prompts."""
     used_names = set(registry.tool_names)
@@ -785,7 +786,7 @@ async def connect_mcp_servers(
                 logger.warning("MCP server '{}': no command or url configured, skipping", name)
                 _record_status(name, "failed", error="no command or url configured")
                 continue
-            session = await connect_mcp_session(cfg, stack)
+            session = deferred or await connect_mcp_session(cfg, stack)
 
             tools = await session.list_tools()
             enabled_tools = set(cfg.enabled_tools)
@@ -908,8 +909,11 @@ async def connect_mcp_servers(
                 registered_count += 1
                 logger.debug("MCP: registered prompt '{}' from server '{}'", wrapper.name, name)
 
+            if deferred is None and getattr(cfg, "bundle", ""):
+                from mira_engine.mcp_hub.lazy import save
+                await asyncio.to_thread(save, name, cfg, tools.tools, resources, prompts)
             logger.info("MCP server '{}': connected, {} entries registered", name, registered_count)
-            _record_status(name, "connected", tools=available_raw_names)
+            _record_status(name, "idle" if deferred else "connected", tools=available_raw_names)
         except Exception as e:
             logger.error("MCP server '{}': failed to connect: {}", name, e)
             _record_status(name, "failed", error=str(e) if isinstance(e, MCPConnectError) else describe_mcp_error(e))

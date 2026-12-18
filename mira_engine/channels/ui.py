@@ -1243,7 +1243,7 @@ class UiChannel(BaseChannel):
         )
         self._workflow_api.add_event_observer(self._auto_decider.observe)
         self._runner: web.AppRunner | None = None
-        self._site: web.TCPSite | None = None
+        self._site: web.TCPSite | web.SockSite | None = None
         self._migrate_global_to_project()
 
     @staticmethod
@@ -1609,7 +1609,10 @@ class UiChannel(BaseChannel):
 
     async def start(self) -> None:
         outbound_broker.set_sender(self._send_outbound_confirm)
-        self._free_port_from_stale_engine()
+        from mira_engine.cli import desktop_session
+        listener = desktop_session.take_listener()
+        if listener is None:
+            self._free_port_from_stale_engine()
         self._build_app()
         if _knowledge_config().enabled:
             self._knowledge.start()  # resume sources interrupted by the last shutdown
@@ -1618,12 +1621,13 @@ class UiChannel(BaseChannel):
         # A short shutdown_timeout keeps in-flight requests from stalling engine shutdown.
         self._runner = web.AppRunner(self._app, access_log=None, shutdown_timeout=_HTTP_SHUTDOWN_TIMEOUT_S)
         await self._runner.setup()
-        self._site = web.TCPSite(
+        self._site = web.SockSite(self._runner, listener) if listener else web.TCPSite(
             self._runner, self.bind_host, self.bind_port,
             reuse_address=True,
         )
         await self._site.start()
         self._running = True
+        desktop_session.report("listening", port=self.bind_port)
         self._auto_decider.rearm(ref.project_id for ref in self.project_registry.list_projects())
         logger.info(
             "UI channel listening on {}:{} (WebSocket + HTTP)",

@@ -1,0 +1,37 @@
+name: Desktop Engine Candidate
+on:
+  push:
+    branches: [feat/windows-user-engine]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MIRA_ENGINE: 0.7.0rc1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e . pytest pytest-asyncio pytest-cov aiohttp ruff build pyinstaller
+      - run: python scripts/fetch_uv.py --target host
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: pyinstaller --clean mira-engine.spec
+      - if: runner.os == 'Windows'
+        run: python scripts/smoke_desktop_session.py dist/mira-engine/mira-engine.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.os }}
+          path: dist/mira-engine
+          if-no-files-found: error
+      - run: python -m pytest tests -q
