@@ -100,6 +100,7 @@ from mira_engine.security.host_policy import (
     load_host_policy,
 )
 from mira_engine.security.outbound import SENSITIVE, TurnScope, is_marked, mark_private, normalize_sensitivity
+from mira_engine.security.command_leases import PrivateFolderBusyError
 from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
@@ -1369,6 +1370,8 @@ class UiChannel(BaseChannel):
                 normal = chat_workdir(self.projects_root, chat_id)
                 return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
             return ensure_chat_workdir(self.projects_root, chat_id)
+        except PrivateFolderBusyError:
+            raise
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)
             return None
@@ -2858,9 +2861,13 @@ class UiChannel(BaseChannel):
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
                     elif loop_mode == "normal":
-                        chat_dir = self._ensure_chat_dir(
-                            session_id, private=metadata.get("sensitivity") == SENSITIVE,
-                        )
+                        try:
+                            chat_dir = self._ensure_chat_dir(
+                                session_id, private=metadata.get("sensitivity") == SENSITIVE,
+                            )
+                        except PrivateFolderBusyError as exc:
+                            await ws.send_json({"type": "error", "session_id": session_id, "content": str(exc)})
+                            continue
                         if chat_dir is not None:
                             metadata["chat_dir"] = str(chat_dir)
                     if workflow_run is not None:

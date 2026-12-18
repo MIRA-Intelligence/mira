@@ -39,6 +39,7 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.agent.tools.base import Tool
+from mira_engine.security.command_leases import CommandLease
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -138,6 +139,7 @@ class BackgroundJob:
     owner_turn_id: str | None = None
     egress_tokens: list[str] = field(default_factory=list)
     reaped: asyncio.Event = field(default_factory=asyncio.Event)
+    command_lease: CommandLease | None = None
 
     def release_egress(self) -> None:
         if not self.egress_tokens:
@@ -309,6 +311,8 @@ class BackgroundJobRegistry:
             logger.exception("Reaper for background job {} failed", job.job_id)
         finally:
             job.release_egress()
+            if job.command_lease is not None:
+                job.command_lease.close()
             job.reaped.set()
 
     async def shutdown(self) -> None:

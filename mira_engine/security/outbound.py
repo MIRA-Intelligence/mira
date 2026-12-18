@@ -106,6 +106,9 @@ def get_turn() -> TurnScope:
             write_root = scope.project_dir
             with _upgrade_lock:
                 _private_projects.add(_project_identity(write_root))
+    if write_root is None and not scope.project_dir and scope.channel == "ui":
+        if root := private_chat_root(scope.chat_id):
+            write_root = str(root)
     if write_root is None:
         return scope
     return replace(scope, sensitivity=SENSITIVE, write_root=write_root)
@@ -124,7 +127,7 @@ def private_write_root(scope: TurnScope) -> str:
             ))
         return str(ensure_private_channel_workdir(scope.session_key))
     except (OSError, ValueError) as exc:
-        raise PermissionError("Cannot open the private session folder; Vault access is blocked.") from exc
+        raise PermissionError(f"Cannot open the private session folder; Vault access is blocked. {exc}") from exc
 
 
 def upgrade_turn(reason: str) -> TurnScope:
@@ -331,7 +334,13 @@ def private_chat_roots() -> tuple[Path, ...]:
 
 
 def mark_private_chat_root(chat_id: str, root: Path) -> None:
-    _add_marks(session_key=f"ui:{chat_id}", chat_root=root)
+    from mira_engine.security.command_leases import folder_transition
+
+    if private_chat_root(chat_id) is None and not root.is_relative_to(_private_dir().resolve()):
+        with folder_transition():
+            _add_marks(session_key=f"ui:{chat_id}", chat_root=root)
+    else:
+        _add_marks(session_key=f"ui:{chat_id}", chat_root=root)
 
 
 def _project_key(project_dir: str | Path) -> str:
