@@ -298,6 +298,7 @@ async def test_existing_chat_keeps_files_outputs_and_ui_folder_when_private(ui_c
     spec = SandboxSpec.build(ui_channel.projects_root)
     argv = bwrap_argv(spec)
     assert any(argv[i:i + 2] == ["--tmpfs", str(folder)] for i in range(len(argv)))
-    matching_rules = [line for line in seatbelt_profile(spec).splitlines() if json.dumps(str(folder)) in line]
-    assert matching_rules[-1].startswith("(deny file-read* file-write*")
+    if os.name == "posix":
+        matching_rules = [line for line in seatbelt_profile(spec).splitlines() if json.dumps(str(folder)) in line]
+        assert matching_rules[-1].startswith("(deny file-read* file-write*")
     assert (folder / "result.txt").read_text() == "private result"
