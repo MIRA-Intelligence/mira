@@ -89,6 +89,8 @@ def _is_private_data(path: Path) -> bool:
         return True
     if _is_under(path, home / "private"):
         return not outbound.private_readable(path)
+    if any(_is_under(path, root) for root in outbound.private_chat_roots()):
+        return not outbound.private_readable(path)
     return vault.is_vault(path) or outbound.is_private_record(path)
 
 
@@ -185,6 +187,8 @@ class _FsTool(Tool):
         self._runtime_extra_allowed_dirs.set(None)
 
     def _current_workspace(self) -> Path | None:
+        if own := outbound.own_private_chat_dir():
+            return own
         return self._runtime_workspace.get() or self._workspace
 
     @contextmanager
@@ -201,6 +205,8 @@ class _FsTool(Tool):
         allowed_dir = self._runtime_allowed_dir.get()
         extra_allowed_dirs = self._runtime_extra_allowed_dirs.get()
         extra_allowed_dirs = list(extra_allowed_dirs if extra_allowed_dirs is not None else self._extra_allowed_dirs or [])
+        if (allowed_dir or self._allowed_dir) and (own := outbound.own_private_chat_dir()):
+            extra_allowed_dirs.append(own)
         # Do not turn a read grant into write authority or impose restrictions
         # on unrestricted tools. Persisted roots are canonical; retargeted links
         # must not silently expand the original grant.

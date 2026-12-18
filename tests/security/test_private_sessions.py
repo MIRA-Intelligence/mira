@@ -113,12 +113,12 @@ async def test_the_upgrade_reaches_tasks_started_before_it(tmp_path: Path, vault
 
 
 @pytest.mark.asyncio
-async def test_copy_from_a_normal_session_goes_to_the_private_folder(tmp_path: Path, vault_dir: Path) -> None:
+async def test_copy_from_a_normal_session_keeps_the_existing_folder(tmp_path: Path, vault_dir: Path) -> None:
     _normal_turn(tmp_path)
     result = await VaultTool().execute(action="copy", path=str(vault_dir / "zhang" / "notes.txt"))
     assert "Copied" in result
     assert (private_chat_workdir("chat-a") / "notes.txt").exists()
-    assert not (tmp_path / "chats" / "chat-a" / "notes.txt").exists()
+    assert (tmp_path / "chats" / "chat-a" / "notes.txt").exists()
 
 
 @pytest.mark.asyncio

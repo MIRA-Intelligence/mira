@@ -258,3 +258,46 @@ async def test_chat_workdir_api_follows_privacy(ui_channel) -> None:  # noqa: F8
     after = json.loads((await ui_channel._handle_chat_workdir(request)).text)
     assert after["path"] == str(private_chat_workdir("chat-a"))
     assert ui_channel._ensure_chat_dir("chat-z", private=True) == private_chat_workdir("chat-z")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_existing_chat_keeps_files_outputs_and_ui_folder_when_private(ui_channel, automatic, monkeypatch):  # noqa: F811
+    from mira_engine.agent.tools.sandbox import private_dirs, seatbelt_profile
+    from mira_engine.agent.tools.shell import ExecTool
+
+    folder = ui_channel._ensure_chat_dir("existing")
+    (folder / "input.txt").write_text("original input", encoding="utf-8")
+    outbound.set_turn(TurnScope(session_key="ui:existing", channel="ui", chat_id="existing",
+                                write_root=str(folder)))
+    if automatic:
+        outbound.upgrade_turn("read the vault")
+    else:
+        assert ui_channel._ensure_chat_dir("existing", private=True) == folder
+    turn = outbound.get_turn()
+    assert turn.sensitive and turn.write_root == str(folder)
+    assert ui_channel._chat_folder("existing") == folder
+    assert not (_home() / "private" / "chats" / "existing").exists()
+    read = ReadFileTool(workspace=ui_channel.projects_root)
+    write = WriteFileTool(workspace=ui_channel.projects_root)
+    assert "original input" in await read.execute(path="input.txt")
+    assert "Successfully" in await write.execute(path="result.txt", content="private result")
+    assert (folder / "result.txt").read_text() == "private result"
+    assert ExecTool(working_dir=str(ui_channel.projects_root))._private_root() == str(folder)
+
+    # Reload the trusted record, without relying on an in-memory upgrade.
+    monkeypatch.setattr(outbound, "_upgraded", {})
+    outbound.set_turn(TurnScope(session_key="ui:other", channel="ui", chat_id="other"))
+    assert ui_channel._ensure_chat_dir("existing") == folder
+    assert folder in private_dirs()
+    assert "Error" in await read.execute(path=str(folder / "input.txt"))
+    assert "Error" in await write.execute(path=str(folder / "result.txt"), content="overwrite")
+    assert (await GrepTool(workspace=ui_channel.projects_root).execute(
+        pattern="private result", path=str(ui_channel.projects_root),
+    )).startswith("No matches")
+    spec = SandboxSpec.build(ui_channel.projects_root)
+    argv = bwrap_argv(spec)
+    assert any(argv[i:i + 2] == ["--tmpfs", str(folder)] for i in range(len(argv)))
+    matching_rules = [line for line in seatbelt_profile(spec).splitlines() if json.dumps(str(folder)) in line]
+    assert matching_rules[-1].startswith("(deny file-read* file-write*")
+    assert (folder / "result.txt").read_text() == "private result"

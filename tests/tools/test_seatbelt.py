@@ -273,6 +273,30 @@ class TestRealSeatbelt:
             outbound.current_turn.reset(token)
         assert "Exit code: 1" in out and "PermissionError" in out, out
 
+    async def test_chat_upgraded_in_place_keeps_exec_outputs_and_hides_them_from_other_chats(self, workspace):
+        from mira_engine.agent.tools.shell import ExecTool
+        from mira_engine.chats import ensure_chat_workdir
+        from mira_engine.security import outbound
+
+        folder = ensure_chat_workdir(workspace, "chat-a")
+        (folder / "input.txt").write_text("patient-private-input", encoding="utf-8")
+        tool = ExecTool(working_dir=str(workspace))
+        tool.set_default_cwd(folder)
+        token = outbound.set_turn(outbound.TurnScope(
+            session_key="ui:chat-a", channel="ui", chat_id="chat-a", write_root=str(folder),
+        ))
+        try:
+            assert outbound.upgrade_turn("read the vault").write_root == str(folder)
+            result = await tool.execute(command="cat input.txt > result.txt")
+            assert (folder / "result.txt").read_text() == "patient-private-input", result
+            outbound.set_turn(outbound.TurnScope(session_key="ui:other", channel="ui", chat_id="other"))
+            result = await ExecTool(working_dir=str(workspace), sandbox="seatbelt").execute(
+                command="cat chats/chat-a/result.txt",
+            )
+            assert "patient-private-input" not in result and "Operation not permitted" in result
+        finally:
+            outbound.current_turn.reset(token)
+
     async def test_normal_session_cannot_read_the_send_log(self, workspace: Path) -> None:
         from mira_engine.agent.tools.shell import ExecTool
 

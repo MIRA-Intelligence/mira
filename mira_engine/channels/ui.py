@@ -40,7 +40,7 @@ from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
+from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir
 from mira_engine.channels.base import BaseChannel
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
@@ -100,6 +100,7 @@ from mira_engine.security.host_policy import (
     load_host_policy,
 )
 from mira_engine.security.outbound import SENSITIVE, TurnScope, is_marked, mark_private, normalize_sensitivity
+from mira_engine.security.command_leases import PrivateFolderBusyError
 from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
@@ -1356,17 +1357,21 @@ class UiChannel(BaseChannel):
         return is_marked(session_key=f"ui:{chat_id}")
 
     def _chat_folder(self, chat_id: str) -> Path:
-        """A chat's folder: in MIRA_HOME/private once the chat is private."""
+        """Use the same folder before and after an existing chat becomes private."""
         if self._chat_is_private(chat_id):
-            return private_chat_workdir(chat_id)
+            normal = chat_workdir(self.projects_root, chat_id)
+            return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
         return chat_workdir(self.projects_root, chat_id)
 
     def _ensure_chat_dir(self, chat_id: str, *, private: bool = False) -> Path | None:
         """Create the Quick Chat working directory; ``None`` if the id or disk refuses."""
         try:
             if private or self._chat_is_private(chat_id):
-                return ensure_private_chat_workdir(chat_id)
+                normal = chat_workdir(self.projects_root, chat_id)
+                return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
             return ensure_chat_workdir(self.projects_root, chat_id)
+        except PrivateFolderBusyError:
+            raise
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)
             return None
@@ -2856,9 +2861,13 @@ class UiChannel(BaseChannel):
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
                     elif loop_mode == "normal":
-                        chat_dir = self._ensure_chat_dir(
-                            session_id, private=metadata.get("sensitivity") == SENSITIVE,
-                        )
+                        try:
+                            chat_dir = self._ensure_chat_dir(
+                                session_id, private=metadata.get("sensitivity") == SENSITIVE,
+                            )
+                        except PrivateFolderBusyError as exc:
+                            await ws.send_json({"type": "error", "session_id": session_id, "content": str(exc)})
+                            continue
                         if chat_dir is not None:
                             metadata["chat_dir"] = str(chat_dir)
                     if workflow_run is not None:
