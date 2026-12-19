@@ -4,7 +4,14 @@
 
 ## How the default profile works
 
-New chats and projects start in **Auto**. A profile controls instructions.
+New chats and projects start with the **Auto** checkbox enabled and
+**Normal** selected. Auto can select Normal or Research. Engineer, Team and
+custom profiles always require a manual choice. Clicking a profile pins it
+and clears the checkbox. Turning Auto off restores the previous manual choice
+when available. The profiles API lists automatic targets in `auto_profiles`
+separately from the concrete `builtin` profiles.
+
+A profile controls instructions.
 It does not grant permission, change the selected model, enable automatic
 execution, create a project, or start an experiment.
 

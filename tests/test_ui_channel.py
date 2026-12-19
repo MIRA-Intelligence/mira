@@ -1870,6 +1870,29 @@ async def test_handle_project_meta_updates_run_mode_and_profile(
     assert meta["contract_version"] == 1
 
 
+async def test_auto_profile_remembers_project_choice_without_changing_run_mode(ui_channel):
+    project_dir = ui_channel.projects_root / "study"
+    project_dir.mkdir(parents=True)
+    req = MagicMock(spec=web.Request)
+    req.match_info = {"session_id": "study"}
+    req.json = AsyncMock(return_value={"agent_profile": "engineer", "run_mode": "manual"})
+    assert (await ui_channel._handle_project_meta(req)).status == 200
+    req.json = AsyncMock(return_value={"agent_profile": "auto"})
+    assert (await ui_channel._handle_project_meta(req)).status == 200
+    ui_channel._persist_project_runtime_preferences(
+        project_dir, run_mode="manual", agent_profile="auto", contract_version=None,
+        automation_policy=None,
+    )
+    listing = await ui_channel._handle_list_projects(MagicMock(spec=web.Request))
+    item = next(p for p in json.loads(listing.text)["projects"] if p["id"] == "study")
+    assert item["agent_profile"] == "auto"
+    assert item["manual_agent_profile"] == "engineer"
+    assert item["run_mode"] == "manual"
+    req.json = AsyncMock(return_value={"agent_profile": "research"})
+    assert (await ui_channel._handle_project_meta(req)).status == 200
+    assert "manual_agent_profile" not in ui_channel._ensure_project_meta(project_dir)
+
+
 async def test_handle_project_meta_updates_contract_version(
     ui_channel: UiChannel,
 ) -> None:

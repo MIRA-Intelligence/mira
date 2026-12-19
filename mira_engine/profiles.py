@@ -1,7 +1,8 @@
 """Built-in and user-defined custom agent profiles backed by ``AGENTS.md`` files.
 
+``auto`` selects a profile per turn and has no instructions of its own.
+
 Built-in profiles:
-  - ``auto``     -> Normal or Research, resolved per turn
   - ``normal``   -> ``AGENTS.md``
   - ``engineer`` -> ``AGENTS_EG.md``
   - ``research`` -> ``AGENTS_RS.md``
@@ -31,7 +32,6 @@ _RESERVED_SLUGS = frozenset({"engineer", "research", "team"})
 CUSTOM_PROFILE_PREFIX = "custom:"
 
 _BUILTIN_FILES: dict[str, str] = {
-    "auto": "AGENTS.md",
     "normal": "AGENTS.md",
     "engineer": "AGENTS_EG.md",
     "research": "AGENTS_RS.md",
@@ -39,6 +39,7 @@ _BUILTIN_FILES: dict[str, str] = {
 }
 
 BUILTIN_PROFILES = tuple(_BUILTIN_FILES)
+AUTO_PROFILE_TARGETS = ("normal", "research")
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _MAX_NAME_CHARS = 60
@@ -103,15 +104,13 @@ def is_valid_agent_profile(value: object) -> bool:
     if not isinstance(value, str):
         return False
     normalized = value.strip().lower()
-    return normalized in _BUILTIN_FILES or is_custom_profile_id(normalized)
+    return normalized == "auto" or normalized in _BUILTIN_FILES or is_custom_profile_id(normalized)
 
 
 def normalize_agent_profile_id(value: object, *, default: str = "auto") -> str:
-    """Normalize a built-in or ``custom:<slug>`` agent profile identifier."""
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in _BUILTIN_FILES or is_custom_profile_id(normalized):
-            return normalized
+    """Accept concrete profiles and the existing auto selector on the wire."""
+    if isinstance(value, str) and is_valid_agent_profile(value):
+        return value.strip().lower()
     return default
 
 
@@ -319,6 +318,8 @@ def resolve_agents_source(
     if not isinstance(profile, str) or not profile.strip():
         return default_filename, None
     normalized = profile.strip().lower()
+    if normalized == "auto":
+        normalized = "normal"
     if normalized in _BUILTIN_FILES:
         return _BUILTIN_FILES[normalized], None
     if is_custom_profile_id(normalized):

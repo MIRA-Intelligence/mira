@@ -501,6 +501,16 @@ def _normalize_agent_profile(value: Any) -> str:
     return profile
 
 
+def _set_project_profile(meta: dict[str, Any], selection: str) -> None:
+    """Remember a manual choice while Auto controls the next turn."""
+    previous = meta.get("agent_profile")
+    if selection != "auto":
+        meta.pop("manual_agent_profile", None)
+    elif previous and previous != "auto":
+        meta["manual_agent_profile"] = previous
+    meta["agent_profile"] = selection
+
+
 def _normalize_workflow_selection(value: Any) -> dict[str, Any] | None:
     """Keep the deliverable the user selected in the UI, if it is well formed."""
     if not isinstance(value, dict):
@@ -4259,6 +4269,7 @@ class UiChannel(BaseChannel):
 
     async def _handle_list_profiles(self, _request: web.Request) -> web.Response:
         from mira_engine.profiles import (
+            AUTO_PROFILE_TARGETS,
             BUILTIN_PROFILES,
             DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
             DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
@@ -4268,6 +4279,7 @@ class UiChannel(BaseChannel):
         return web.json_response(
             {
                 "builtin": list(BUILTIN_PROFILES),
+                "auto_profiles": list(AUTO_PROFILE_TARGETS),
                 "custom": await asyncio.to_thread(list_custom_profiles),
                 "templates": {
                     "zh": DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
@@ -4688,7 +4700,7 @@ class UiChannel(BaseChannel):
             meta["run_mode"] = run_mode
             changed = True
         if meta.get("agent_profile") != agent_profile:
-            meta["agent_profile"] = agent_profile
+            _set_project_profile(meta, agent_profile)
             changed = True
         if contract_version is not None:
             normalized_contract = _normalize_contract_version(contract_version)
@@ -4726,6 +4738,8 @@ class UiChannel(BaseChannel):
             ),
             "has_meta": True,
         }
+        if info["agent_profile"] == "auto" and meta.get("manual_agent_profile"):
+            info["manual_agent_profile"] = meta["manual_agent_profile"]
         plan_file = project_dir / PLAN_FILENAME
         if plan_file.is_file():
             try:
@@ -4983,7 +4997,7 @@ class UiChannel(BaseChannel):
             changed = True
         agent_profile = body.get("agent_profile")
         if isinstance(agent_profile, str):
-            meta["agent_profile"] = _normalize_agent_profile(agent_profile)
+            _set_project_profile(meta, _normalize_agent_profile(agent_profile))
             changed = True
         contract_version = body.get("contract_version")
         if isinstance(contract_version, int):
@@ -5088,7 +5102,7 @@ class UiChannel(BaseChannel):
         if has_run_mode:
             meta["run_mode"] = _normalize_run_mode(run_mode)
         if has_agent_profile:
-            meta["agent_profile"] = _normalize_agent_profile(agent_profile)
+            _set_project_profile(meta, _normalize_agent_profile(agent_profile))
         if has_contract_version:
             meta["contract_version"] = _normalize_contract_version(contract_version)
         if has_automation_policy:
