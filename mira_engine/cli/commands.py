@@ -3202,7 +3202,7 @@ def account_logout():
 
 @account_app.command("status")
 def account_status():
-    """Show the signed-in account, its plan and balance."""
+    """Show the signed-in account, device, plan and balance."""
     from mira_engine.account import client as account_client
     from mira_engine.config.loader import load_config
 
@@ -3219,6 +3219,9 @@ def account_status():
     plan = me.get("plan") if isinstance(me.get("plan"), dict) else {}
     balance = me.get("balance") if isinstance(me.get("balance"), dict) else {}
     console.print(f"Account: [green]{_account_label(me) or 'signed in'}[/green]  [dim]{state['account_base']}[/dim]")
+    device = me.get("device")
+    if isinstance(device, dict) and isinstance(device.get("id"), str) and device["id"]:
+        console.print(f"Device: #{device['id'][:8]}", markup=False)
     if plan:
         console.print(f"Plan: {plan.get('name') or plan.get('id')}")
     if balance:
