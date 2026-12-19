@@ -109,6 +109,21 @@ def _private_token_dir() -> Path:
     return path
 
 
+def installation_id() -> str:
+    """One random identity per Mira home, independent of login and host name."""
+    path = _private_token_dir().with_name("mira-installation-id")
+    with interprocess_lock(path):
+        try:
+            existing = uuid.UUID(path.read_text(encoding="ascii").strip())
+            if existing.version == 4:
+                return str(existing)
+        except (FileNotFoundError, ValueError):
+            pass
+        identity = str(uuid.uuid4())
+        _write_private(path, identity)
+        return identity
+
+
 def _write(token: AccountToken) -> None:
     """Replace the token file with a fully written 0600 file."""
     path = token_path()
@@ -118,11 +133,15 @@ def _write(token: AccountToken) -> None:
         "account": token.account,
         "saved_at": token.saved_at,
     }
+    _write_private(path, json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _write_private(path: Path, content: str) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(payload, indent=2, ensure_ascii=False))
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, path)

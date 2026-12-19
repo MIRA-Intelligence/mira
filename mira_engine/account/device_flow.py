@@ -61,10 +61,12 @@ class PollResult:
 def device_info() -> dict[str, str]:
     """How this engine introduces itself on the approval page and the devices list."""
     from mira_engine import __version__
+    from mira_engine.account.store import installation_id
 
     hostname = platform.node() or socket.gethostname() or "unknown"
     return {
         "client": "mira-engine",
+        "installation_id": installation_id(),
         "device_name": hostname,
         "hostname": hostname,
         "os": sys.platform,
@@ -92,8 +94,12 @@ async def start(
 ) -> DeviceCode:
     """Ask the account service for a device code and the user code to approve."""
     try:
+        info = await asyncio.to_thread(device_info)
+    except OSError as exc:
+        raise DeviceFlowError(f"cannot read or save the Mira installation ID: {exc}") from exc
+    try:
         async with http_client(transport=transport) as client:
-            response = await client.post(f"{account_base}/api/device/code", json=device_info())
+            response = await client.post(f"{account_base}/api/device/code", json=info)
     except httpx.HTTPError as exc:
         raise DeviceFlowError(f"cannot reach the Mira account service: {exc}") from exc
     payload = _json(response)
