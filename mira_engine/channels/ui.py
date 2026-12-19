@@ -2814,6 +2814,9 @@ class UiChannel(BaseChannel):
                         # Quick-chat sessions have no project dir; persist the user
                         # turn under the workspace-level session log so history loads.
                         normal_sessions = self._get_session_manager(self.workspace)
+                        if "agent_profile" not in data:
+                            saved = normal_sessions.get_or_create(f"ui:{session_id}").metadata
+                            agent_profile = _normalize_agent_profile(saved.get("agent_profile"))
                         user_event_meta: dict[str, Any] = {"_user": True}
                         if busy_action:
                             user_event_meta.update(busy_action=busy_action, turn_id=turn_id)

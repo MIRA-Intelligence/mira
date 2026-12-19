@@ -1,6 +1,8 @@
 """Built-in and user-defined custom agent profiles backed by ``AGENTS.md`` files.
 
 Built-in profiles:
+  - ``auto``     -> Normal or Research, resolved per turn
+  - ``normal``   -> ``AGENTS.md``
   - ``engineer`` -> ``AGENTS_EG.md``
   - ``research`` -> ``AGENTS_RS.md``
   - ``team``     -> ``AGENTS_TM.md`` (multi-role presentation in Chat and Project)
@@ -24,14 +26,19 @@ from typing import Any
 
 from mira_engine.config.paths import get_home_dir
 
-BUILTIN_PROFILES: tuple[str, ...] = ("engineer", "research", "team")
+# Keep existing custom:auto and custom:normal profiles accessible after upgrade.
+_RESERVED_SLUGS = frozenset({"engineer", "research", "team"})
 CUSTOM_PROFILE_PREFIX = "custom:"
 
 _BUILTIN_FILES: dict[str, str] = {
+    "auto": "AGENTS.md",
+    "normal": "AGENTS.md",
     "engineer": "AGENTS_EG.md",
     "research": "AGENTS_RS.md",
     "team": "AGENTS_TM.md",
 }
+
+BUILTIN_PROFILES = tuple(_BUILTIN_FILES)
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _MAX_NAME_CHARS = 60
@@ -82,7 +89,7 @@ def is_custom_profile_id(value: object) -> bool:
     if not raw.startswith(CUSTOM_PROFILE_PREFIX):
         return False
     slug = raw[len(CUSTOM_PROFILE_PREFIX):]
-    return bool(_SLUG_RE.match(slug)) and slug not in _BUILTIN_FILES
+    return bool(_SLUG_RE.match(slug)) and slug not in _RESERVED_SLUGS
 
 
 def custom_profile_slug(value: object) -> str | None:
@@ -99,7 +106,7 @@ def is_valid_agent_profile(value: object) -> bool:
     return normalized in _BUILTIN_FILES or is_custom_profile_id(normalized)
 
 
-def normalize_agent_profile_id(value: object, *, default: str = "research") -> str:
+def normalize_agent_profile_id(value: object, *, default: str = "auto") -> str:
     """Normalize a built-in or ``custom:<slug>`` agent profile identifier."""
     if isinstance(value, str):
         normalized = value.strip().lower()
@@ -111,7 +118,7 @@ def normalize_agent_profile_id(value: object, *, default: str = "research") -> s
 def slugify_profile_name(name: str, *, fallback_prefix: str = "profile") -> str:
     """Derive a safe filesystem slug from a display name (supports non-ASCII names)."""
     ascii_part = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-    if ascii_part and ascii_part not in _BUILTIN_FILES and _SLUG_RE.match(ascii_part[:48]):
+    if ascii_part and ascii_part not in _RESERVED_SLUGS and _SLUG_RE.match(ascii_part[:48]):
         return ascii_part[:48].rstrip("-_")
     return f"{fallback_prefix}-{secrets.token_hex(3)}"
 
@@ -124,7 +131,7 @@ def validate_custom_slug(raw: str) -> str:
         raise ValueError(
             "Profile slug must start with a letter/digit and contain only lowercase letters, digits, '-' or '_' (max 48 chars)"
         )
-    if slug in _BUILTIN_FILES:
+    if slug in _RESERVED_SLUGS:
         raise ValueError(f"Profile slug '{slug}' is reserved for a built-in profile")
     return slug
 
@@ -158,7 +165,7 @@ def _profile_content(directory: Path) -> str | None:
 
 def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
     slug = profile_dir.name
-    if not _SLUG_RE.match(slug) or slug in _BUILTIN_FILES:
+    if not _SLUG_RE.match(slug) or slug in _RESERVED_SLUGS:
         return None
     agents_file = profile_dir / "AGENTS.md"
     content = _profile_content(profile_dir)

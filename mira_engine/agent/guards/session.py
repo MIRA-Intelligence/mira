@@ -21,6 +21,7 @@ class Writer:
     sensitive: bool = False
     stage: str | None = None
     tool: str | None = None
+    effective_profile: str | None = None
     step: int = 0
     accepting: bool = True
     instructions: list[str] = field(default_factory=list)

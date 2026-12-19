@@ -2,6 +2,34 @@
 
 [Milestone 16](https://github.com/MIRA-Intelligence/mira/milestone/16) tracks the runtime changes.
 
+## How the default profile works
+
+New chats and projects start in **Auto**. A profile controls instructions.
+It does not grant permission, change the selected model, enable automatic
+execution, create a project, or start an experiment.
+
+* **Normal** loads `AGENTS.md`. Its task, action, tool and response guidance
+  follows the structure of Claude Code's built-in system prompt, adapted to
+  Mira's identity, available tools and workspace rules.
+* **Auto** starts with Normal. Before constructing a prompt the engine checks
+  the current request for research intent, such as study design, a literature
+  review or analysis of an experimental result. It uses local Chinese and
+  English patterns, no additional provider request. A short follow-up can
+  inherit Research from the same conversation. A general request returns
+  to Normal. Detection is heuristic. Select Normal or Research to pin one.
+* A native scientific module or interactive research plan resolves Auto to
+  **Research**. The module records its effective profile on the attempt and
+  supplies the profile once in its own execution contract.
+* Explicit selections, including Engineer, Team and custom profiles, take
+  precedence. An existing saved Research selection stays Research after an
+  upgrade. Unedited template copies follow the current package. Edited
+  instructions and local overlays stay in place.
+
+The selector remains `auto` in the conversation. The optional UI response
+field `effective_agent_profile` describes the current answer. Only the effective
+mode needs to be remembered for routing follow-ups. The engine does not store a
+separate transcript for classification.
+
 ## What happens during a turn
 
 `BaseAgentLoop` and `AgentRunner` each create a fresh `GuardEngine` per invocation.
@@ -26,11 +54,23 @@ iteration budget; a workflow checkpoint, not the repeat counter, crosses turns.
 * Ordinary Quick Chat delegation (`spawn` and `consult`) inherits the chat
   working directory without creating a project. Verified assignments still
   take their root from the workflow contract.
-* `agent.guard` events carry a reason, action and step, not arguments or file
-  contents. Repeated failures, cycles, sustained exploration, low result
-  diversity and overlapping reads are **shadow** observations. They do not stop
-  an agent or run another model. A novel output is not a correctness verdict.
-* Authorized reads still execute. Two intact reads of the same complete text
+* After 6 successful lookups Mira asks the model to use existing evidence.
+  After 10 it asks which missing fact would change the next action. These
+  counts include file and web tools and recognized foreground shell
+  inspections. Mixed commands, tests, builds, jobs and opaque shell scripts
+  cannot establish a stalled window. The classifier never authorizes a call.
+* At each 15-lookup checkpoint, a pause requires 12 consecutive recognized
+  inspections with at most 3 distinct result digests or a repeating sequence
+  of 2 to 4 call/result pairs seen three times. Further lookups pause for
+  one model step. A successful write, a new stage or user steering resets
+  the search counters. An opaque shell command invalidates the evidence
+  window while retaining the counts for early reminders. Novel searches
+  can continue within the usual budget.
+* Three consecutive identical errors prompt a diagnosis. Reminders are
+  transient provider input. Blocked attempts retain an explicit tool receipt.
+  `agent.guard` records reason, action and step without arguments or file
+  contents. The numeric checkpoints are Mira policies.
+* Outside a guard refusal, authorized reads still execute. Two intact reads of the same complete text
   file, same version and same range can share one copy in the provider request.
   Reuse requires a visible anchor after context trimming; it never alters the
   actual tool return value. A changed file or potential mutation invalidates reuse.

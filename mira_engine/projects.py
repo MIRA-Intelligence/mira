@@ -26,7 +26,7 @@ PROJECT_META_DIRNAME = ".mira"
 PROJECT_META_FILENAME = "project.json"
 PROJECT_META_SCHEMA_VERSION = 1
 PROJECT_META_DEFAULT_RUN_MODE = "auto"
-PROJECT_META_DEFAULT_AGENT_PROFILE = "research"
+PROJECT_META_DEFAULT_AGENT_PROFILE = "auto"
 PROJECT_META_DEFAULT_CONTRACT_VERSION = 1
 PROJECT_META_STRICT_CONTRACT_VERSION = 2
 PROJECT_WORKSPACE_FILENAME = "workspace.json"
@@ -120,11 +120,11 @@ def _normalize_run_mode(value: Any) -> str:
 
 
 def _normalize_agent_profile(value: Any) -> str:
-    from mira_engine.profiles import is_custom_profile_id
+    from mira_engine.profiles import is_valid_agent_profile
 
     if isinstance(value, str):
         profile = value.strip().lower()
-        if profile in {"engineer", "default", "research", "team"} or is_custom_profile_id(profile):
+        if profile == "default" or is_valid_agent_profile(profile):
             return profile
     return PROJECT_META_DEFAULT_AGENT_PROFILE
 

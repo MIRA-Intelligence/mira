@@ -96,7 +96,7 @@ async def test_profiles_http_crud_api(
         r0 = await client.get("/api/profiles", headers=headers)
         assert r0.status == 200
         d0 = await r0.json()
-        assert d0["builtin"] == ["engineer", "research", "team"]
+        assert d0["builtin"] == ["auto", "normal", "engineer", "research", "team"]
         assert d0["custom"] == []
         assert "zh" in d0["templates"] and "en" in d0["templates"]
 

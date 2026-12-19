@@ -2576,11 +2576,11 @@ def research(
         help="Run mode: manual | auto. (auto-continue rounds are honoured by the ui channel.)",
     ),
     profile: str = typer.Option(
-        "default",
+        "auto",
         "--profile",
         "-p",
         case_sensitive=False,
-        help="Agent profile: default | engineer | research | team. Selects AGENTS_*.md bootstrap.",
+        help="Agent profile: auto | normal | engineer | research | team. Selects AGENTS_*.md bootstrap.",
     ),
     max_tokens: int | None = typer.Option(
         None,
@@ -2615,11 +2615,11 @@ def research(
             f"[red]Invalid --mode value: {mode!r}. Expected one of: manual, auto.[/red]"
         )
         raise typer.Exit(1)
-    profile_value = (profile or "default").strip().lower()
-    if profile_value not in {"default", "engineer", "research", "team"}:
+    profile_value = (profile or "auto").strip().lower()
+    if profile_value not in {"default", "auto", "normal", "engineer", "research", "team"}:
         console.print(
             f"[red]Invalid --profile value: {profile!r}. "
-            "Expected one of: default, engineer, research, team.[/red]"
+            "Expected one of: auto, normal, engineer, research, team, default.[/red]"
         )
         raise typer.Exit(1)
     if max_tokens is not None and max_tokens <= 0:

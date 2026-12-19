@@ -45,7 +45,7 @@ class ContextBuilder:
 
     def build_system_prompt(
         self,
-        agents_filename: str = "AGENTS.md",
+        agents_filename: str | None = "AGENTS.md",
         channel: str | None = None,
         loaded_skills: list[str] | None = None,
         history: list[dict[str, Any]] | None = None,
@@ -228,7 +228,7 @@ class ContextBuilder:
 
     def _load_bootstrap_files(
         self,
-        agents_filename: str = "AGENTS.md",
+        agents_filename: str | None = "AGENTS.md",
         agents_override: str | None = None,
     ) -> str:
         """Load shared persona followed by project-specific overlays.
@@ -243,6 +243,9 @@ class ContextBuilder:
           3. project file when this is a project workspace
           4. project ``*.local.md``
 
+        With agents_filename=None a role or module already provides its own
+        instructions. Omit the stock Normal layer but retain user edits.
+
         Later sections have higher prompt priority while preserving the global
         user persona in every CLI instance and UI project.
         """
@@ -254,7 +257,7 @@ class ContextBuilder:
         global_workspace = global_workspace.expanduser().resolve(strict=False)
 
         for filename in self.BOOTSTRAP_FILES:
-            effective_name = agents_filename if filename == "AGENTS.md" else filename
+            effective_name = (agents_filename or filename) if filename == "AGENTS.md" else filename
             stem = effective_name.rsplit(".", 1)[0]
             layers: list[str] = []
 
@@ -269,7 +272,8 @@ class ContextBuilder:
                 if global_dir != global_workspace and not text.strip():
                     text = builtin  # an emptied mind file means "no customisation"
                 if is_shipped_template(effective_name, text):
-                    text = "" if effective_name in self._SKIP_UNEDITED_BOOTSTRAP else builtin
+                    embedded = agents_filename is None and filename == "AGENTS.md"
+                    text = "" if embedded or effective_name in self._SKIP_UNEDITED_BOOTSTRAP else builtin
                 layers.append(text)
 
             global_local = global_workspace / f"{stem}.local.md"
@@ -279,7 +283,9 @@ class ContextBuilder:
             if workspace != global_workspace:
                 project_file = workspace / effective_name
                 if project_file.exists():
-                    layers.append(project_file.read_text(encoding="utf-8"))
+                    overlay = project_file.read_text(encoding="utf-8")
+                    if filename != "AGENTS.md" or not is_shipped_template(effective_name, overlay):
+                        layers.append(overlay)
                 project_local = workspace / f"{stem}.local.md"
                 if project_local.exists():
                     layers.append(project_local.read_text(encoding="utf-8"))
@@ -318,7 +324,7 @@ class ContextBuilder:
         chat_id: str | None = None,
         project_dir: str | None = None,
         run_mode: str | None = None,
-        agents_filename: str = "AGENTS.md",
+        agents_filename: str | None = "AGENTS.md",
         extra_system: str | None = None,
         current_role: str = "user",
         loaded_skills: list[str] | None = None,
