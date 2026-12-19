@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from mira_engine.account import device_flow
+from mira_engine.account import device_flow, store
 
 BASE = "https://account.mira-intelligence.com"
 
@@ -31,11 +31,21 @@ async def test_start_sends_device_info_and_parses_the_code() -> None:
     assert str(seen[0].url) == f"{BASE}/api/device/code"
     body = json.loads(seen[0].content)
     assert body["client"] == "mira-engine"
+    assert body["installation_id"] == store.installation_id()
     assert {"device_name", "hostname", "os", "engine_version"} <= set(body)
     assert code.device_code == "dev-123"
     assert code.user_code == "ABCD-EFGH"
     assert code.verification_uri_complete.endswith("?code=ABCD-EFGH")
     assert (code.interval, code.expires_in) == (5, 600)
+
+
+async def test_start_reports_installation_storage_error(monkeypatch) -> None:
+    def denied():
+        raise PermissionError("read only")
+
+    monkeypatch.setattr(store, "installation_id", denied)
+    with pytest.raises(device_flow.DeviceFlowError, match="installation ID"):
+        await device_flow.start(BASE)
 
 
 async def test_start_reports_unreachable_and_refusals() -> None:

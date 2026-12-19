@@ -18,6 +18,7 @@ from mira_engine.providers.base import LLMProvider, LLMResponse
 MODULE_RUN_TOOLS = {
     "request_workflow_interaction",
     "record_initiation_research_result",
+    "literature_search",
     "publish_workflow_artifact",
     "record_workflow_experiment",
     "complete_workflow_run",

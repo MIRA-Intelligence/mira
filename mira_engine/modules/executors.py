@@ -25,7 +25,7 @@ _LEGACY_OR_OUT_OF_BAND_TOOLS = frozenset(
     {"set_plan", "cron", "message", "consult", "spawn", "wait_subagents"}
 )
 _INITIATION_ONLY_TOOLS = frozenset(
-    {"record_initiation_research_result", "pubmed_search"}
+    {"record_initiation_research_result", "pubmed_search", "literature_search"}
 )
 _INTERNAL_MODULE_DATA_KEYS = frozenset(
     {
@@ -193,10 +193,12 @@ class InitiationExecutor(NativeModuleExecutor):
         "such as 'I am starting the search' is only a progress update, never a valid end "
         "of the turn. Perform the searches in this same execution. When PubMed is selected, "
         "you MUST call pubmed_search with explicit queries; never substitute model memory "
-        "or a generic summary. For Google Scholar use web_search with site:scholar.google.com "
-        "(falling back to a general query only if blocked); for arXiv, Semantic Scholar, "
-        "Crossref, and Europe PMC use web_search/web_fetch restricted to the selected "
-        "domains. Use 3-6 focused queries with at most 10 results each, then stop searching "
+        "or a generic summary. Call literature_search(source=<exact selected key>, query=...) "
+        "for each other selected source, including custom sources. For wos use a fielded "
+        "query such as TS=(lung cancer); for scopus use TITLE-ABS-KEY(lung cancer). "
+        "Use web_fetch for reading returned links only. Cite the exact source and URL "
+        "from each tool result. Never invent evidence or silently substitute another database. "
+        "Report unavailable and empty sources. Use at most 6 focused queries per source (10 results each) "
         "and synthesize; do not exhaust context with repetitive variants. Decompose the "
         "question into multiple searches, inspect returned metadata "
         "and abstracts, and keep only verifiable papers. Put the clean PubMed/source URL "

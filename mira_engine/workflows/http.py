@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -55,6 +56,10 @@ class WorkflowHttpApi:
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_get("/api/workflow/v1/contract", self.contract)
+        app.router.add_get("/api/workflow/v1/literature/sources", self._literature_sources)
+        app.router.add_post("/api/workflow/v1/literature/sources", self._literature_sources)
+        app.router.add_put("/api/workflow/v1/literature/sources/{key}", self._literature_sources)
+        app.router.add_delete("/api/workflow/v1/literature/sources/{key}", self._literature_sources)
         app.router.add_get("/api/workflow/v1/journals", self.journals)
         app.router.add_get("/api/workflow/v1/projects/{project_id}", self.project_snapshot)
         app.router.add_post(
@@ -130,6 +135,25 @@ class WorkflowHttpApi:
                 content_type="application/json",
             )
         return body
+
+    async def _literature_sources(self, request: web.Request) -> web.Response:
+        from .literature import catalog, change_source
+
+        try:
+            if request.method in ("GET", "HEAD"):
+                result = await asyncio.to_thread(catalog)
+            else:
+                body = {} if request.method == "DELETE" else await self._body(request)
+                result = await asyncio.to_thread(
+                    change_source, body, request.match_info.get("key"), delete=request.method == "DELETE",
+                )
+        except (ValueError, TypeError) as exc:
+            # Never send submitted credentials or an exception's raw input back to the UI.
+            code = str(exc) if re.fullmatch(r"[a-z_]+", str(exc)) else "invalid_source"
+            return web.json_response({"error": code}, status=400)
+        except OSError:
+            return web.json_response({"error": "catalog_unavailable"}, status=503)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def contract(self, _request: web.Request) -> web.Response:
         return web.json_response(
@@ -222,6 +246,8 @@ class WorkflowHttpApi:
     async def run_command(self, request: web.Request) -> web.Response:
         try:
             body = await self._body(request)
+            if body.get("command_type") == "record_literature_search":
+                raise WorkflowError("invalid_literature_search", "search evidence is recorded by the Engine", status=403)
             receipt = self._service(request.match_info["project_id"]).command_run(
                 request.match_info["run_id"],
                 command_id=str(body.get("command_id") or ""),

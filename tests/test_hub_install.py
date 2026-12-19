@@ -176,3 +176,19 @@ async def test_hub_search_tool(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result["total"] == 1
     assert [m["slug"] for m in result["matches"]] == ["demo-skill"]
+
+
+@pytest.mark.parametrize("official", [True, False])
+async def test_hub_proxy_is_only_used_for_custom_mirrors(official, monkeypatch):
+    proxy = "http://127.0.0.1:6454"
+    url = hub_mod.HUB_URL if official else HUB
+    real_client = httpx.AsyncClient
+
+    def client(**kwargs):
+        assert kwargs["trust_env"] is (not official)
+        assert kwargs["proxy"] == (None if official else proxy)
+        return real_client()
+
+    monkeypatch.setattr(hub_mod.httpx, "AsyncClient", client)
+    async with hub_mod._hub_client(url, proxy, 30.0):
+        pass
