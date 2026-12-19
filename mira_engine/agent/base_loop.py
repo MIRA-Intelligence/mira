@@ -1008,14 +1008,27 @@ class BaseAgentLoop:
     })
     _PLAN_EVENT_ONLY_TOOLS = frozenset({"set_plan"})
 
-    @staticmethod
-    def _turn_profile(selected: str, msg: InboundMessage, session: Session) -> str:
-        from mira_engine.agent.auto_profile import resolve_turn_profile
+    async def _turn_profile(
+        self, selected: str, msg: InboundMessage, session: Session,
+        sessions_mgr: SessionManager, key: str,
+    ) -> str:
+        from mira_engine.agent.auto_profile import resolve_session_profile
 
-        effective = resolve_turn_profile(
-            selected, msg.content, session, plan=bool(msg.metadata.get("_plan_event")),
-        )
-        if selected == "auto" and msg.channel == "ui":
+        if selected != "auto":
+            return selected
+        if msg.metadata.get("_plan_event") or msg.metadata.get("workflow_run_id"):
+            # Synthetic plan events must never change the conversation's choice.
+            effective = "research"
+        elif msg.metadata.get("agent_profile") == "auto" or "auto_profile" in session.metadata:
+            previous = session.metadata.get("auto_profile")
+            effective = await resolve_session_profile(session, msg.content, self._get_model_runtime(key))
+            if previous != session.metadata.get("auto_profile"):
+                # Persist before task execution so a stopped turn won't classify again.
+                sessions_mgr.save(session)
+        else:
+            # Programmatic callers without a selector do not request a model call.
+            effective = "normal"
+        if msg.channel == "ui":
             msg.metadata["effective_agent_profile"] = effective
             if writer := current_writer.get():
                 writer.effective_profile = effective
@@ -2601,7 +2614,7 @@ class BaseAgentLoop:
         )
         selected = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
         self._scope_turn_tools(meta, profile=selected)
-        profile = self._turn_profile(selected or "auto", msg, session)
+        profile = await self._turn_profile(selected or "auto", msg, session, sessions_mgr, key)
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()

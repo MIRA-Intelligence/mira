@@ -479,7 +479,7 @@ async def test_team_to_custom_switch_keeps_spawn_but_hides_roles(tmp_path, monke
     from mira_engine.profiles import save_custom_profile
 
     monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
-    profile = save_custom_profile(name="Reviewer", content="CHECK_COBALT_FILE")
+    profile = save_custom_profile(name="Reviewer", description="Review files", content="CHECK_COBALT_FILE")
     provider = _ScriptedProvider([LLMResponse(content="ok"), LLMResponse(content="ready")],
                                  default_model="test")
     loop = _make_team_loop(tmp_path, sup=provider, cri=provider, stu=provider)

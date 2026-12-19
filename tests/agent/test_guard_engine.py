@@ -683,7 +683,7 @@ async def test_auto_profile_reaches_live_stream_metadata(tmp_path, monkeypatch):
     from mira_engine.agent.research_loop import ResearchAgentLoop
 
     monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
-    provider = Provider("answer")
+    provider = Provider("research", "answer")
     loop = ResearchAgentLoop(bus=MessageBus(), workspace=tmp_path, provider=provider)
     msg = InboundMessage(
         channel="ui", chat_id="auto", sender_id="user", content="讨论科研课题",

@@ -147,84 +147,11 @@ def test_edited_files_are_kept_and_unedited_user_md_is_dropped(tmp_path, monkeyp
     assert "## USER.md" in edited and "Ada" in edited
 
 
-@pytest.mark.parametrize(("content", "expected"), [
-    ("本机有安装 codex 且已登录，帮我给 Mira 做好 Codex OAuth", "normal"),
-    ("修复启动外部文献调研模块的 bug", "normal"),
-    ("把论文文件夹重命名，打开实验目录", "normal"),
-    ("帮我整理研究文件夹", "normal"),
-    ("Don't run anything. Explain `research proposal`.", "normal"),
-    ("帮我看下这段代码\n```\n设计消融实验\n```", "normal"),
-    ("增加一个 Auto profile，讨论科研课题时切换到科研模式", "normal"),
-    ("我们来讨论一下我的科研课题", "research"),
-    ("我有个课题想和你聊一下", "research"),
-    ("我想做一个关于认知障碍的课题", "research"),
-    ("帮我做个实验，看看学习率对结果的影响", "research"),
-    ("我们想探讨一下冷刺激对神经反应的影响", "research"),
-    ("Help me design a study to investigate memory loss", "research"),
-    ("分析MRI患者队列的疗效和预后", "research"),
-    ("针对图像去噪设计消融实验", "research"),
-    ("做一下文献调研，评估当前证据", "research"),
-    ("How would you design a controlled experiment?", "research"),
-    ("Compare predictors of relapse in our patient cohort.", "research"),
-    ("What is MRI?", "normal"),
-])
-def test_auto_intent_is_local_and_task_specific(content, expected):
-    from mira_engine.agent.auto_profile import resolve_turn_profile
-    from mira_engine.session.manager import Session
-
-    session = Session("ui:test")
-    assert resolve_turn_profile("auto", content, session) == expected
-    assert session.metadata == {"auto_profile": expected}
-
-
-@pytest.mark.parametrize("mode", ["normal", "project"])
-async def test_auto_switches_real_prompts_without_changing_selector_or_execution(tmp_path, monkeypatch, mode):
-    from mira_engine.agent.research_loop import ResearchAgentLoop
-
-    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
-    provider = _ToolCapturingProvider()
-    loop = ResearchAgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path,
-                             model="dummy/scope", channels_config=ChannelsConfig())
-
-    async def turn(text, selected="auto", chat="thread"):
-        result = await loop._process_message(InboundMessage(
-            channel="ui", sender_id="u", chat_id=chat, content=text,
-            metadata={"loop_mode": mode, "agent_profile": selected, "run_mode": "manual"},
-        ))
-        assert result.metadata["agent_profile"] == selected
-        assert result.metadata["run_mode"] == "manual"
-        return result.metadata.get("effective_agent_profile")
-
-    assert await turn("帮我配置 Codex OAuth") == "normal"
-    assert await turn("讨论一下研究假设并设计对照实验") == "research"
-    assert await turn("继续", chat="separate") == "normal"
-    assert await turn("那样本量呢？") == "research"
-    assert await turn("本机 Mira 为什么无法登录？") == "normal"
-    assert await turn("做个文献综述", "normal") is None
-    assert await turn("你好", "research") is None
-    assert await turn("继续") == "normal"
-    assert len(provider.prompts) == 8  # routing introduces no classifier request
-    for i, prompt in enumerate(provider.prompts):
-        research = i in (1, 3, 6)
-        assert ("Scientific Tenacity" in prompt) == research
-        assert ("## Doing tasks" in prompt) != research
-    if mode == "normal":
-        assert loop.sessions.get_or_create("ui:thread").metadata["agent_profile"] == "auto"
-
-
 def test_auto_overlays_and_explicit_profiles_survive_upgrades(tmp_path, monkeypatch):
-    from mira_engine.agent.auto_profile import resolve_turn_profile
     from mira_engine.profiles import resolve_agents_source, save_custom_profile
-    from mira_engine.session.manager import Session
 
     monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
-    session = Session("ui:profile")
-    for selected in ("normal", "research", "engineer", "team", "custom:normal", "custom:auto"):
-        assert resolve_turn_profile(selected, "研究课题", session, plan=True) == selected
-    assert resolve_turn_profile("auto", "continue", session, plan=True) == "research"
-    session.clear()
-    assert resolve_turn_profile("auto", "继续", session) == "normal"
-    custom = save_custom_profile(name="Prior custom", content="Preserve this profile", slug="normal")
+    custom = save_custom_profile(name="Prior custom", description="Review", content="Preserve this profile", slug="normal")
     assert resolve_agents_source(custom["id"]) == ("AGENTS.md", "Preserve this profile")
     assert resolve_agents_source("normal") == resolve_agents_source("auto") == ("AGENTS.md", None)
     prompt = _prompt_with_workspace_files(tmp_path, monkeypatch, {

@@ -2835,6 +2835,10 @@ class UiChannel(BaseChannel):
                         if "agent_profile" in data and not busy_action and not self._active_turns.get(session_id):
                             sess = normal_sessions.get_or_create(f"ui:{session_id}")
                             if sess.metadata.get("agent_profile") != agent_profile:
+                                # Refresh only when changing a selection. The agent can
+                                # have saved its Auto decision via another manager.
+                                normal_sessions.invalidate(sess.key)
+                                sess = normal_sessions.get_or_create(sess.key)
                                 sess.metadata["agent_profile"] = agent_profile
                                 normal_sessions.save(sess)
                         normal_sessions.append_ui_event(
@@ -3302,7 +3306,8 @@ class UiChannel(BaseChannel):
         return rows
 
     def _load_history_entries(
-        self, session_id: str, *, workflow_run_id: str | None = None
+        self, session_id: str, *, workflow_run_id: str | None = None,
+        profile_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         project_dir = self._resolve_project_dir(session_id)
         if project_dir is not None and project_dir.is_dir():
@@ -3318,6 +3323,11 @@ class UiChannel(BaseChannel):
             else f"ui:{session_id}"
         )
         session = manager.get_or_create(session_key)
+        if profile_info is not None and not workflow_run_id:
+            if project_dir is None and isinstance(session.metadata.get("agent_profile"), str):
+                profile_info["agent_profile"] = _normalize_agent_profile(session.metadata["agent_profile"])
+            if isinstance(session.metadata.get("auto_profile"), str):
+                profile_info["auto_profile"] = session.metadata["auto_profile"]
         ui_entries = manager.get_ui_history(session_key)
         for entry in ui_entries:
             meta = entry.get("metadata") or {}
@@ -3803,20 +3813,12 @@ class UiChannel(BaseChannel):
                 return web.json_response({"error": str(exc)}, status=404)
             if run.project_id != session_id:
                 return web.json_response({"error": "Run belongs to another Project"}, status=409)
-        response_payload: dict[str, Any] = {
-            "session_id": session_id,
-            "entries": self._load_history_entries(
-                session_id, workflow_run_id=workflow_run_id
-            ),
-        }
+        response_payload: dict[str, Any] = {"session_id": session_id}
+        response_payload["entries"] = self._load_history_entries(
+            session_id, workflow_run_id=workflow_run_id, profile_info=response_payload,
+        )
         if workflow_run_id:
             response_payload["workflow_run_id"] = workflow_run_id
-        elif self.workspace is not None and self._resolve_project_dir(session_id) is None:
-            session_meta = self._get_session_manager(self.workspace).get_or_create(
-                f"ui:{session_id}"
-            ).metadata
-            if isinstance(session_meta.get("agent_profile"), str):
-                response_payload["agent_profile"] = _normalize_agent_profile(session_meta["agent_profile"])
         return web.json_response(response_payload)
 
     async def _handle_chat_context_preview(self, request: web.Request) -> web.Response:
@@ -4269,18 +4271,22 @@ class UiChannel(BaseChannel):
 
     async def _handle_list_profiles(self, _request: web.Request) -> web.Response:
         from mira_engine.profiles import (
-            AUTO_PROFILE_TARGETS,
+            BUILTIN_PROFILE_DESCRIPTIONS,
             BUILTIN_PROFILES,
             DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
             DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
+            auto_profile_descriptions,
             list_custom_profiles,
         )
 
+        custom = await asyncio.to_thread(list_custom_profiles)
         return web.json_response(
             {
                 "builtin": list(BUILTIN_PROFILES),
-                "auto_profiles": list(AUTO_PROFILE_TARGETS),
-                "custom": await asyncio.to_thread(list_custom_profiles),
+                "auto_profiles": list(auto_profile_descriptions(custom)),
+                "auto_profile_scope": "session",
+                "builtin_descriptions": BUILTIN_PROFILE_DESCRIPTIONS,
+                "custom": custom,
                 "templates": {
                     "zh": DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
                     "en": DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,

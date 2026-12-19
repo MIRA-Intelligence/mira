@@ -1,6 +1,6 @@
 """Built-in and user-defined custom agent profiles backed by ``AGENTS.md`` files.
 
-``auto`` selects a profile per turn and has no instructions of its own.
+``auto`` selects a profile once at session start and has no instructions of its own.
 
 Built-in profiles:
   - ``normal``   -> ``AGENTS.md``
@@ -39,7 +39,21 @@ _BUILTIN_FILES: dict[str, str] = {
 }
 
 BUILTIN_PROFILES = tuple(_BUILTIN_FILES)
-AUTO_PROFILE_TARGETS = ("normal", "research")
+AUTO_PROFILE_TARGETS = ("normal", "research", "engineer")
+BUILTIN_PROFILE_DESCRIPTIONS = {
+    "normal": "General assistance, explanations, writing and everyday tasks. Default for unclear requests.",
+    "research": "Scientific questions, study design, literature review, experimental methods and evidence analysis.",
+    "engineer": "Implement, debug, test or deploy software, configure systems and optimize training or performance.",
+    "team": "Coordinate multiple roles for independent review and collaborative work. Manual selection only.",
+}
+
+
+def auto_profile_descriptions(custom: list[dict[str, Any]]) -> dict[str, str]:
+    """Only this catalog, never custom AGENTS.md contents, goes to the selector."""
+    descriptions = {key: BUILTIN_PROFILE_DESCRIPTIONS[key] for key in AUTO_PROFILE_TARGETS}
+    descriptions.update({p["id"]: p["description"] for p in custom if p["description"]})
+    return descriptions
+
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _MAX_NAME_CHARS = 60
@@ -182,7 +196,8 @@ def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
             pass
 
     name = str(meta.get("name") or slug).strip()[:_MAX_NAME_CHARS] or slug
-    description = str(meta.get("description") or "").strip()[:_MAX_DESC_CHARS]
+    raw_desc = meta.get("description")
+    description = raw_desc.strip()[:_MAX_DESC_CHARS] if isinstance(raw_desc, str) else ""
     created_at = str(meta.get("created_at") or "")
     updated_at = str(meta.get("updated_at") or "")
     return {
@@ -248,7 +263,11 @@ def save_custom_profile(
     if len(clean_content) > _MAX_CONTENT_CHARS:
         raise ValueError(f"AGENTS.md content exceeds {_MAX_CONTENT_CHARS} characters")
 
-    clean_desc = description.strip()[:_MAX_DESC_CHARS]
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("Profile description is required")
+    clean_desc = description.strip()
+    if len(clean_desc) > _MAX_DESC_CHARS:
+        raise ValueError(f"Profile description must be at most {_MAX_DESC_CHARS} characters")
     root = get_profiles_dir(home)
     if root.is_symlink():
         raise ValueError("Profile storage must be a local directory")

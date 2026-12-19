@@ -1468,7 +1468,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             if handled is not None:
                 return handled
 
-        agent_profile = self._turn_profile(selected, msg, session)
+        agent_profile = await self._turn_profile(selected, msg, session, sessions_mgr, key)
         from mira_engine.profiles import resolve_agents_source
 
         agents_filename, agents_override = resolve_agents_source(

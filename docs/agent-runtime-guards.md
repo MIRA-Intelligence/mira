@@ -4,38 +4,32 @@
 
 ## How the default profile works
 
-New chats and projects start with the **Auto** checkbox enabled and
-**Normal** selected. Auto can select Normal or Research. Engineer, Team and
-custom profiles always require a manual choice. Clicking a profile pins it
-and clears the checkbox. Turning Auto off restores the previous manual choice
-when available. The profiles API lists automatic targets in `auto_profiles`
-separately from the concrete `builtin` profiles.
+New conversations start in **Auto**. The first user task triggers one short,
+tool-free request to the conversation model before the agent loads instructions.
+The request contains the first 4,096 characters of the task and a catalog of IDs
+and descriptions. The model must return one listed ID. This extra call can use
+credits. A timeout (10 seconds), provider failure or invalid choice selects
+Normal. The agent stores the decision in the session before starting the task.
 
-A profile controls instructions.
-It does not grant permission, change the selected model, enable automatic
-execution, create a project, or start an experiment.
+* **Normal** covers general requests and loads `AGENTS.md`.
+* **Research** covers study design, literature and evidence analysis.
+* **Engineer** covers implementation, debugging and deployment.
+* Custom profiles with a description are eligible. Their instructions stay out
+  of the selector request. Descriptions are required on save. Older profiles
+  without one remain available for manual use.
+* **Team** requires a manual choice because it activates multiple roles.
 
-* **Normal** loads `AGENTS.md`. Its task, action, tool and response guidance
-  follows the structure of Claude Code's built-in system prompt, adapted to
-  Mira's identity, available tools and workspace rules.
-* **Auto** starts with Normal. Before constructing a prompt the engine checks
-  the current request for research intent, such as study design, a literature
-  review or analysis of an experimental result. It uses local Chinese and
-  English patterns, no additional provider request. A short follow-up can
-  inherit Research from the same conversation. A general request returns
-  to Normal. Detection is heuristic. Select Normal or Research to pin one.
-* A native scientific module or interactive research plan resolves Auto to
-  **Research**. The module records its effective profile on the attempt and
-  supplies the profile once in its own execution contract.
-* Explicit selections, including Engineer, Team and custom profiles, take
-  precedence. An existing saved Research selection stays Research after an
-  upgrade. Unedited template copies follow the current package. Edited
-  instructions and local overlays stay in place.
+Follow-ups, changes of topic, compaction and reloads retain the choice.
+A manual pin takes precedence. Re-enabling Auto restores the session decision,
+or Normal in a conversation that started manually. Existing chats without a
+decision keep Normal in Auto. A new session or `/new` starts fresh. A native
+scientific module or interactive plan uses Research in Auto without changing
+the chat decision. No selection grants permissions or changes execution mode.
 
-The selector remains `auto` in the conversation. The optional UI response
-field `effective_agent_profile` describes the current answer. Only the effective
-mode needs to be remembered for routing follow-ups. The engine does not store a
-separate transcript for classification.
+The profiles API reports `auto_profile_scope`, eligible IDs in `auto_profiles`,
+and `builtin_descriptions`. The selector remains `auto` on the wire. Responses
+include `effective_agent_profile`, and history includes the saved `auto_profile`.
+The selector prompt and response are not added to conversation history.
 
 ## What happens during a turn
 
