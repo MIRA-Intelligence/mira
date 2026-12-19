@@ -72,16 +72,11 @@ def device_info() -> dict[str, str]:
     }
 
 
-def http_client(
-    proxy: str | None = None, transport: httpx.AsyncBaseTransport | None = None,
-) -> httpx.AsyncClient:
-    """An httpx client for the account service, through the provider proxy if one is set."""
-    kwargs: dict[str, Any] = {"timeout": _TIMEOUT, "follow_redirects": False, "trust_env": True}
-    if transport is not None:
-        kwargs["transport"] = transport
-    elif proxy:
-        kwargs["proxy"] = proxy
-    return httpx.AsyncClient(**kwargs)
+def http_client(*, transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    """Connect directly to Mira Account, independent of model, web and environment proxies."""
+    return httpx.AsyncClient(
+        timeout=_TIMEOUT, follow_redirects=False, trust_env=False, transport=transport,
+    )
 
 
 def _json(response: httpx.Response) -> dict[str, Any]:
@@ -93,11 +88,11 @@ def _json(response: httpx.Response) -> dict[str, Any]:
 
 
 async def start(
-    account_base: str, *, proxy: str | None = None, transport: httpx.AsyncBaseTransport | None = None,
+    account_base: str, *, transport: httpx.AsyncBaseTransport | None = None,
 ) -> DeviceCode:
     """Ask the account service for a device code and the user code to approve."""
     try:
-        async with http_client(proxy, transport) as client:
+        async with http_client(transport=transport) as client:
             response = await client.post(f"{account_base}/api/device/code", json=device_info())
     except httpx.HTTPError as exc:
         raise DeviceFlowError(f"cannot reach the Mira account service: {exc}") from exc
@@ -119,12 +114,11 @@ async def poll(
     account_base: str,
     device_code: str,
     *,
-    proxy: str | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> PollResult:
     """Ask once whether the user approved the device."""
     try:
-        async with http_client(proxy, transport) as client:
+        async with http_client(transport=transport) as client:
             response = await client.post(f"{account_base}/api/device/token", json={"device_code": device_code})
     except httpx.HTTPError as exc:
         raise DeviceFlowError(f"cannot reach the Mira account service: {exc}") from exc
@@ -144,18 +138,17 @@ async def poll(
 def login(
     account_base: str,
     *,
-    proxy: str | None = None,
     print_fn: Callable[[str], None] = print,
     open_browser: bool = True,
 ) -> PollResult:
     """Run the whole flow in a terminal: show the code, open the browser, poll until done."""
-    return asyncio.run(_login(account_base, proxy=proxy, print_fn=print_fn, open_browser=open_browser))
+    return asyncio.run(_login(account_base, print_fn=print_fn, open_browser=open_browser))
 
 
 async def _login(
-    account_base: str, *, proxy: str | None, print_fn: Callable[[str], None], open_browser: bool,
+    account_base: str, *, print_fn: Callable[[str], None], open_browser: bool,
 ) -> PollResult:
-    code = await start(account_base, proxy=proxy)
+    code = await start(account_base)
     print_fn(f"Open: {code.verification_uri}")
     print_fn(f"Code: {code.user_code}")
     if open_browser:
@@ -167,7 +160,7 @@ async def _login(
     deadline = time.monotonic() + code.expires_in
     while time.monotonic() < deadline:
         await asyncio.sleep(interval)
-        result = await poll(account_base, code.device_code, proxy=proxy)
+        result = await poll(account_base, code.device_code)
         if result.status == SLOW_DOWN:
             interval += 5
         elif result.status != PENDING:
