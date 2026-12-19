@@ -75,6 +75,7 @@ from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
 from mira_engine.command.router import CommandContext, CommandRouter
+from mira_engine.modules.literature_search import LiteratureSearchTool
 from mira_engine.modules.tools import (
     InitiationResearchResultTool,
     PubMedSearchTool,
@@ -760,6 +761,7 @@ class BaseAgentLoop:
         self.tools.register(HubSearchTool(proxy=self.web_proxy))
         self.tools.register(HubInstallTool(workspace=self.workspace, proxy=self.web_proxy))
         self.tools.register(PubMedSearchTool(proxy=self.web_proxy))
+        self.tools.register(LiteratureSearchTool(self.tools, proxy=self.web_proxy))
         self._knowledge_scope = KnowledgeScope() if self.knowledge_config.enabled else None
         if self._knowledge_scope is not None:
             self.tools.register(KnowledgeSearchTool(self._knowledge_scope))
@@ -999,6 +1001,7 @@ class BaseAgentLoop:
     _MODULE_RUN_ONLY_TOOLS = frozenset({
         "request_workflow_interaction",
         "record_initiation_research_result",
+        "literature_search",
         "publish_workflow_artifact",
         "record_workflow_experiment",
         "complete_workflow_run",

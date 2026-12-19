@@ -68,6 +68,11 @@ mira-ui checks this response and its packaged `compatibility.json` before enabli
 ## Resource endpoints
 
 ```text
+GET    /api/workflow/v1/literature/sources
+POST   /api/workflow/v1/literature/sources
+PUT    /api/workflow/v1/literature/sources/{key}
+DELETE /api/workflow/v1/literature/sources/{key}
+
 GET    /api/workflow/v1/projects/{project_id}
 POST   /api/workflow/v1/projects/{project_id}/commands
 
@@ -89,6 +94,36 @@ POST   /api/workflow/v1/projects/{project_id}/legacy-conversion
 ```
 
 All nested IDs are validated against the resolved Project. A valid Run or Artifact ID from another Project returns `404`, not metadata about the other Project.
+
+### Literature sources
+
+Settings and the Initiation dialog share the current Engine's catalog. GET returns
+custom `sources` and compatible connected MCP `tools`. A successful mutation also
+returns the `changed` key. DELETE keeps historical Run records. POST and PUT take
+a unique `label`, an immutable `kind`, and the fields below.
+
+| Kind | Configuration | Search behavior |
+| --- | --- | --- |
+| `web` | `domain`, e.g. `ieeexplore.ieee.org` | Use the configured web search provider and retain links under this domain. The Engine does not sign into the website. |
+| `wos` | `api_key` | Search [Web of Science Starter](https://developer.clarivate.com/apis/wos-starter) for matching records. |
+| `scopus` | `api_key` | Use [Scopus Search](https://dev.elsevier.com/documentation/SCOPUSSearchAPI.wadl) within the key's access rights. |
+| `mcp` | `tool` from GET | Call the registered tool with a single string query, subject to its access policy. Results must contain URLs or DOIs to support citations. |
+
+Omitting the key on PUT retains the existing credential. The Engine stores credentials
+in its private directory in `literature-sources.json` using filesystem permissions.
+Catalog responses and Run snapshots omit credentials. Projects on the same Engine
+can use configured sources and share the provider's quota.
+
+Pass selected keys in `module_data.literature_review` when creating an Initiation Run.
+For example, use `{"enabled":true,"sources":["pubmed","arxiv"]}` and append any
+custom keys returned by the catalog. The Engine snapshots public source metadata.
+Changing a destination or deleting a source prevents further searches through that
+selection on existing Runs. Replacing a key alone preserves the selection.
+
+The Engine appends search outcomes to `module_data.research_searches`. It checks
+references against the URLs returned by successful searches from each selected
+source. A failed source does not invalidate evidence from another. Results merge
+duplicate DOIs while retaining the separate search records.
 
 ### Project snapshot
 

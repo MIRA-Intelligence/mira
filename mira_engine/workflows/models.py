@@ -77,6 +77,7 @@ class LiteratureSearchRecord(WorkflowModel):
     status: Literal["completed", "unavailable", "failed"]
     result_count: int = Field(default=0, ge=0)
     evidence_urls: list[str] = Field(default_factory=list, max_length=100)
+    evidence_dois: dict[str, str] = Field(default_factory=dict, max_length=100)
     detail: str | None = Field(default=None, max_length=4000)
     searched_at: str = Field(default_factory=utc_now)
 
