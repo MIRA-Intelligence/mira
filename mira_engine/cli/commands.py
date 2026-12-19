@@ -3149,7 +3149,6 @@ def _login_mira_ai(open_browser: bool = True) -> None:
     from mira_engine.account import client as account_client
     from mira_engine.account import device_flow, store
     from mira_engine.config.loader import load_config
-    from mira_engine.providers.factory import resolve_provider_proxy
 
     config = load_config()
     if (reason := store.disabled_reason(config)) is not None:
@@ -3158,8 +3157,7 @@ def _login_mira_ai(open_browser: bool = True) -> None:
     base = store.account_base(config)
     console.print("[cyan]Signing in to your Mira account...[/cyan]\n")
     try:
-        result = device_flow.login(base, proxy=resolve_provider_proxy(config),
-                                   print_fn=lambda s: console.print(s), open_browser=open_browser)
+        result = device_flow.login(base, print_fn=lambda s: console.print(s), open_browser=open_browser)
     except device_flow.DeviceFlowError as exc:
         console.print(f"[red]Sign-in failed: {exc}[/red]")
         raise typer.Exit(1)

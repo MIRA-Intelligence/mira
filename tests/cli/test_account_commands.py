@@ -18,6 +18,7 @@ def test_login_saves_the_token(monkeypatch) -> None:
     def fake_login(base: str, **kwargs) -> device_flow.PollResult:
         calls.append(base)
         assert kwargs["open_browser"] is False
+        assert "proxy" not in kwargs
         return device_flow.PollResult(device_flow.AUTHORIZED, access_token="mk_cli", account=ME)
 
     monkeypatch.setattr(device_flow, "login", fake_login)

@@ -71,18 +71,16 @@ class AccountClient:
         account_base: str,
         token: str,
         *,
-        proxy: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self._base = account_base.rstrip("/")
         self._token = token
-        self._proxy = proxy
         self._transport = transport
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}
         try:
-            async with http_client(self._proxy, self._transport) as client:
+            async with http_client(transport=self._transport) as client:
                 response = await client.request(method, f"{self._base}{path}", headers=headers, **kwargs)
         except httpx.HTTPError as exc:
             raise AccountApiError(0, "unreachable", f"cannot reach the Mira account service: {exc}") from exc
@@ -120,10 +118,7 @@ class AccountClient:
 def client_for(
     config: "Config", token: str, *, transport: httpx.AsyncBaseTransport | None = None,
 ) -> AccountClient:
-    from mira_engine.providers.factory import resolve_provider_proxy
-
-    return AccountClient(store.account_base(config), token, proxy=resolve_provider_proxy(config),
-                         transport=transport)
+    return AccountClient(store.account_base(config), token, transport=transport)
 
 
 # ── cached Me ─────────────────────────────────────────────────────────

@@ -186,7 +186,7 @@ class MiraAIProvider(OpenAICompatProvider):
         token = store.load_token()
         name = wire_model(model or self.default_model)
         if token and (token.account or {}).get("paratera_direct"):
-            account = account_client.AccountClient(self.account_base, token.access_token, proxy=self.proxy)
+            account = account_client.AccountClient(self.account_base, token.access_token)
             try:
                 info = await account.paratera_credential(name)
             except account_client.AccountApiError as exc:
