@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
         python-version: ["3.11"]
     runs-on: ${{ matrix.os }}
 
@@ -307,8 +307,12 @@ jobs:
                   if path.is_file():
                       zf.write(path, path.relative_to(src.parent).as_posix())
           PY
-          elif [ "${{ matrix.os }}" = "macos-latest" ]; then
-            ARCH="$(uname -m)"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            ARCH=arm64
+            if [ "${{ matrix.os }}" = "macos-15-intel" ]; then ARCH=x86_64; fi
+            test "$(uname -m)" = "$ARCH"
+            lipo dist/mira-engine -verify_arch "$ARCH"
+            lipo bundled/uv -verify_arch "$ARCH"
             cp dist/mira-engine release-artifacts/mira-engine-macos-${ARCH}
           else
             cp dist/mira-engine release-artifacts/mira-engine-linux-x86_64

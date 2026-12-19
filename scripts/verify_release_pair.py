@@ -16,6 +16,11 @@ def version_from_tag(tag: str) -> str:
     return tag[1:]
 
 
+def requires_intel_mac(version: str) -> bool:
+    # Older releases only shipped Apple Silicon builds.
+    return tuple(map(int, version.partition("rc")[0].split("."))) >= (0, 6, 1)
+
+
 def validate_pair(agent: dict, ui: dict, compatibility: dict, agent_tag: str, ui_tag: str) -> dict:
     agent_version, ui_version = version_from_tag(agent_tag), version_from_tag(ui_tag)
     for release, tag in ((agent, agent_tag), (ui, ui_tag)):
@@ -33,6 +38,8 @@ def validate_pair(agent: dict, ui: dict, compatibility: dict, agent_tag: str, ui
     engine_assets = {a["name"] for a in agent.get("assets", []) if a.get("size", 0) > 0}
     desktop_assets = {a["name"] for a in ui.get("assets", []) if a.get("size", 0) > 0}
     required_engine = {"SHA256SUMS.txt", "mira-engine-linux-x86_64", "mira-engine-windows-x86_64.zip"}
+    if requires_intel_mac(agent_version):
+        required_engine.update({"mira-engine-macos-arm64", "mira-engine-macos-x86_64"})
     if not required_engine <= engine_assets or not any(n.startswith("mira-engine-macos-") for n in engine_assets):
         raise ValueError("missing engine executable/checksum assets")
     if not any(n.startswith(f"mira_engine-{agent_version}-") and n.endswith(".whl") for n in engine_assets):
@@ -43,6 +50,10 @@ def validate_pair(agent: dict, ui: dict, compatibility: dict, agent_tag: str, ui
     # One installer per platform: the macOS .dmg and the zipped Windows setup.
     for kind in ("standalone", "bundle"):
         prefix = f"MIRA-{kind}-{desktop_version}-"
+        if requires_intel_mac(ui_version):
+            for arch in ("arm64", "x64"):
+                if f"{prefix}mac-{arch}.dmg" not in desktop_assets:
+                    raise ValueError(f"missing {kind} mac {arch} installer")
         for platform, suffix in (("mac", ".dmg"), ("win", "-setup.zip")):
             if not any(n.startswith(prefix + platform + "-") and n.endswith(suffix) for n in desktop_assets):
                 raise ValueError(f"missing {kind} {platform} {suffix} installer")
