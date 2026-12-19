@@ -41,18 +41,78 @@ def _inline_refs(schema: dict[str, Any]) -> dict[str, Any]:
     return resolve(schema)
 
 
-class PubMedSearchTool(Tool):
-    """Search PubMed directly and persist a non-hallucinable search audit."""
-
-    _EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+class AuditedSearchTool(Tool):
     _MAX_SEARCHES_PER_RUN = 6
-    _MAX_ABSTRACT_CHARS = 2000
 
     def __init__(self, *, proxy: str | None = None) -> None:
         self.proxy = proxy
         self._context: ContextVar[tuple[str, Path, str | None] | None] = ContextVar(
-            f"pubmed_search_context_{id(self)}", default=None
+            f"literature_context_{id(self)}", default=None
         )
+
+    def set_project_context(self, project_id: str, project_dir: str) -> None:
+        current = self._context.get()
+        self._context.set((project_id, Path(project_dir), current[2] if current else None))
+
+    def clear_project_context(self) -> None:
+        self._context.set(None)
+
+    def set_workflow_run_context(self, run_id: str | None) -> None:
+        current = self._context.get()
+        if current:
+            self._context.set((current[0], current[1], run_id))
+
+    def _record_search(
+        self,
+        *,
+        source: str = "pubmed",
+        query: str,
+        status: str,
+        articles: list[dict[str, Any]],
+        detail: str | None = None,
+    ) -> None:
+        context = self._context.get()
+        if context is None or not context[2]:
+            return
+        project_id, project_dir, run_id = context
+        service = WorkflowService(JsonWorkflowRepository(project_dir, project_id))
+        run = service.repository.load_run(run_id)
+        if run.module_type != "initiation" or run.status not in {"running", "completed"}:
+            return
+        service.command_run(
+            run_id,
+            command_id=f"executor-literature-search:{new_id()}",
+            command_type="record_literature_search",
+            expected_revision=run.revision,
+            payload={
+                "search": {
+                    "source": source,
+                    "query": query,
+                    "status": status,
+                    "result_count": len(articles),
+                    "evidence_urls": [article["url"] for article in articles],
+                    "evidence_dois": {a["url"]: a["doi"] for a in articles if a.get("doi")},
+                    "detail": detail,
+                }
+            },
+        )
+
+    def _run_search_count(self, source: str = "pubmed") -> int:
+        context = self._context.get()
+        if context is None or not context[2]:
+            return 0
+        project_id, project_dir, run_id = context
+        service = WorkflowService(JsonWorkflowRepository(project_dir, project_id))
+        run = service.repository.load_run(run_id)
+        searches = run.module_data.get("research_searches")
+        return sum(item.get("source") == source for item in searches or [])
+
+
+class PubMedSearchTool(AuditedSearchTool):
+    """Search PubMed directly and persist a non-hallucinable search audit."""
+
+    _EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+    _MAX_ABSTRACT_CHARS = 2000
 
     @property
     def name(self) -> str:
@@ -89,18 +149,6 @@ class PubMedSearchTool(Tool):
     def outbound_request(self, params: dict[str, Any]) -> OutboundRequest:
         return OutboundRequest(tool=self.name, kind="network", target=url_host(self._EUTILS),
                                summary=str(params.get("query", "")))
-
-    def set_project_context(self, project_id: str, project_dir: str) -> None:
-        current = self._context.get()
-        self._context.set((project_id, Path(project_dir), current[2] if current else None))
-
-    def clear_project_context(self) -> None:
-        self._context.set(None)
-
-    def set_workflow_run_context(self, run_id: str | None) -> None:
-        current = self._context.get()
-        if current:
-            self._context.set((current[0], current[1], run_id))
 
     @staticmethod
     def _text(node: ElementTree.Element | None) -> str:
@@ -156,54 +204,18 @@ class PubMedSearchTool(Tool):
             )
         return articles
 
-    def _record_search(
-        self,
-        *,
-        query: str,
-        status: str,
-        articles: list[dict[str, Any]],
-        detail: str | None = None,
-    ) -> None:
-        context = self._context.get()
-        if context is None or not context[2]:
-            return
-        project_id, project_dir, run_id = context
-        service = WorkflowService(JsonWorkflowRepository(project_dir, project_id))
-        run = service.repository.load_run(run_id)
-        if run.module_type != "initiation" or run.status not in {"running", "completed"}:
-            return
-        service.command_run(
-            run_id,
-            command_id=f"executor-literature-search:{new_id()}",
-            command_type="record_literature_search",
-            expected_revision=run.revision,
-            payload={
-                "search": {
-                    "source": "pubmed",
-                    "query": query,
-                    "status": status,
-                    "result_count": len(articles),
-                    "evidence_urls": [article["url"] for article in articles],
-                    "detail": detail,
-                }
-            },
-        )
-
-    def _run_search_count(self) -> int:
-        context = self._context.get()
-        if context is None or not context[2]:
-            return 0
-        project_id, project_dir, run_id = context
-        service = WorkflowService(JsonWorkflowRepository(project_dir, project_id))
-        run = service.repository.load_run(run_id)
-        searches = run.module_data.get("research_searches")
-        return len(searches) if isinstance(searches, list) else 0
-
     async def execute(self, *, query: str, count: int = 10) -> str:
         query = query.strip()
         count = min(max(int(count), 1), 10)
         if not query:
             return "Error: PubMed query must not be empty"
+        context = self._context.get()
+        if context and context[2]:
+            project_id, project_dir, run_id = context
+            run = JsonWorkflowRepository(project_dir, project_id).load_run(run_id)
+            review = run.module_data.get("literature_review")
+            if review is not None and (not review.get("enabled") or "pubmed" not in review.get("sources", [])):
+                return "Error: PubMed was not selected for this run"
         if self._run_search_count() >= self._MAX_SEARCHES_PER_RUN:
             return (
                 "Error: PubMed search budget reached (6 queries). Synthesize the "
