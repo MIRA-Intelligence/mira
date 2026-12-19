@@ -1,5 +1,6 @@
 """Quick Chat working directories and the projects/ layout."""
 
+import asyncio
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,14 @@ from types import SimpleNamespace
 import pytest
 
 from mira_engine.agent.base_loop import BaseAgentLoop
+from mira_engine.agent.tools.filesystem import (
+    EditFileTool,
+    ListDirTool,
+    ReadFileTool,
+    WriteFileTool,
+)
 from mira_engine.agent.tools.registry import ToolRegistry
+from mira_engine.agent.tools.search import GlobTool, GrepTool
 from mira_engine.agent.tools.shell import ExecTool
 from mira_engine.chats import chat_workdir, ensure_chat_workdir
 from mira_engine.projects import ProjectRegistry
@@ -122,3 +130,51 @@ def test_quick_chat_turn_points_exec_at_the_chat_folder_and_the_next_turn_resets
 
     BaseAgentLoop._set_tool_context(loop, "cli", "direct")
     assert exec_tool._default_cwd() == str(tmp_path)
+
+
+async def test_quick_chat_relative_files_follow_exec_and_keep_workspace_permissions(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    chat = ensure_chat_workdir(workspace, "chat-1")
+    shared = workspace / "note.txt"
+    shared.write_text("shared")
+    tools = ToolRegistry()
+    for cls in (ReadFileTool, WriteFileTool, EditFileTool, ListDirTool, GlobTool, GrepTool):
+        tools.register(cls(workspace=workspace, allowed_dir=workspace))
+    loop = SimpleNamespace(tools=tools, restrict_to_workspace=True)
+    BaseAgentLoop._set_tool_context(loop, "ui", "chat-1", chat_dir=chat)
+
+    await tools.execute("write_file", {"path": "note.txt", "content": "local"})
+    assert shared.read_text() == "shared"
+    assert (chat / "note.txt").read_text() == "local"
+    assert "local" in await tools.execute("read_file", {"path": "note.txt"})
+    await tools.execute("edit_file", {"path": "note.txt", "old_text": "local", "new_text": "revised"})
+    assert (chat / "note.txt").read_text() == "revised"
+    listing = await tools.execute("list_dir", {"path": "."})
+    assert "note.txt" in listing and "chats" not in listing
+    matches = await tools.execute("glob", {"pattern": "*.txt"})
+    assert "note.txt" in matches and "chats/" not in matches
+    assert "note.txt" in await tools.execute("grep", {"pattern": "revised"})
+    assert "shared" in await tools.execute("read_file", {"path": str(shared)})
+    assert "shared" in await tools.execute("read_file", {"path": "../../note.txt"})
+    blocked = await tools.execute("write_file", {"path": "../../../outside.txt", "content": "blocked"})
+    assert "outside allowed" in blocked
+    assert not (tmp_path / "outside.txt").exists()
+
+    BaseAgentLoop._set_tool_context(loop, "cli", "direct")
+    assert "shared" in await tools.execute("read_file", {"path": "note.txt"})
+
+
+async def test_parallel_quick_chats_keep_separate_relative_files(tmp_path: Path) -> None:
+    tools = ToolRegistry()
+    tools.register(WriteFileTool(workspace=tmp_path))
+    loop = SimpleNamespace(tools=tools, restrict_to_workspace=False)
+
+    async def save(chat_id: str) -> None:
+        folder = ensure_chat_workdir(tmp_path, chat_id)
+        BaseAgentLoop._set_tool_context(loop, "ui", chat_id, chat_dir=folder)
+        await asyncio.sleep(0)
+        await tools.execute("write_file", {"path": "result.txt", "content": chat_id})
+        assert (folder / "result.txt").read_text() == chat_id
+
+    await asyncio.gather(save("chat-one"), save("chat-two"))
+    assert not (tmp_path / "result.txt").exists()
