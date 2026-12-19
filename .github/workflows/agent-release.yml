@@ -35,11 +35,33 @@ jobs:
         shell: bash
         run: git fetch --force --tags
 
+      # On Intel, cryptography may build from source. Linking it dynamically
+      # collides with Python's different libssl.3.dylib in the frozen app.
+      - name: Use static OpenSSL for Intel macOS
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          openssl_dir="$(brew --prefix openssl@3)"
+          test -f "$openssl_dir/lib/libssl.a"
+          test -f "$openssl_dir/lib/libcrypto.a"
+          echo "OPENSSL_DIR=$openssl_dir" >> "$GITHUB_ENV"
+          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
+
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e .
           pip install pytest pytest-asyncio pytest-cov aiohttp ruff build pyinstaller
+
+      - name: Verify Intel cryptography linkage
+        if: matrix.os == 'macos-15-intel'
+        run: |
+          binding="$(python -c 'from cryptography.hazmat.bindings import _rust; print(_rust.__file__)')"
+          libs="$(otool -L "$binding")"
+          echo "$libs"
+          if grep -Eq '/lib(ssl|crypto)[.].*dylib' <<< "$libs"; then
+            echo "::error::cryptography must not depend on a second dynamic OpenSSL"
+            exit 1
+          fi
 
       - name: Run tests
         run: python -m pytest tests -q
