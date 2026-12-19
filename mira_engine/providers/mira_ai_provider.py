@@ -64,27 +64,26 @@ class MiraAIProvider(OpenAICompatProvider):
         self,
         default_model: str = "mira_ai/deepseek-v3.2",
         api_base: str | None = None,
-        proxy: str | None = None,
+        *,
         disabled_reason: str | None = None,
         account_base: str = DEFAULT_ACCOUNT_BASE,
     ):
         self.account_base = store.pinned_base(account_base, DEFAULT_ACCOUNT_BASE, setting="account.accountBase")
-        self.proxy = proxy or None
         self._disabled_reason = disabled_reason
         self._token: str | None = None
         self._families: dict[str, str | None] = {}
         self._families_source: tuple[int, int] | None = None  # model cache (mtime_ns, size)
         self._family_fetched_at = 0.0
         self._family_specs: dict[str, ProviderSpec] = {}
-        client_kwargs: dict[str, Any] = {"event_hooks": {"response": [_record_gateway_headers]}}
-        if self.proxy:
-            client_kwargs["proxy"] = self.proxy
         super().__init__(
             api_key="no-key",
             api_base=api_base or DEFAULT_GATEWAY_BASE,
             default_model=default_model,
             spec=find_by_name(PROVIDER),
-            http_client=DefaultAsyncHttpxClient(**client_kwargs),
+            # The SDK uses this client for model discovery, chat and streaming.
+            http_client=DefaultAsyncHttpxClient(
+                trust_env=False, event_hooks={"response": [_record_gateway_headers]},
+            ),
         )
 
     # ── per-call state ───────────────────────────────────────────────
@@ -208,7 +207,7 @@ class MiraAIProvider(OpenAICompatProvider):
                 # Avoid placing a user's key in a process-wide provider environment variable.
                 if spec:
                     spec = replace(spec, env_key="", strip_model_prefix=False)
-                async with DefaultAsyncHttpxClient(proxy=self.proxy, follow_redirects=False) as http:
+                async with DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False) as http:
                     direct = OpenAICompatProvider(api_key=info["api_key"], api_base=base, default_model=info["model"],
                                                   spec=spec, http_client=http)
                     yield direct, info["model"], min(max_tokens, info["max_output_tokens"])

@@ -77,7 +77,8 @@ class FakeCloud:
 def cloud(monkeypatch) -> FakeCloud:
     fake = FakeCloud()
 
-    async def fake_get_json(url: str, headers: dict[str, str], proxy: str | None = None):
+    async def fake_get_json(url: str, headers: dict[str, str], proxy=None, *, trust_env=True):
+        assert proxy is None and not trust_env
         assert url == "https://api.mira-intelligence.com/v1/models"
         assert headers["Authorization"] == "Bearer mk_new"
         return MODELS
@@ -159,9 +160,9 @@ async def test_login_keeps_the_device_code_on_the_engine(api) -> None:
 
 
 @pytest.mark.parametrize("provider_proxy", ["http://127.0.0.1:6454", None])
-async def test_account_connects_directly_without_changing_inference_proxy(monkeypatch, provider_proxy):
+async def test_account_and_mira_inference_bypass_proxies(monkeypatch, provider_proxy):
     """Use real loopback requests: MockTransport alone bypasses HTTPX's proxy selection."""
-    from mira_engine.providers.factory import make_provider
+    from mira_engine.providers.factory import make_provider, resolve_provider_proxy
 
     web_proxy = "http://127.0.0.1:6543"
     _write_config({
@@ -184,6 +185,18 @@ async def test_account_connects_directly_without_changing_inference_proxy(monkey
         if request.path == "/api/device/token":
             return web.json_response({"error": "authorization_pending"}, status=400)
         assert request.headers["Authorization"] == "Bearer test-token"
+        if request.path == "/v1/models":
+            return web.json_response(MODELS)
+        if request.path == "/v1/chat/completions":
+            body = await request.json()
+            assert body["model"] == "example"
+            if body.get("stream"):
+                return web.Response(content_type="text/event-stream", text=(
+                    'data: {"choices":[{"index":0,"delta":{"content":"streamed"},"finish_reason":"stop"}]}\n\n'
+                    'data: [DONE]\n\n'
+                ))
+            return web.json_response({"choices": [{"index": 0, "finish_reason": "stop",
+                                                   "message": {"role": "assistant", "content": "reply"}}]})
         return web.json_response(ME)
 
     upstream = web.Application()
@@ -202,10 +215,25 @@ async def test_account_connects_directly_without_changing_inference_proxy(monkey
         await account.usage()
         await account.redeem("test-code")
         await account.paratera_credential("example")
+        monkeypatch.setattr(store, "gateway_base", lambda _: base + "/v1")
+        store.save_token("test-token", account_base=base, account=ME)
+        catalog = await model_fetch.fetch_provider_models(config, "mira_ai")
+        assert any(model.id == "deepseek-v3.2" for model in catalog.models)
+        provider = make_provider(config)
+        messages = [{"role": "user", "content": "ping"}]
+        try:
+            assert (await provider.chat(messages)).content == "reply"
+            assert (await provider.chat_stream(messages)).content == "streamed"
+        finally:
+            await provider._client.close()
         await account.revoke()
     assert seen == ["/api/device/code", "/api/device/token", "/api/me", "/api/me/usage",
-                    "/api/me/redeem", "/api/device/paratera-credential", "/api/device/revoke"]
-    assert make_provider(config).proxy == (provider_proxy or web_proxy)
+                    "/api/me/redeem", "/api/device/paratera-credential", "/v1/models", "/v1/models",
+                    "/v1/chat/completions", "/v1/chat/completions", "/api/device/revoke"]
+    assert resolve_provider_proxy(config) == (provider_proxy or web_proxy)
+    assert make_provider(config, "github-copilot/gpt-4.1", provider_override="github_copilot").proxy == (
+        provider_proxy or web_proxy
+    )
 
 
 async def test_slow_down_and_denied(api) -> None:
