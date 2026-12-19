@@ -47,6 +47,30 @@ def test_each_platform_installer_is_required(dropped):
         validate_pair(engine, ui, compat, "v0.3.5rc1", "v0.4.5rc1")
 
 
+@pytest.mark.parametrize("missing", [
+    None, "mira-engine-macos-x86_64", "mira-engine-macos-arm64",
+    "MIRA-bundle-0.6.1-mac-x64.dmg", "MIRA-standalone-0.6.1-mac-x64.dmg",
+    "MIRA-bundle-0.6.1-mac-arm64.dmg", "MIRA-standalone-0.6.1-mac-arm64.dmg",
+])
+def test_release_requires_both_mac_architectures(missing):
+    engine, ui, compat = pair()
+    compat.update(agent="0.6.1", min_agent_for_ui="0.6.1", ui="0.6.1")
+    engine["assets"].append({"name": "mira-engine-macos-x86_64", "size": 100})
+    for kind in ("bundle", "standalone"):
+        ui["assets"].append({"name": f"MIRA-{kind}-0.6.1-mac-x64.dmg", "size": 100})
+    for release in (engine, ui):
+        release.update(tag_name="v0.6.1", prerelease=False)
+        for asset in release["assets"]:
+            asset["name"] = asset["name"].replace("0.3.5rc1", "0.6.1").replace("0.4.5-rc.1", "0.6.1")
+            if asset["name"] == missing:
+                asset["size"] = 0
+    if missing is None:
+        assert validate_pair(engine, ui, compat, "v0.6.1", "v0.6.1")["ok"]
+    else:
+        with pytest.raises(ValueError, match="installer|assets"):
+            validate_pair(engine, ui, compat, "v0.6.1", "v0.6.1")
+
+
 def test_tag_input_is_not_shell_code():
     with pytest.raises(ValueError):
         version_from_tag("v0.3.5rc1; echo bad")
