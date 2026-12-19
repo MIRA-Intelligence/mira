@@ -1008,6 +1008,32 @@ class BaseAgentLoop:
     })
     _PLAN_EVENT_ONLY_TOOLS = frozenset({"set_plan"})
 
+    async def _turn_profile(
+        self, selected: str, msg: InboundMessage, session: Session,
+        sessions_mgr: SessionManager, key: str,
+    ) -> str:
+        from mira_engine.agent.auto_profile import resolve_session_profile
+
+        if selected != "auto":
+            return selected
+        if msg.metadata.get("_plan_event") or msg.metadata.get("workflow_run_id"):
+            # Synthetic plan events must never change the conversation's choice.
+            effective = "research"
+        elif msg.metadata.get("agent_profile") == "auto" or "auto_profile" in session.metadata:
+            previous = session.metadata.get("auto_profile")
+            effective = await resolve_session_profile(session, msg.content, self._get_model_runtime(key))
+            if previous != session.metadata.get("auto_profile"):
+                # Persist before task execution so a stopped turn won't classify again.
+                sessions_mgr.save(session)
+        else:
+            # Programmatic callers without a selector do not request a model call.
+            effective = "normal"
+        if msg.channel == "ui":
+            msg.metadata["effective_agent_profile"] = effective
+            if writer := current_writer.get():
+                writer.effective_profile = effective
+        return effective
+
     def _scope_turn_tools(self, meta: dict[str, Any], *, profile: str | None = None) -> None:
         """Hide tools this turn cannot use; a ModuleRun scopes its own tools."""
         if meta.get("workflow_run_id"):
@@ -1441,6 +1467,8 @@ class BaseAgentLoop:
             if writer:
                 writer.step, writer.tool = iteration + 1, None
                 writer.accepting = iteration + 1 < self.max_iterations
+                if writer.instructions:
+                    guards.progress.reset_exploration()
                 writer.inject(messages)
             if turn_stop_guard is not None:
                 stop_message = await turn_stop_guard()
@@ -2239,6 +2267,13 @@ class BaseAgentLoop:
             pending_prefix = ""
             fallback_detected = False
 
+            def _stream_metadata() -> dict[str, Any]:
+                frame = dict(stream_meta)
+                writer = current_writer.get()
+                if writer and writer.effective_profile:
+                    frame["effective_agent_profile"] = writer.effective_profile
+                return frame
+
             async def _on_stream(delta: str) -> None:
                 nonlocal streamed_any, inspect_fallback_prefix, pending_prefix, fallback_detected
                 if not delta:
@@ -2261,7 +2296,7 @@ class BaseAgentLoop:
                     pending_prefix = ""
                     inspect_fallback_prefix = False
                 streamed_any = True
-                meta = dict(stream_meta)
+                meta = _stream_metadata()
                 meta["_stream_delta"] = True
                 await self.bus.publish_outbound(
                     OutboundMessage(
@@ -2282,7 +2317,7 @@ class BaseAgentLoop:
                     pending_prefix = ""
                     fallback_detected = False
                     inspect_fallback_prefix = bool(stream_meta.get("selected_skill_ids"))
-                    meta = dict(stream_meta)
+                    meta = _stream_metadata()
                     meta["_stream_reset"] = True
                     await self.bus.publish_outbound(
                         OutboundMessage(
@@ -2295,7 +2330,7 @@ class BaseAgentLoop:
                     return
                 if pending_prefix and not fallback_detected:
                     streamed_any = True
-                    meta = dict(stream_meta)
+                    meta = _stream_metadata()
                     meta["_stream_delta"] = True
                     await self.bus.publish_outbound(OutboundMessage(
                         channel=msg.channel,
@@ -2304,7 +2339,7 @@ class BaseAgentLoop:
                         metadata=meta,
                     ))
                     pending_prefix = ""
-                meta = dict(stream_meta)
+                meta = _stream_metadata()
                 meta["_stream_end"] = True
                 await self.bus.publish_outbound(
                     OutboundMessage(
@@ -2577,8 +2612,9 @@ class BaseAgentLoop:
             else None,
             chat_dir=chat_dir,
         )
-        profile = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
-        self._scope_turn_tools(meta, profile=profile)
+        selected = meta.get("agent_profile") or getattr(self, "_session_agent_profiles", {}).get(key)
+        self._scope_turn_tools(meta, profile=selected)
+        profile = await self._turn_profile(selected or "auto", msg, session, sessions_mgr, key)
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()
@@ -2668,7 +2704,7 @@ class BaseAgentLoop:
         # contract. Direct teammates must not inherit the Supervisor persona.
         from mira_engine.profiles import resolve_agents_source
 
-        agents_filename, agents_override = "AGENTS.md", None
+        agents_filename, agents_override = None, None
         if not is_module_run and profile and team_speaker not in {"student", "critic"}:
             agents_filename, agents_override = resolve_agents_source(profile)
         initial_messages = ctx.build_messages(
@@ -2803,8 +2839,8 @@ class BaseAgentLoop:
                 if item not in merged:
                     merged.append(item)
             session.metadata["_recent_skills"] = merged[-10:]
-            if profile and (is_team_chat or meta.get("loop_mode") == "normal"):
-                session.metadata["agent_profile"] = profile
+            if selected and (is_team_chat or meta.get("loop_mode") == "normal"):
+                session.metadata["agent_profile"] = selected
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
 
         self._save_turn(

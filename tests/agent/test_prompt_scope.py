@@ -62,11 +62,13 @@ class _ToolCapturingProvider(LLMProvider):
     def __init__(self) -> None:
         super().__init__()
         self.tool_names: list[set[str]] = []
+        self.prompts: list[str] = []
 
     def get_default_model(self) -> str:
         return "dummy/scope"
 
     async def chat(self, **kwargs):
+        self.prompts.append(kwargs["messages"][0]["content"])
         self.tool_names.append({t["function"]["name"] for t in kwargs.get("tools") or []})
         return LLMResponse(content="Done")
 
@@ -143,3 +145,17 @@ def test_edited_files_are_kept_and_unedited_user_md_is_dropped(tmp_path, monkeyp
         "USER.md": _builtin("USER.md").replace("MIRA User", "Ada"),
     })
     assert "## USER.md" in edited and "Ada" in edited
+
+
+def test_auto_overlays_and_explicit_profiles_survive_upgrades(tmp_path, monkeypatch):
+    from mira_engine.profiles import resolve_agents_source, save_custom_profile
+
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
+    custom = save_custom_profile(name="Prior custom", description="Review", content="Preserve this profile", slug="normal")
+    assert resolve_agents_source(custom["id"]) == ("AGENTS.md", "Preserve this profile")
+    assert resolve_agents_source("normal") == resolve_agents_source("auto") == ("AGENTS.md", None)
+    prompt = _prompt_with_workspace_files(tmp_path, monkeypatch, {
+        "AGENTS.md": "Edited normal instructions", "AGENTS.local.md": "Local notes",
+    })
+    assert "Edited normal instructions" in prompt and "Local notes" in prompt
+    assert "## Doing tasks" not in prompt

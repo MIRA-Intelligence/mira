@@ -1,6 +1,9 @@
 """Built-in and user-defined custom agent profiles backed by ``AGENTS.md`` files.
 
+``auto`` selects a profile once at session start and has no instructions of its own.
+
 Built-in profiles:
+  - ``normal``   -> ``AGENTS.md``
   - ``engineer`` -> ``AGENTS_EG.md``
   - ``research`` -> ``AGENTS_RS.md``
   - ``team``     -> ``AGENTS_TM.md`` (multi-role presentation in Chat and Project)
@@ -24,14 +27,33 @@ from typing import Any
 
 from mira_engine.config.paths import get_home_dir
 
-BUILTIN_PROFILES: tuple[str, ...] = ("engineer", "research", "team")
+# Keep existing custom:auto and custom:normal profiles accessible after upgrade.
+_RESERVED_SLUGS = frozenset({"engineer", "research", "team"})
 CUSTOM_PROFILE_PREFIX = "custom:"
 
 _BUILTIN_FILES: dict[str, str] = {
+    "normal": "AGENTS.md",
     "engineer": "AGENTS_EG.md",
     "research": "AGENTS_RS.md",
     "team": "AGENTS_TM.md",
 }
+
+BUILTIN_PROFILES = tuple(_BUILTIN_FILES)
+AUTO_PROFILE_TARGETS = ("normal", "research", "engineer")
+BUILTIN_PROFILE_DESCRIPTIONS = {
+    "normal": "General assistance, explanations, writing and everyday tasks. Default for unclear requests.",
+    "research": "Scientific questions, study design, literature review, experimental methods and evidence analysis.",
+    "engineer": "Implement, debug, test or deploy software, configure systems and optimize training or performance.",
+    "team": "Coordinate multiple roles for independent review and collaborative work. Manual selection only.",
+}
+
+
+def auto_profile_descriptions(custom: list[dict[str, Any]]) -> dict[str, str]:
+    """Only this catalog, never custom AGENTS.md contents, goes to the selector."""
+    descriptions = {key: BUILTIN_PROFILE_DESCRIPTIONS[key] for key in AUTO_PROFILE_TARGETS}
+    descriptions.update({p["id"]: p["description"] for p in custom if p["description"]})
+    return descriptions
+
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _MAX_NAME_CHARS = 60
@@ -82,7 +104,7 @@ def is_custom_profile_id(value: object) -> bool:
     if not raw.startswith(CUSTOM_PROFILE_PREFIX):
         return False
     slug = raw[len(CUSTOM_PROFILE_PREFIX):]
-    return bool(_SLUG_RE.match(slug)) and slug not in _BUILTIN_FILES
+    return bool(_SLUG_RE.match(slug)) and slug not in _RESERVED_SLUGS
 
 
 def custom_profile_slug(value: object) -> str | None:
@@ -96,22 +118,20 @@ def is_valid_agent_profile(value: object) -> bool:
     if not isinstance(value, str):
         return False
     normalized = value.strip().lower()
-    return normalized in _BUILTIN_FILES or is_custom_profile_id(normalized)
+    return normalized == "auto" or normalized in _BUILTIN_FILES or is_custom_profile_id(normalized)
 
 
-def normalize_agent_profile_id(value: object, *, default: str = "research") -> str:
-    """Normalize a built-in or ``custom:<slug>`` agent profile identifier."""
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in _BUILTIN_FILES or is_custom_profile_id(normalized):
-            return normalized
+def normalize_agent_profile_id(value: object, *, default: str = "auto") -> str:
+    """Accept concrete profiles and the existing auto selector on the wire."""
+    if isinstance(value, str) and is_valid_agent_profile(value):
+        return value.strip().lower()
     return default
 
 
 def slugify_profile_name(name: str, *, fallback_prefix: str = "profile") -> str:
     """Derive a safe filesystem slug from a display name (supports non-ASCII names)."""
     ascii_part = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-    if ascii_part and ascii_part not in _BUILTIN_FILES and _SLUG_RE.match(ascii_part[:48]):
+    if ascii_part and ascii_part not in _RESERVED_SLUGS and _SLUG_RE.match(ascii_part[:48]):
         return ascii_part[:48].rstrip("-_")
     return f"{fallback_prefix}-{secrets.token_hex(3)}"
 
@@ -124,7 +144,7 @@ def validate_custom_slug(raw: str) -> str:
         raise ValueError(
             "Profile slug must start with a letter/digit and contain only lowercase letters, digits, '-' or '_' (max 48 chars)"
         )
-    if slug in _BUILTIN_FILES:
+    if slug in _RESERVED_SLUGS:
         raise ValueError(f"Profile slug '{slug}' is reserved for a built-in profile")
     return slug
 
@@ -158,7 +178,7 @@ def _profile_content(directory: Path) -> str | None:
 
 def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
     slug = profile_dir.name
-    if not _SLUG_RE.match(slug) or slug in _BUILTIN_FILES:
+    if not _SLUG_RE.match(slug) or slug in _RESERVED_SLUGS:
         return None
     agents_file = profile_dir / "AGENTS.md"
     content = _profile_content(profile_dir)
@@ -176,7 +196,8 @@ def _load_profile_dir(profile_dir: Path) -> dict[str, Any] | None:
             pass
 
     name = str(meta.get("name") or slug).strip()[:_MAX_NAME_CHARS] or slug
-    description = str(meta.get("description") or "").strip()[:_MAX_DESC_CHARS]
+    raw_desc = meta.get("description")
+    description = raw_desc.strip()[:_MAX_DESC_CHARS] if isinstance(raw_desc, str) else ""
     created_at = str(meta.get("created_at") or "")
     updated_at = str(meta.get("updated_at") or "")
     return {
@@ -242,7 +263,11 @@ def save_custom_profile(
     if len(clean_content) > _MAX_CONTENT_CHARS:
         raise ValueError(f"AGENTS.md content exceeds {_MAX_CONTENT_CHARS} characters")
 
-    clean_desc = description.strip()[:_MAX_DESC_CHARS]
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("Profile description is required")
+    clean_desc = description.strip()
+    if len(clean_desc) > _MAX_DESC_CHARS:
+        raise ValueError(f"Profile description must be at most {_MAX_DESC_CHARS} characters")
     root = get_profiles_dir(home)
     if root.is_symlink():
         raise ValueError("Profile storage must be a local directory")
@@ -312,6 +337,8 @@ def resolve_agents_source(
     if not isinstance(profile, str) or not profile.strip():
         return default_filename, None
     normalized = profile.strip().lower()
+    if normalized == "auto":
+        normalized = "normal"
     if normalized in _BUILTIN_FILES:
         return _BUILTIN_FILES[normalized], None
     if is_custom_profile_id(normalized):

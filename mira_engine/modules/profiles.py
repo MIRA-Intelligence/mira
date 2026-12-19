@@ -19,7 +19,9 @@ _LEGACY_SECTION_PREFIXES = (
 
 
 def normalize_agent_profile(value: object) -> AgentProfile:
-    return normalize_agent_profile_id(value, default="research")
+    # Entering a scientific module is itself an explicit research request.
+    selected = normalize_agent_profile_id(value, default="research")
+    return "research" if selected == "auto" else selected
 
 
 def _without_legacy_sections(markdown: str) -> str:
@@ -52,7 +54,7 @@ def _wrap_profile_policy(profile: str, raw_markdown: str) -> str:
     )
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def _builtin_profile_instructions(profile: str) -> str:
     templates_dir = Path(__file__).resolve().parents[1] / "templates"
     filename, _ = resolve_agents_source(profile)

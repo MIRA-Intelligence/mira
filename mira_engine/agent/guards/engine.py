@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from mira_engine.agent.guard_context import ReadContext
+from mira_engine.agent.guards.exploration import is_exploration
 from mira_engine.agent.guards.progress import ProgressTracker, fingerprint
 from mira_engine.agent.harness.guards import GlobalAntiDriftGuard
 from mira_engine.agent.tools.filesystem import ReadFileText
@@ -168,6 +169,27 @@ class BudgetManager:
         return None
 
 
+_EXPLORATION_GUIDANCE = {
+    "diagnose_failure": (
+        "Three attempts returned the same error. Identify the failed prerequisite before retrying. "
+        "Choose a different approach or report the specific blocker."
+    ),
+    "review_exploration": (
+        "Review the evidence already gathered. If it answers the request, finish now. "
+        "Otherwise take the smallest useful next action within scope."
+    ),
+    "focus_exploration": (
+        "Before another lookup, identify the specific missing fact and how it changes the next action. "
+        "Give a short progress update if needed. Avoid broad searches or unrelated changes."
+    ),
+    "stalled_exploration": (
+        "Recent lookups keep returning the same evidence. Further lookups are paused for this step. "
+        "Use existing results, answer the user or explain the precise blocker. Do not make a change "
+        "merely to show progress."
+    ),
+}
+
+
 class GuardEngine:
     """Govern both drivers without replacing their authorization or cancellation policies."""
 
@@ -190,6 +212,7 @@ class GuardEngine:
             structured=delivery is not None,
         )
         self.progress = ProgressTracker()
+        self._pause_lookups_at = -1
         self.reads = ReadContext()
         self._last_read_id: str | None = None
         self.policies = policies if policies is not None else (ExactRepeatGuard(),)
@@ -223,6 +246,11 @@ class GuardEngine:
         self.budget.limit = limit
         if reminder := self.budget.reminder():
             self._record(reminder)
+        if not (self.budget.last or self.budget.submitting):
+            if reason := self.progress.exploration_checkpoint():
+                if reason == "stalled_exploration":
+                    self._pause_lookups_at = step
+                self._record(GuardDecision(Action.WARN, reason, _EXPLORATION_GUIDANCE[reason]))
         if self._last_read_id and not any(
             m.get("tool_call_id") == self._last_read_id
             and isinstance(m.get("content"), ReadFileText)
@@ -286,6 +314,7 @@ class GuardEngine:
             self._reset_repeat()
             self._reset_timeouts()
             self.progress.transition(stage)
+            self._pause_lookups_at = -1
 
     def _reset_timeouts(self) -> None:
         self._exec_timeouts = 0
@@ -366,6 +395,11 @@ class GuardEngine:
                         Action.BLOCK, "exec_timeout_pause",
                         "Foreground exec paused after consecutive timeouts. Inspect logs or partial output first.",
                     )
+                elif self.budget.step == self._pause_lookups_at and is_exploration(name, call.arguments):
+                    decision = GuardDecision(
+                        Action.BLOCK, "exploration_pause",
+                        "Lookup paused for this step after repeated evidence. Use the existing results.",
+                    )
                 elif reason := await self._anti_drift(name, call.arguments):
                     decision = GuardDecision(Action.BLOCK, "anti_drift", reason)
                 elif reason := repeated_external_lookup_error(name, call.arguments, self.lookups):
@@ -385,7 +419,10 @@ class GuardEngine:
         name = call.name
         self._last_read_id = call.id if isinstance(result, ReadFileText) else None
         key, output = fingerprint((name, call.arguments)), fingerprint(result)
-        if signal := self.progress.observe(name, key, output, status):
+        inspection = is_exploration(name, call.arguments)
+        if status == "ok" and not inspection:
+            self._pause_lookups_at = -1
+        if signal := self.progress.observe(name, key, output, status, inspection=inspection):
             self._record(GuardDecision(Action.SHADOW, signal))
         if status == "blocked":
             return
