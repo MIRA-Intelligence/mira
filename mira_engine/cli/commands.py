@@ -1448,9 +1448,12 @@ def gateway(
     gateway_port = config.gateway.port
 
     _refuse_exposed_remote_engine(gateway_host)
+    from mira_engine.cli import desktop_session
+    config.gateway.port = gateway_port = desktop_session.reserve(gateway_host, gateway_port)
     engine_lease = _acquire_engine_lease_or_exit(gateway_host, gateway_port)
-    _free_gateway_port_or_exit(gateway_host, gateway_port)
-    _gateway_failsafe_check(gateway_host, gateway_port, verbose)
+    if not desktop_session.active():
+        _free_gateway_port_or_exit(gateway_host, gateway_port)
+        _gateway_failsafe_check(gateway_host, gateway_port, verbose)
 
     console.print(f"{__logo__} Starting mira gateway on {gateway_host}:{gateway_port}...")
     _sync_workspace_templates_or_exit(config.workspace_path)
@@ -1722,14 +1725,21 @@ def gateway(
         if diagnostics is not None:
             diagnostics.install_asyncio_handler(loop)
         stop_requested = shutdown.bind(loop)
+        desktop_session.supervise(shutdown, agent, channels)
         emit_event("gateway.starting", host=gateway_host, port=gateway_port)
         main: asyncio.Future | None = None
         stop_wait = asyncio.create_task(stop_requested.wait())
         try:
-            await mesh_runtime.start()
-            await cron.start()
-            await heartbeat.start()
-            main = asyncio.gather(agent.run(), channels.start_all())
+            async def start_services():
+                await mesh_runtime.start()
+                await cron.start()
+                await heartbeat.start()
+
+            if desktop_session.active():
+                main = asyncio.gather(agent.run(), channels.start_all(), start_services())
+            else:
+                await start_services()
+                main = asyncio.gather(agent.run(), channels.start_all())
             done, _ = await asyncio.wait({main, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
             if main in done:
                 main.result()
