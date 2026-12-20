@@ -40,7 +40,7 @@ class ProfileProvider(LLMProvider):
 @pytest.mark.parametrize("mode", ["normal", "project"])
 async def test_routes_once_across_topics_manual_pins_and_restart(tmp_path, monkeypatch, mode):
     monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
-    provider = ProfileProvider("engineer", "research")
+    provider = ProfileProvider(json.dumps({"profile": "engineer", "goal": "修到测试全部通过"}), "research")
 
     def start():
         return ResearchAgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path)
@@ -56,7 +56,7 @@ async def test_routes_once_across_topics_manual_pins_and_restart(tmp_path, monke
         assert result.metadata["run_mode"] == "manual"
         return result.metadata.get("effective_agent_profile")
 
-    assert await turn("修复文献调研模块的按钮") == "engineer"
+    assert await turn("把文献调研模块跑通，修到测试全部通过") == "engineer"
     assert await turn("设计随机对照实验") == "engineer"
     assert await turn("继续", chat="other") == "research"
     assert await turn("你好", "normal") is None
@@ -69,7 +69,7 @@ async def test_routes_once_across_topics_manual_pins_and_restart(tmp_path, monke
         assert ("## AGENTS_EG.md" in prompt) == (i in (0, 1, 4, 6))
         assert ("Scientific Tenacity" in prompt) == (i in (2, 5))
         assert ("## Doing tasks" in prompt) == (i == 3)
-    assert [c["request"] for c in provider.selectors] == ["修复文献调研模块的按钮", "继续"]
+    assert [c["request"] for c in provider.selectors] == ["把文献调研模块跑通，修到测试全部通过", "继续"]
     assert SessionManager(tmp_path).get_or_create("ui:thread").metadata["auto_profile"] == "engineer"
 
 
@@ -128,22 +128,37 @@ async def test_cancellation_propagates_and_legacy_history_is_not_reclassified(tm
         await resolve_session_profile(Session("ui:cancel"), "request", runtime)
 
 
-@pytest.mark.parametrize(("prompt", "expected"), [
-    ("你知道codex的安装方法么？", "normal"),
-    ("怎样安装 Node.js？", "normal"),
-    ("请问，如何安装 Docker？", "normal"),
-    ("修改文档中 Codex 的安装方法", "engineer"),
-    ("How do I install Codex?", "normal"),
-    ("帮我在 Mac 上安装 Codex，并验证安装结果。", "engineer"),
-    ("Codex 安装失败，帮我查看日志", "engineer"),
-    ("修复文献调研模块的按钮", "engineer"),
-    ("如何安装 Codex？请直接在我电脑上操作", "engineer"),
+@pytest.mark.parametrize("prompt", [
+    "你知道codex的安装方法么？",
+    "帮我在 Mac 上安装 Codex，并验证安装结果。",
+    "Codex 安装失败，帮我查看日志",
+    "把按钮宽度改小一点",
+    "运行一下测试",
+    "Write a script to rename these files",
 ])
-async def test_install_advice_does_not_pin_engineer(tmp_path, monkeypatch, prompt, expected):
+async def test_ordinary_task_cannot_be_pinned_by_a_bare_engineer_label(tmp_path, monkeypatch, prompt):
     monkeypatch.setenv("MIRA_HOME", str(tmp_path))
     provider = ProfileProvider("engineer")
     runtime = RoutedProviderManager(provider, provider.get_default_model())
-    session = Session("ui:install")
-    assert await resolve_session_profile(session, prompt, runtime) == expected
-    assert await resolve_session_profile(session, "继续", runtime) == expected
+    session = Session("ui:ordinary")
+    assert await resolve_session_profile(session, prompt, runtime) == "normal"
+    assert await resolve_session_profile(session, "继续", runtime) == "normal"
+    assert len(provider.selectors) == 1
+
+
+@pytest.mark.parametrize(("request_text", "goal", "expected"), [
+    ("把项目在这台 Mac 上跑通", "在这台 Mac 上跑通", "engineer"),
+    ("Cut p95 latency below 100ms and measure it", "p95 latency below 100ms", "engineer"),
+    ("运行一次测试", "修到测试通过", "normal"),
+    ("帮我安装 Codex", "", "normal"),
+    ("帮我安装 Codex", True, "normal"),
+    ("a" * 4096 + "unseen", "unseen", "normal"),
+])
+async def test_only_accepts_engineering_goal_grounded_in_visible_request(tmp_path, monkeypatch, request_text, goal, expected):
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path))
+    provider = ProfileProvider(json.dumps({"profile": "engineer", "goal": goal}))
+    runtime = RoutedProviderManager(provider, provider.get_default_model())
+    session = Session("ui:goal")
+    assert await resolve_session_profile(session, request_text, runtime) == expected
+    assert session.metadata == {"auto_profile": expected}
     assert len(provider.selectors) == 1

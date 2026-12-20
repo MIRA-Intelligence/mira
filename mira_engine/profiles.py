@@ -42,13 +42,13 @@ BUILTIN_PROFILES = tuple(_BUILTIN_FILES)
 AUTO_PROFILE_TARGETS = ("normal", "research", "engineer")
 BUILTIN_PROFILE_DESCRIPTIONS = {
     "normal": (
-        "General help, writing, explanations and how-to questions, including software installation instructions, "
-        "command examples and usage advice. Default for unclear requests."
+        "Default for general conversation and everyday tasks. Answer questions, explain methods, install software, "
+        "change settings, edit files, write small scripts and perform routine checks or fixes."
     ),
     "research": "Scientific questions, study design, literature review, experimental methods and evidence analysis.",
     "engineer": (
-        "Hands-on engineering work requested by the user: implement or review code, diagnose a concrete failure, "
-        "run tests, install, configure, deploy or optimize a system. Exclude general questions about how to do it."
+        "Own a clear, verifiable engineering outcome. Implement, test and iterate until it works, such as "
+        "bringing a failing project to a green build or meeting a performance target."
     ),
     "team": "Coordinate multiple roles for independent review and collaborative work. Manual selection only.",
 }

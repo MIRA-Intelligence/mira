@@ -7,16 +7,18 @@
 New conversations start in **Auto**. The first user task triggers one short,
 tool-free request to the conversation model before the agent loads instructions.
 The request contains the first 4,096 characters of the task and a catalog of IDs
-and descriptions. The model must return one listed ID. This extra call can use
+and descriptions. The model chooses a listed profile. This extra call can use
 credits. A timeout (10 seconds), provider failure or invalid choice selects
 Normal. The agent stores the decision in the session before starting the task.
 
 * **Normal** covers general requests and loads `AGENTS.md`.
 * **Research** covers study design, literature and evidence analysis.
-* **Engineer** covers hands-on implementation, debugging and deployment.
-  Questions about using or installing software normally stay in **Normal**.
-  A single installation-guide question can only downgrade an automatic Engineer
-  selection. An explicit manual choice or a custom profile still takes precedence.
+* **Engineer** is for a delegated engineering goal with an observable end state
+  that calls for implementation, verification and iteration. Routine actions
+  such as installing software or running a test stay in **Normal**. Auto accepts
+  Engineer only if the same selection response quotes the requested outcome
+  from the first message. The engine discards the quote after checking it.
+  A manual Engineer choice requires no classification.
 * Custom profiles with a description are eligible. Their instructions stay out
   of the selector request. Descriptions are required on save. Older profiles
   without one remain available for manual use.
