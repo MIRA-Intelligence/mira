@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 import sys
 from pathlib import Path
 
@@ -67,7 +68,9 @@ _exe_kwargs = {
     "entitlements_file": None,
 }
 
-if sys.platform == "win32":
+# Opt in only for the desktop payload. Standalone Mac downloads remain one file.
+mac_bundle = sys.platform == "darwin" and os.environ.get("MIRA_MACOS_ONEDIR") == "1"
+if sys.platform == "win32" or mac_bundle:
     exe = EXE(
         pyz,
         a.scripts,
