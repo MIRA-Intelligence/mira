@@ -2634,7 +2634,8 @@ class UiChannel(BaseChannel):
                     busy_action = data.get("busy_action")
                     target_turn_id = data.get("target_turn_id")
                     if busy_action is not None and (
-                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue")
+                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue", "interrupt")
+                        or (busy_action == "interrupt" and (not target_turn_id or workflow_run_id))
                         or (target_turn_id is not None and not isinstance(target_turn_id, str))
                     ):
                         await ws.send_json({"type": "error", "content": "invalid busy action or target"})

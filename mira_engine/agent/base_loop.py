@@ -1858,7 +1858,7 @@ class BaseAgentLoop:
             control = (msg.metadata or {}).get("_control")
             if control and await self._handle_control(msg, control):
                 continue
-            if msg.content.strip().lower() == "/stop" and (msg.metadata or {}).get("busy_action") not in ("ask", "steer"):
+            if msg.content.strip().lower() == "/stop" and (msg.metadata or {}).get("busy_action") not in ("ask", "steer", "interrupt"):
                 await self._handle_stop(msg)
             elif (msg.metadata or {}).get("busy_action"):
                 self._schedule_dispatch(msg)
@@ -2012,17 +2012,25 @@ class BaseAgentLoop:
                     msg, "stop", owner, "Request cancelled." if cancelled else "That request is no longer active.",
                 )
                 return cancelled
-            owner.accepting = False
-            guard.drained.clear()
-            try:
-                counts = await self._cancel_session_work(
-                    scoped_key, chat_id=msg.chat_id, target_task=task, turn_id=target,
-                )
-                return await self._stop_ack(msg, *counts)
-            finally:
-                guard.drained.set()
+            if not guard.drained.is_set():
+                await self._side_reply(msg, "stop", owner, "任务正在停止。 / Already stopping.")
+                return 0
+            counts = await self._stop_writer(guard, scoped_key, owner, task)
+            return await self._stop_ack(msg, *counts)
         counts = await self._cancel_session_work(scoped_key, chat_id=msg.chat_id)
         return await self._stop_ack(msg, *counts)
+
+    async def _stop_writer(
+        self, guard: SessionGuard, key: str, owner: Writer, task: asyncio.Task,
+    ) -> tuple[int, int, int]:
+        owner.accepting = False
+        guard.drained.clear()
+        try:
+            return await self._cancel_session_work(
+                key, chat_id=owner.chat_id, target_task=task, turn_id=owner.turn_id,
+            )
+        finally:
+            guard.drained.set()
 
     async def _stop_ack(
         self, msg: InboundMessage, cancelled: int, sub_cancelled: int, background_cancelled: int,
@@ -2119,12 +2127,30 @@ class BaseAgentLoop:
         try:
             action = guard.action(msg)
             owner = guard.owner
-            if action not in ("write", "queue"):
+            interrupt = None
+            if action == "interrupt":
+                target = meta.get("target_turn_id")
+                if (
+                    not owner or owner.chat_id != msg.chat_id or owner.turn_id != target
+                    or not guard.drained.is_set() or not (previous := guard.tasks.get(target))
+                    or previous.cancelling() or not msg.content.strip()
+                ):
+                    await self._side_reply(
+                        msg, action, owner,
+                        "目标任务已结束或正在停止，未发送新消息。 / The target turn is no longer active.",
+                    )
+                    return
+
+                async def stop_previous() -> None:
+                    await self._stop_writer(guard, key, owner, previous)
+
+                interrupt = stop_previous
+            elif action not in ("write", "queue"):
                 await self._handle_side_message(msg, key, action, owner)
                 return
             if action == "queue" and owner:
                 await self._side_reply(msg, "queue", owner, "已排队，当前任务结束后执行。 / Queued after the current task.")
-            async with guard.write(msg, turn_id) as writer:
+            async with guard.write(msg, turn_id, interrupt=interrupt) as writer:
                 if action == "queue" and self.sessions.get_or_create(msg.session_key).metadata.get("_active_harness"):
                     # A checkpoint is not a handoff to an unrelated job.
                     await self._side_reply(
@@ -2144,7 +2170,7 @@ class BaseAgentLoop:
             channel=msg.channel, chat_id=msg.chat_id, content=text,
             metadata={
                 "_side_reply": True, "busy_action": action, "turn_id": meta.get("turn_id"),
-                "parent_turn_id": owner.turn_id if owner else meta.get("target_turn_id"),
+                "parent_turn_id": meta.get("target_turn_id") or (owner.turn_id if owner else None),
                 **{k: meta[k] for k in ("project_id", "workflow_run_id") if k in meta},
                 **({"sensitivity": outbound.SENSITIVE} if (
                     (owner and owner.sensitive) or meta.get("sensitivity") == outbound.SENSITIVE
@@ -2807,6 +2833,9 @@ class BaseAgentLoop:
                 audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
             )
         harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
+        # A replacement must not resume the stopped skill on this or later turns.
+        if meta.get("busy_action") == "interrupt" and session.metadata:
+            session.metadata.pop("_active_harness", None)
         workflow = WorkflowTurn(harness_workspace, session.metadata or {})
         if not workflow.active and selected_skills:
             skills = {s["name"]: s for s in ctx.skills.list_skills(filter_unavailable=False)}

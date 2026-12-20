@@ -104,25 +104,31 @@ question cannot load a skill, claim a worker's receipt or complete the
 workflow. Different chats and workers of the same coordinator still run
 concurrently. This is not a cross-process or filesystem lock.
 
-Quick Chat messages have a fresh `turn_id` and, while busy, a `busy_action`:
+Quick Chat gives each message a fresh `turn_id`. While a task is running,
+the composer sends one of three `busy_action` values. Selecting a mode has
+no effect until the user sends, and the selection resets after each send.
 
-* `ask` (also the default for plain text from older clients): make one
-  tool-free model request with the question and a bounded snapshot of the
-  current stage, tool and child statuses. No transcript, raw provider errors
-  or tool results are sent. Only the UI transcript gets the side exchange.
-* `steer`: deliver text once as user input to the current coordinator at
-  its next step. An active `wait_subagents` yields running statuses without
-  killing workers. Already-running commands are not rolled back. The request
-  does not reset the step budget or bypass any gate.
-* `queue`: start a normal writer after prior writers finish, in arrival order.
-  Attachments and explicitly selected skills use this path. A paused workflow
-  checkpoint is not handed to an unrelated queued task: the user is asked to
-  open a new chat instead. The queue is in memory, not a durable scheduler.
+* **Steer (调整)** is the default. `steer` delivers text once to the current
+  coordinator at its next step. An active `wait_subagents` yields running
+  statuses while workers continue. The same turn retains its step budget
+  and completion checks.
+* **Queue (排队)** uses `queue` to start a new turn after earlier work finishes.
+  Commands, attachments and explicitly selected skills use this path. A paused
+  workflow checkpoint blocks unrelated queued work. The queue lives in memory.
+* **Interrupt (打断)** sends `interrupt` with the active `target_turn_id`.
+  The engine reserves the next slot, stops that turn and drains its child
+  jobs. The new question then starts a fresh turn in the same chat, ahead
+  of previously queued work. Completed file changes remain in place.
 
-`target_turn_id` binds an ask or correction to a writer. Stale side requests
-never become writes. Replies and acknowledgements have `_side_reply: true`
-and `parent_turn_id`, not writer lifecycle events. An explicit Quick Chat
-stop frame targets its `turn_id`; a late stop cannot cancel the next writer.
+Older clients can use `ask` for a tool-free question about a bounded snapshot
+of stage, tool and child statuses. Plain text from clients without an explicit
+action still defaults to `ask` while busy. Only the UI transcript gets this
+side exchange.
+
+`target_turn_id` binds a request to the intended writer. Stale requests
+cannot affect a successor. Side replies use `_side_reply: true` and
+`parent_turn_id`. A successful interrupt emits the old turn's finish and
+the new turn's start. The separate Stop button only stops its target.
 The session-wide `/stop` command still includes queued work.
 
 Codex disconnects before the first response use the provider's standard
