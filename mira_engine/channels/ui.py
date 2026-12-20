@@ -1885,6 +1885,7 @@ class UiChannel(BaseChannel):
             isinstance(workflow_run_id, str)
             and isinstance(workflow_project_id, str)
             and not metadata.get("_audit_only")
+            and not metadata.get("_activity_phase")
         ):
             if (
                 metadata.get("_activity_ping")

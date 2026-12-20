@@ -72,6 +72,7 @@ from mira_engine.agent.tools.spawn import SpawnTool
 from mira_engine.agent.tools.vault import VaultTool, search_progress
 from mira_engine.agent.tools.wait_subagents import WaitSubagentsTool, compact_wait_for_history
 from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
+from mira_engine.bus.activity import Phase, live_activity, report_activity
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
 from mira_engine.command.router import CommandContext, CommandRouter
@@ -1021,6 +1022,8 @@ class BaseAgentLoop:
             effective = "research"
         elif msg.metadata.get("agent_profile") == "auto" or "auto_profile" in session.metadata:
             previous = session.metadata.get("auto_profile")
+            if previous is None and not session.messages and msg.content.strip():
+                await report_activity("selecting")
             effective = await resolve_session_profile(session, msg.content, self._get_model_runtime(key))
             if previous != session.metadata.get("auto_profile"):
                 # Persist before task execution so a stopped turn won't classify again.
@@ -1450,6 +1453,9 @@ class BaseAgentLoop:
                 out = stripper.feed(delta)
                 if out and on_stream and not defer_stream:
                     await on_stream(out)
+                elif delta:
+                    # Count withheld fragments, never forward their text.
+                    await report_activity("receiving")
 
             async def _stream_reset() -> None:
                 # A provider retry/fallback restarts generation; drop
@@ -1500,6 +1506,7 @@ class BaseAgentLoop:
                 if directive:
                     request_messages = [*request_messages, {"role": "user", "content": directive}]
             request_messages = guards.request(request_messages, step=iteration, limit=self.max_iterations)
+            await report_activity("model")
             if not use_routed_runtime:
                 if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
@@ -1653,6 +1660,7 @@ class BaseAgentLoop:
                     tool_started = time.monotonic()
                     if writer:
                         writer.tool = tool_call.name
+                    await report_activity("tool")
                     emit_event("tool.started", tool=tool_call.name)
                     if audit_hook:
                         skill_event = self._build_skill_invoked_event(
@@ -2193,22 +2201,37 @@ class BaseAgentLoop:
             if lifecycle:
                 await self._publish_turn_event(msg, turn_id, "started")
 
-            async def show_wait(snapshot: dict[str, Any] | None) -> None:
+            async def live_frame(details: dict[str, Any]) -> None:
                 # Activity pings are live-only: neither chat history nor LLM context.
                 await self.bus.publish_outbound(OutboundMessage(
                     channel=msg.channel, chat_id=msg.chat_id, content="Mira is working...",
                     metadata={
                         **{k: metadata[k] for k in ("project_id", "workflow_run_id") if k in metadata},
                         "turn_id": turn_id, "_progress": True, "_activity_ping": True,
-                        "_subagent_wait": snapshot,
+                        **details,
                     },
                 ))
+
+            async def show_wait(snapshot: dict[str, Any] | None) -> None:
+                await live_frame({"_subagent_wait": snapshot})
+
+            async def show_phase(phase: Phase, fragments: int) -> None:
+                details: dict[str, Any] = {"_activity_phase": phase, "_activity_step": writer.step}
+                if fragments:
+                    details["_activity_fragments"] = fragments
+                if phase == "tool" and writer.tool in {
+                    "exec", "read_file", "write_file", "edit_file", "list_dir", "web_search",
+                    "web_fetch", "vault", "spawn", "consult", "wait_subagents", "bg",
+                }:
+                    details["_activity_tool"] = writer.tool
+                await live_frame(details)
 
             set_turn_stop_reason(TURN_COMPLETED)
             stop_reason: str | None = None
             wait_token = wait_progress.set(show_wait if lifecycle else None)
             try:
-                await self._dispatch_with_context(msg)
+                with live_activity(show_phase if lifecycle else None):
+                    await self._dispatch_with_context(msg)
             except asyncio.CancelledError:
                 stop_reason = TURN_STOPPED
                 emit_event("agent.dispatch.cancelled")

@@ -14,6 +14,7 @@ from typing import Any
 
 from loguru import logger
 
+from mira_engine.bus.activity import report_activity
 from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.utils.helpers import image_placeholder_text
 
@@ -576,6 +577,8 @@ class LLMProvider(ABC):
         identical_error_count = 0
         while True:
             attempt += 1
+            if attempt > 1:
+                await report_activity("model")
             response = await call(**kw)
             if response.finish_reason != "error":
                 return response
@@ -625,6 +628,7 @@ class LLMProvider(ABC):
                 int(round(delay)),
                 (response.content or "")[:120].lower(),
             )
+            await report_activity("retry")
             await self._sleep_with_heartbeat(
                 delay,
                 attempt=attempt,

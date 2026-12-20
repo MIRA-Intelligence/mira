@@ -13,7 +13,10 @@ Normal. The agent stores the decision in the session before starting the task.
 
 * **Normal** covers general requests and loads `AGENTS.md`.
 * **Research** covers study design, literature and evidence analysis.
-* **Engineer** covers implementation, debugging and deployment.
+* **Engineer** covers hands-on implementation, debugging and deployment.
+  Questions about using or installing software normally stay in **Normal**.
+  A single installation-guide question can only downgrade an automatic Engineer
+  selection. An explicit manual choice or a custom profile still takes precedence.
 * Custom profiles with a description are eligible. Their instructions stay out
   of the selector request. Descriptions are required on save. Older profiles
   without one remain available for manual use.
@@ -30,6 +33,15 @@ The profiles API reports `auto_profile_scope`, eligible IDs in `auto_profiles`,
 and `builtin_descriptions`. The selector remains `auto` on the wire. Responses
 include `effective_agent_profile`, and history includes the saved `auto_profile`.
 The selector prompt and response are not added to conversation history.
+
+## Live status
+
+A foreground UI turn reports selection, model requests, retry waits, tool starts
+and the arrival of non-visible model fragments. Counts are sampled at most once
+every two seconds during continuous streaming. The live frames contain no model
+text, command arguments or tool output. They do not enter chat history.
+After 15 seconds without an update the UI shows how long output has been quiet.
+A heartbeat alone does not clear this notice. The turn may still be running.
 
 ## What happens during a turn
 

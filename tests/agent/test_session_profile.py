@@ -126,3 +126,24 @@ async def test_cancellation_propagates_and_legacy_history_is_not_reclassified(tm
     assert not provider.selectors
     with pytest.raises(asyncio.CancelledError):
         await resolve_session_profile(Session("ui:cancel"), "request", runtime)
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("你知道codex的安装方法么？", "normal"),
+    ("怎样安装 Node.js？", "normal"),
+    ("请问，如何安装 Docker？", "normal"),
+    ("修改文档中 Codex 的安装方法", "engineer"),
+    ("How do I install Codex?", "normal"),
+    ("帮我在 Mac 上安装 Codex，并验证安装结果。", "engineer"),
+    ("Codex 安装失败，帮我查看日志", "engineer"),
+    ("修复文献调研模块的按钮", "engineer"),
+    ("如何安装 Codex？请直接在我电脑上操作", "engineer"),
+])
+async def test_install_advice_does_not_pin_engineer(tmp_path, monkeypatch, prompt, expected):
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path))
+    provider = ProfileProvider("engineer")
+    runtime = RoutedProviderManager(provider, provider.get_default_model())
+    session = Session("ui:install")
+    assert await resolve_session_profile(session, prompt, runtime) == expected
+    assert await resolve_session_profile(session, "继续", runtime) == expected
+    assert len(provider.selectors) == 1
