@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from aiohttp import web
 
@@ -57,3 +58,53 @@ async def test_capabilities_disabled_does_not_contact_cloud(api, monkeypatch):
     monkeypatch.setattr(speech.store, "load_token", lambda: None)
     response = await api.capabilities(req())
     assert b"not_signed_in" in response.body
+
+
+@pytest.mark.asyncio
+async def test_capabilities_use_direct_account_client_with_model_proxy(api, monkeypatch):
+    config = Config()
+    config.providers.proxy = "socks5://127.0.0.1:1"
+    monkeypatch.setattr(speech.loader, "load_config", lambda: config)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:2")
+    actual_client = speech.http_client
+
+    def respond(request):
+        assert str(request.url) == "https://api.mira-intelligence.com/v1/speech/capabilities"
+        assert request.headers["Authorization"] == "Bearer device-secret"
+        return httpx.Response(200, json={"available": True})
+
+    monkeypatch.setattr(
+        speech, "http_client", lambda: actual_client(transport=httpx.MockTransport(respond))
+    )
+    response = await api.capabilities(req())
+    assert response.status == 200
+    assert b'"available": true' in response.body
+
+
+@pytest.mark.asyncio
+async def test_stream_ignores_model_and_environment_proxies(api, monkeypatch):
+    config = Config()
+    config.providers.proxy = "socks5://127.0.0.1:1"
+    monkeypatch.setattr(speech.loader, "load_config", lambda: config)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:2")
+    calls = []
+
+    class DirectSession:
+        def __init__(self, **kwargs):
+            assert kwargs["trust_env"] is False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def ws_connect(self, url, **kwargs):
+            assert "proxy" not in kwargs
+            calls.append(url)
+            raise speech.aiohttp.ClientConnectionError("test transport unavailable")
+
+    monkeypatch.setattr(speech.aiohttp, "ClientSession", DirectSession)
+    with pytest.raises(web.HTTPServiceUnavailable, match="Service Unavailable"):
+        await api.stream(req())
+    assert calls == ["wss://api.mira-intelligence.com/v1/speech/stream"]

@@ -12,7 +12,6 @@ from aiohttp import web
 from mira_engine.account import client, store
 from mira_engine.account.device_flow import http_client
 from mira_engine.config import loader
-from mira_engine.providers.factory import resolve_provider_proxy
 from mira_engine.security.host_policy import load_host_policy
 from mira_engine.security.outbound import host_allowed, is_marked
 
@@ -64,8 +63,8 @@ class SpeechHttpApi:
         return config, token, base
 
     async def remote_get(self, request, path):
-        config, token, base = self.context(request)
-        async with http_client(resolve_provider_proxy(config)) as http:
+        _, token, base = self.context(request)
+        async with http_client() as http:
             response = await http.get(
                 base + path, headers={"Authorization": f"Bearer {token.access_token}"}
             )
@@ -94,23 +93,18 @@ class SpeechHttpApi:
             raise web.HTTPNotFound()
 
     async def stream(self, request):
-        config, token, base = self.context(request)
-        proxy = resolve_provider_proxy(config)
-        # aiohttp supports HTTP proxies. Never silently bypass an unsupported proxy.
-        if proxy and not proxy.startswith(("http://", "https://")):
-            raise web.HTTPServiceUnavailable(text="unsupported_proxy")
+        _, token, base = self.context(request)
         ws = web.WebSocketResponse(max_msg_size=6400, heartbeat=15)
         url = (
             base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/speech/stream"
         )
         async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None, sock_connect=10)
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=10), trust_env=False,
         ) as http:
             try:
                 upstream = await http.ws_connect(
                     url,
                     headers={"Authorization": f"Bearer {token.access_token}"},
-                    proxy=proxy,
                     heartbeat=15,
                     max_msg_size=1024 * 1024,
                 )
