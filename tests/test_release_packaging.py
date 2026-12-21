@@ -60,3 +60,17 @@ def test_service_cli_does_not_load_model_runtime():
         "assert 'mira_engine.mira_engine' not in sys.modules; "
         "assert 'mira_engine.agent.loop' not in sys.modules"
     )], cwd=ROOT, check=True)
+
+
+def test_mac_release_packages_both_engine_layouts_before_publishing() -> None:
+    workflow = _read(".github/workflows/agent-release.yml")
+    assert (
+        workflow.index("pyinstaller --clean mira-engine.spec")
+        < workflow.index("MIRA_MACOS_ONEDIR: '1'")
+        < workflow.index("--distpath build/mac-dist")
+        < workflow.index('python -m pip install "trustme')
+        < workflow.index("MIRA_FROZEN_ENGINE: build/mac-dist/mira-engine/mira-engine")
+        < workflow.index("Collect release artifacts")
+    )
+    assert "cp dist/mira-engine release-artifacts/mira-engine-macos-${ARCH}" in workflow
+    assert 'mira-engine-macos-${ARCH}-onedir.tar.gz" -C build/mac-dist mira-engine' in workflow
