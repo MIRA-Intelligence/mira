@@ -327,7 +327,9 @@ jobs:
           MIRA_FROZEN_ENGINE: build/mac-dist/mira-engine/mira-engine
         run: |
           python scripts/smoke_frozen_tls.py
-          NO_COLOR=1 COLUMNS=120 "$MIRA_FROZEN_ENGINE" install-service --help | grep -F -- '--checked-update'
+          # Typer can still split option names with ANSI styling under GITHUB_ACTIONS.
+          help_text=$(TERM=dumb NO_COLOR=1 COLUMNS=120 "$MIRA_FROZEN_ENGINE" install-service --help)
+          grep -F -- '--checked-update' <<< "$help_text"
 
       - name: Collect release artifacts
         shell: bash
