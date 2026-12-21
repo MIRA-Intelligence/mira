@@ -83,6 +83,14 @@ async def test_api_rejects_missing_or_wrong_token(client: TestClient, headers: d
     assert resp.headers["WWW-Authenticate"] == "Bearer"
 
 
+async def test_provider_browser_sign_in_requires_gateway_auth(client: TestClient) -> None:
+    base = "/api/providers/openai_codex/oauth"
+    assert (await client.get(base)).status == 401
+    assert (await client.post(base + "/start", json={})).status == 401
+    assert (await client.post(base + "/start", headers={**AUTH, "Origin": "https://other.invalid"}, json={})).status == 403
+    assert (await client.post(base + "/poll", headers=AUTH, json={})).status == 200
+
+
 async def test_api_accepts_bearer_header(client: TestClient) -> None:
     resp = await client.get("/api/projects", headers=AUTH)
     assert resp.status == 200
