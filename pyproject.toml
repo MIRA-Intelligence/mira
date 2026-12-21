@@ -114,10 +114,14 @@ include = [
     "mira_engine/**/*.py",
     "mira_server/**/*.py",
     "mira_engine/templates/**/*.md",
+    "mira_engine/builtin_skills/**/*",
     "mira_engine/skills/builtin_skills/**/*",
 ]
 # The skills submodule also carries the MIRA Hub catalogue; only builtin_skills/ ships.
-exclude = ["mira_engine/skills/skills/**"]
+exclude = ["mira_engine/skills/skills/**", "vendor/mira-docs/**"]
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -125,6 +129,8 @@ include = [
     "mira_server/",
     "deploy/mira-server/",
     "bridge/",
+    "hatch_build.py",
+    "scripts/sync_mira_faq.py",
     "README.md",
     "LICENSE",
 ]
