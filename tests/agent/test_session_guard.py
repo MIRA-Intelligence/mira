@@ -206,7 +206,7 @@ async def test_steer_discards_unexecuted_stale_model_batch(tmp_path):
     assert any(m.content == "corrected" for m in drain(loop))
 
 
-@pytest.mark.parametrize("action", ["ask", "steer"])
+@pytest.mark.parametrize("action", ["ask", "steer", "interrupt"])
 async def test_stale_side_message_never_becomes_a_writer(tmp_path, action):
     loop = BaseAgentLoop(bus=MessageBus(), provider=Provider(), workspace=tmp_path)
     loop._dispatch_with_context = AsyncMock()
@@ -268,6 +268,64 @@ async def test_fifo_does_not_hold_other_sessions_and_stop_is_targeted(tmp_path):
         m.metadata["turn_id"] for m in drain(loop) if m.metadata.get("_turn_event") == "started"
     ]
     assert starts == order
+
+
+async def test_interrupt_drains_owner_then_runs_before_fifo_without_retargeting(tmp_path):
+    loop = BaseAgentLoop(bus=MessageBus(), provider=Provider(), workspace=tmp_path)
+    entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def process(msg):
+        turn = current_writer.get().turn_id
+        order.append(turn)
+        if turn == "owner":
+            entered.set()
+            await asyncio.Event().wait()
+
+    async def cleanup(key, *, turn_id):
+        assert key == "ui:chat-a" and turn_id == "owner"
+        draining.set()
+        await release.wait()
+        return 0
+
+    loop._dispatch_with_context = process
+    loop.subagents.cancel_by_session = cleanup
+    async with asyncio.timeout(3):
+        owner = asyncio.create_task(loop._dispatch(message("owner")))
+        await entered.wait()
+        queued = [asyncio.create_task(loop._dispatch(message(t, action="queue"))) for t in ("b", "c")]
+        await asyncio.sleep(0)
+        for target in [None, "old", "b"]:
+            await loop._dispatch(message("wrong", action="interrupt", target=target))
+        assert not owner.done() and order == ["owner"]
+        replacement = asyncio.create_task(loop._dispatch(
+            message("new", "different request", action="interrupt", target="owner")
+        ))
+        await draining.wait()
+        assert owner.cancelled() and order == ["owner"]
+        await loop._dispatch(message("late", action="interrupt", target="owner"))
+        release.set()
+        await asyncio.gather(replacement, *queued)
+    assert order == ["owner", "new", "b", "c"]
+    events = [m.metadata for m in drain(loop) if m.metadata.get("_turn_event")]
+    assert [(m["turn_id"], m["_turn_event"]) for m in events] == [
+        (turn, event) for turn in order for event in ("started", "finished")
+    ]
+    assert events[1]["stop_reason"] == "stopped"
+
+
+async def test_interrupt_replaces_a_waiting_writer_and_cancels_its_child(tmp_path):
+    provider = Provider()
+    loop = BaseAgentLoop(bus=MessageBus(), provider=provider, workspace=tmp_path)
+    owner = asyncio.create_task(loop._dispatch(message("owner")))
+    await running_wait(loop)
+    await asyncio.wait_for(
+        loop._dispatch(message("new", "different request", action="interrupt", target="owner")), 3,
+    )
+    assert owner.cancelled() and loop.subagents.get_running_count() == 0
+    assert len(provider.turns) == 2
+    assert "different request" in str(provider.turns[-1][-1]["content"])
+    assert any(m.content == "done" for m in drain(loop))
 
 
 async def test_targeted_stop_only_cancels_owned_jobs(tmp_path):

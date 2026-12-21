@@ -25,6 +25,7 @@ else:
         )
     from openai import AsyncOpenAI
 
+from mira_engine.bus.activity import report_activity
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.openai_responses import (
     consume_sdk_stream,
@@ -964,9 +965,12 @@ class OpenAICompatProvider(LLMProvider):
                     break
                 chunks.append(chunk)
                 if on_content_delta and chunk.choices:
-                    text = getattr(chunk.choices[0].delta, "content", None)
+                    delta = chunk.choices[0].delta
+                    text = getattr(delta, "content", None)
                     if text:
                         await on_content_delta(text)
+                    elif any(getattr(delta, k, None) for k in ("reasoning_content", "reasoning", "tool_calls")):
+                        await report_activity("receiving")
             return self._parse_chunks(chunks)
         except asyncio.TimeoutError:
             return LLMResponse(

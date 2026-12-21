@@ -10,6 +10,7 @@ import httpx
 import json_repair
 from loguru import logger
 
+from mira_engine.bus.activity import report_activity
 from mira_engine.providers.base import LLMResponse, ToolCallRequest
 from mira_engine.providers.usage import extract_usage
 
@@ -72,6 +73,11 @@ async def consume_sse(
 
     async for event in iter_sse(response):
         event_type = event.get("type")
+        if event_type in {
+            "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+            "response.function_call_arguments.delta",
+        } and event.get("delta"):
+            await report_activity("receiving")
         if event_type == "response.output_item.added":
             item = event.get("item") or {}
             if item.get("type") == "function_call":
@@ -212,6 +218,11 @@ async def consume_sdk_stream(
 
     async for event in stream:
         event_type = getattr(event, "type", None)
+        if event_type in {
+            "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+            "response.function_call_arguments.delta",
+        } and getattr(event, "delta", None):
+            await report_activity("receiving")
         if event_type == "response.output_item.added":
             item = getattr(event, "item", None)
             if item and getattr(item, "type", None) == "function_call":
