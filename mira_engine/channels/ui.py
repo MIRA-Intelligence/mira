@@ -76,6 +76,7 @@ from mira_engine.projects import (
     validate_project_id,
 )
 from mira_engine.providers import subscription_quota
+from mira_engine.providers.oauth_api import ProviderOAuthApi
 from mira_engine.providers.model_fetch import (
     ModelCache,
     ModelFetchError,
@@ -1606,6 +1607,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_delete("/api/projects/{session_id}/skill-plugins/{plugin_id}", self._handle_skill_plugins_uninstall)
         self._workflow_api.add_routes(self._app)
         self._mcp_api.add_routes(self._app)
+        ProviderOAuthApi().add_routes(self._app)
         self._account_api.add_routes(self._app)
         self._speech_api.add_routes(self._app)
         self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
