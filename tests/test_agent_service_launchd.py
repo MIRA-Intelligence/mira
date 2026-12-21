@@ -273,6 +273,10 @@ def test_checked_update_checks_owner_before_teardown(monkeypatch, tmp_path, scen
     from mira_engine.cli import agent_service
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows resolves Path.home() from USERPROFILE and has no os.getuid().
+    # Keep the simulated LaunchAgent and its launchctl domain local to this test.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(LaunchdServiceManager, "_domain", "gui/501")
     monkeypatch.setenv("MIRA_AGENT_SERVICE_MODE", "launchd")
     paths = AgentPaths.default()
     paths.ensure()
