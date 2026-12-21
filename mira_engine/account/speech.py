@@ -13,7 +13,7 @@ from mira_engine.account import client, store
 from mira_engine.account.device_flow import http_client
 from mira_engine.config import loader
 from mira_engine.security.host_policy import load_host_policy
-from mira_engine.security.outbound import host_allowed, is_marked
+from mira_engine.security.outbound import host_allowed
 
 
 class SpeechHttpApi:
@@ -41,10 +41,9 @@ class SpeechHttpApi:
         project = self.resolve_project(session_id)
         if scope == "project" and project is None:
             raise web.HTTPForbidden(text="invalid_session")
-        if request.query.get("private") == "true" or is_marked(
-            session_key=f"ui:{session_id}", project_dir=project
-        ):
-            raise web.HTTPForbidden(text="private_session")
+        # Dictation is an explicit microphone upload, including in private chats.
+        # No conversation, draft, file, or private-session metadata is forwarded.
+        # Host network policy and account authorization still apply to every frame.
         policy = load_host_policy()
         base = store.gateway_base(config).rstrip("/")
         host = urlparse(base).hostname or ""
