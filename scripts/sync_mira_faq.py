@@ -1,8 +1,10 @@
-"""Refresh mira-faq's public text from a trusted, committed mira-docs checkout.
+"""Prepare the Engine FAQ from the pinned public manual.
 
-    python scripts/sync_mira_faq.py ../mira-docs --ref origin/main
+    git submodule update --init vendor/mira-docs
+    python scripts/sync_mira_faq.py
 
-Review new topics against SKILL.md. Maintain preview.md separately.
+The generated Markdown is build output. Update the docs gitlink to change
+the manual version. A separate checkout and --ref can be used for review.
 """
 
 import argparse
@@ -10,7 +12,9 @@ import re
 import subprocess
 from pathlib import Path
 
-SKILLS = Path(__file__).resolve().parents[1] / "mira_engine" / "skills" / "builtin_skills"
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "vendor" / "mira-docs"
+SKILLS = ROOT / "mira_engine" / "builtin_skills"
 DEST = SKILLS / "tools" / "mira-faq" / "references"
 
 
@@ -40,13 +44,25 @@ def markdown(body: str, source: str) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def snapshot(repo: Path, ref: str) -> dict[str, str]:
+def snapshot(repo: Path, ref: str = "HEAD") -> dict[str, str]:
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args]).decode()
 
-    sha = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+    if not (repo / "docs/variables.md").is_file():
+        raise ValueError("Run git submodule update --init vendor/mira-docs")
+    # Docker mounts only the docs directory. Git checkouts always use committed files.
+    if (repo / ".git").exists():
+        sha = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+        paths = git("ls-tree", "-r", "--name-only", sha, "docs/").splitlines()
+    else:
+        if ref != "HEAD":
+            raise ValueError("--ref requires a Git checkout")
+        sha = None
+        paths = sorted(p.relative_to(repo).as_posix() for p in (repo / "docs").rglob("*") if p.is_file())
 
     def read(name):
+        if sha is None:
+            return (repo / "docs" / name).read_text(encoding="utf-8")
         return git("show", f"{sha}:docs/{name}").replace("\r\n", "\n")
 
     variables = dict(re.findall(r"`(PROJECT_[A-Z_]+)\s*=\s*([^`]+)`", read("variables.md")))
@@ -54,7 +70,7 @@ def snapshot(repo: Path, ref: str) -> dict[str, str]:
     if not version:
         raise ValueError("Check the release baseline in docs/updates.md")
     pages = {}
-    for path in git("ls-tree", "-r", "--name-only", sha, "docs/").splitlines():
+    for path in paths:
         name = path.removeprefix("docs/")
         if not name.endswith((".md", ".mdx")) or name == "variables.md":
             continue
@@ -67,31 +83,35 @@ def snapshot(repo: Path, ref: str) -> dict[str, str]:
         slug = re.search(r"^slug:\s*(/\S*)", front, re.M)
         route = slug[1] if slug else "/" + re.sub(r"/(?:README|index)$", "", name.rsplit(".", 1)[0])
         filename = (route.rsplit("/", 1)[-1] or "intro") + ".md"
-        if filename in pages or filename == "preview.md" or not re.fullmatch(r"/[a-zA-Z0-9/_-]*", route):
+        if filename in pages or not re.fullmatch(r"/[a-zA-Z0-9/_-]*", route):
             raise ValueError(f"Unexpected or duplicate route in {path}")
         body = re.sub(r"\{\{(PROJECT_[A-Z_]+)\}\}", lambda m: variables[m[1]], body)
         url = "https://mira-intelligence.github.io/docs" + route.rstrip("/")
         pages[filename] = markdown(body, f"[MIRA Docs {version[1]}]({url})")
     if not pages:
         raise ValueError("No public pages found")
-    print(f"{len(pages)} pages from {sha}")
+    print(f"{len(pages)} pages from {sha or repo}")
     return pages
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo", type=Path)
-    parser.add_argument("--ref", default="origin/main")
+    parser.add_argument("repo", type=Path, nargs="?", default=DOCS)
+    parser.add_argument("--ref", default="HEAD")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     snapshot_files = snapshot(args.repo, args.ref)
-    stale = {p.name for p in DEST.glob("*.md")} - snapshot_files.keys() - {"preview.md"}
-    if stale:
-        raise SystemExit(f"Review removed or renamed pages before syncing: {sorted(stale)}")
+    stale = {p.name for p in DEST.glob("*.md")} - snapshot_files.keys()
+    if args.check and stale:
+        raise SystemExit(f"Outdated pages: {sorted(stale)}")
+    if not args.check:
+        DEST.mkdir(parents=True, exist_ok=True)
+        for name in stale:
+            (DEST / name).unlink()
     for name, content in snapshot_files.items():
         dest = DEST / name
         if args.check:
             if not dest.is_file() or dest.read_text(encoding="utf-8") != content:
                 raise SystemExit(f"Offline page differs: {name}")
-        else:
+        elif not dest.exists() or dest.read_bytes() != content.encode("utf-8"):
             dest.write_bytes(content.encode("utf-8"))

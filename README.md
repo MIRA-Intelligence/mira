@@ -33,6 +33,7 @@ For details on long-term conversation context, see [Memory in Mira](docs/MEMORY.
 ```bash
 git clone https://github.com/MIRA-Intelligence/mira.git
 cd mira
+git submodule update --init --depth 1 mira_engine/skills vendor/mira-docs
 pip install -e .
 ```
 

@@ -113,7 +113,7 @@ See `sudo bash install.sh --help`. The install log is
 
 **Hosts without access to GitHub or PyPI**: build an offline bundle on a
 machine that has access (Linux or macOS, Python 3.11+ with pip, a mira
-checkout with the skills submodule), copy it over and run the installer inside
+checkout with the skills and manual submodules), copy it over and run the installer inside
 it:
 
 ```sh
@@ -181,7 +181,7 @@ prints where they are, and the steps below copy them from `$DEPLOY`.
 
 ```sh
 sudo git clone --depth 1 -b feat/server-edition \
-     --recurse-submodules=mira_engine/skills --shallow-submodules \
+     --recurse-submodules=mira_engine/skills --recurse-submodules=vendor/mira-docs --shallow-submodules \
      https://github.com/MIRA-Intelligence/mira.git /opt/mira-src
 sudo python3 -m venv /opt/mira
 sudo env SETUPTOOLS_SCM_PRETEND_VERSION=0.3.5.dev0 \
