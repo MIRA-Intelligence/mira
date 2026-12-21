@@ -12,6 +12,7 @@ from typing import Any
 
 import json_repair
 
+from mira_engine.bus.activity import report_activity
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.providers.registry import model_overrides_for
@@ -535,6 +536,10 @@ class AnthropicProvider(LLMProvider):
                         break
                     if event.type == "text" and on_content_delta:
                         await on_content_delta(event.text)
+                    elif event.type == "content_block_delta" and getattr(event.delta, "type", "") in {
+                        "thinking_delta", "input_json_delta",
+                    }:
+                        await report_activity("receiving")
                 response = await stream.get_final_message()
             return self._parse_response(response)
         except asyncio.TimeoutError:

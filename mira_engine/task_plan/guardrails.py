@@ -85,6 +85,10 @@ _IGNORED_JSON_SCAN_DIRS = {".git", ".mira", "__pycache__", "node_modules", ".ven
 def _normalize_profile(profile: object) -> str:
     if isinstance(profile, str):
         normalized = profile.strip().lower()
+        if normalized == "auto":
+            return "research"
+        if normalized == "normal":
+            return "default"
         if normalized in {"research", "engineer", "default", "team"}:
             return normalized
     return "default"
@@ -239,11 +243,7 @@ def _load_project_profile(project_dir: Path | None) -> str:
         return "default"
     meta = _load_json(project_dir / PROJECT_META_PATH)
     if isinstance(meta, dict):
-        profile = meta.get("agent_profile")
-        if isinstance(profile, str):
-            normalized = profile.strip().lower()
-            if normalized in {"research", "engineer", "default", "team"}:
-                return normalized
+        return _normalize_profile(meta.get("agent_profile"))
     return "default"
 
 
