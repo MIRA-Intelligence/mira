@@ -84,7 +84,7 @@ def test_run_mode_profile_and_contract_helpers(tmp_path: Path) -> None:
     assert loop._resolve_session_run_mode("k", None) == "auto"
     assert loop._resolve_session_agent_profile("k", "engineer") == "engineer"
     assert loop._resolve_session_agent_profile("k", None) == "engineer"
-    assert loop._resolve_session_agent_profile("new", None) == "research"
+    assert loop._resolve_session_agent_profile("new", None) == "auto"
     assert loop._agent_profile_to_agents_filename("research") == "AGENTS_RS.md"
     assert loop._agent_profile_to_agents_filename("engineer") == "AGENTS_EG.md"
     assert loop._agent_profile_to_agents_filename("default") == "AGENTS_RS.md"

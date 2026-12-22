@@ -29,7 +29,7 @@ HOST = "127.0.0.1"
 def check_packaged_roots(exe: Path) -> None:
     # A builder may have working OpenSSL defaults while an end user's Mac
     # doesn't. Verify the fallback data itself, not the runner's trust store.
-    if os.name == "nt":
+    if (exe.parent / "_internal").is_dir():
         data = (exe.parent / "_internal/certifi/cacert.pem").read_bytes()
     else:
         data = CArchiveReader(str(exe)).extract("certifi/cacert.pem")
@@ -166,9 +166,9 @@ def run_case(exe: Path, home: Path, https_port: int, trusted: bool) -> None:
 
 
 def main() -> None:
-    exe = Path(
-        "dist/mira-engine/mira-engine.exe" if os.name == "nt" else "dist/mira-engine"
-    ).resolve()
+    exe = Path(os.environ.get("MIRA_FROZEN_ENGINE", "dist/mira-engine")).resolve()
+    if exe.is_dir():
+        exe /= "mira-engine.exe" if os.name == "nt" else "mira-engine"
     check_packaged_roots(exe)
     received = threading.Event()
 

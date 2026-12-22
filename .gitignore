@@ -13,3 +13,6 @@ dist/
 !mira-engine.spec
 bundled/
 .gstack/
+
+# Generated locally from the pinned mira-docs checkout.
+/mira_engine/builtin_skills/tools/mira-faq/references/

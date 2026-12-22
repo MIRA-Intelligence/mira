@@ -161,6 +161,9 @@ async def test_progress_shadow_is_bounded_and_privacy_preserving(tmp_path, monke
     assert all(e["outcome"] == "shadow" for e in events)
     assert "private" not in str(events) and "confidential" not in str(events)
     assert not guard.stop and guard.progress.calls == 15
+    advice = guard.request([], step=2, limit=100)[-1]["content"]
+    assert "Three attempts returned the same error" in advice and "private" not in advice
+    assert not guard.request([], step=3, limit=100)
     guard.progress.transition("review")
     for n in range(12):
         request = call(n, "grep", pattern=f"symbol_{n}")
@@ -538,7 +541,9 @@ async def test_replay_100_step_scanner_delivers_instead_of_exploring_forever(tmp
     (row,) = await manager.wait([], "scan", 10)
     assert row["status"] == "ok" and row["delivery"]["path"] == "reports/check.json"
     assert row["iterations"] == 100 and row["tool_attempts"] == 101
-    assert lookup.await_count == 99
+    # Identical negative results trigger a one-step pause every 15 actual reads.
+    assert lookup.await_count == 93
+    assert sum("Further lookups are paused" in req[-1]["content"] for req in provider.requests) == 6
     assert len(provider.requests) == 100
     for step in (60, 80, 91, 100):
         assert "[Execution guard]" in provider.requests[step - 1][-1]["content"]
@@ -615,3 +620,81 @@ async def test_typed_assignment_needs_wait_and_receipt_across_turns(tmp_path):
     assert restored.status_snapshot().is_complete
     (tmp_path / "reports/selection.json").write_text("{}")
     assert not restored.status_snapshot().is_complete
+
+
+
+class InspectShell(Tool):
+    name = "exec"
+    description = "Simulate shell responses without executing commands"
+    parameters = {"type": "object", "properties": {"command": {"type": "string"}}}
+
+    def __init__(self, *, novel=False):
+        self.novel = novel
+        self.executed = []
+
+    async def execute(self, command, **_):
+        self.executed.append(command)
+        return json.dumps({"value": command if self.novel else "same"})
+
+
+@pytest.mark.parametrize("driver", ["main", "child"])
+@pytest.mark.parametrize("novel", [True, False])
+async def test_shell_discovery_warns_early_and_only_pauses_stale_lookups(driver, tmp_path, novel):
+    shell = InspectShell(novel=novel)
+    provider = Provider(
+        *([call(i, "exec", command=f"rg symbol{i} . | head -30")] for i in range(15)),
+        [call(15, "exec", command="ls -la"), call(16, "exec", command="pytest -q")],
+        [call(17, "exec", command="ls -la")], "done",
+    )
+    reason, messages = await run(driver, tmp_path, provider, shell, limit=40)
+    assert reason == "completed"
+    assert "Review the evidence" in provider.requests[6][-1]["content"]
+    assert "specific missing fact" in provider.requests[10][-1]["content"]
+    assert ("Further lookups are paused" in provider.requests[15][-1]["content"]) == (not novel)
+    assert shell.executed[-2:] == ["pytest -q", "ls -la"]
+    assert shell.executed.count("ls -la") == (2 if novel else 1)
+    assert "Review the evidence" not in str(messages)
+    results = [m["content"] for m in messages if m["role"] == "tool"]
+    assert len(results) == 18
+    assert json.loads(results[0])["value"] == ("rg symbol0 . | head -30" if novel else "same")
+    assert ("paused" in results[15]) == (not novel)
+
+
+async def test_mixed_search_batch_resets_on_writes_stage_changes_and_new_instructions(tmp_path):
+    guard = GuardEngine(ToolRegistry(), workspace=tmp_path, limit=100)
+    for i in range(15):
+        req = call(i, "grep", pattern=str(i)) if i % 2 else call(i, "exec", command=f"ls dir{i}")
+        guard.after_tool(req, "same", "ok")
+    assert "paused" in guard.request([], step=2, limit=100)[-1]["content"]
+    assert not await guard.before_tool(call(99, "exec", command="ls", background=True))
+    assert not await guard.before_tool(call(99, "ask_user", question="which?"))
+    assert "paused" in await guard.before_tool(call(99, "grep", pattern="x"))
+    guard.after_tool(call(100, "edit_file", path="x"), "changed", "ok")
+    assert not await guard.before_tool(call(101, "grep", pattern="x"))
+    for reset in (lambda: guard.transition("next"), guard.progress.reset_exploration):
+        for i in range(6):
+            guard.after_tool(call(i, "web_search", query=str(i)), str(i), "ok")
+        reset()
+        assert not guard.request([], step=3, limit=100)
+
+
+async def test_auto_profile_reaches_live_stream_metadata(tmp_path, monkeypatch):
+    from mira_engine.agent.guards.session import SessionGuard
+    from mira_engine.agent.research_loop import ResearchAgentLoop
+
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
+    provider = Provider("research", "answer")
+    loop = ResearchAgentLoop(bus=MessageBus(), workspace=tmp_path, provider=provider)
+    msg = InboundMessage(
+        channel="ui", chat_id="auto", sender_id="user", content="讨论科研课题",
+        metadata={"_wants_stream": True, "agent_profile": "auto", "loop_mode": "normal"},
+    )
+    async with SessionGuard().write(msg, "test"):
+        await loop._dispatch_with_context(msg)
+    frames = []
+    while not loop.bus.outbound.empty():
+        frame = await loop.bus.consume_outbound()
+        if frame.metadata.get("_stream_delta") or frame.metadata.get("_stream_end"):
+            frames.append(frame.metadata)
+    assert len(frames) >= 2
+    assert all(f["effective_agent_profile"] == "research" and f["agent_profile"] == "auto" for f in frames)

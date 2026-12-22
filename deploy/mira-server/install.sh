@@ -900,6 +900,10 @@ sync_git_source() {
 		state_set created_src yes
 	fi
 	run git -C "$SRC_DIR" submodule update -q --init --depth 1 mira_engine/skills
+	# Older release tags predate the manual submodule.
+	if git -C "$SRC_DIR" ls-files --error-unmatch -- vendor/mira-docs >/dev/null 2>&1; then
+		run git -C "$SRC_DIR" submodule update -q --init --depth 1 vendor/mira-docs
+	fi
 }
 
 apply_engine() {

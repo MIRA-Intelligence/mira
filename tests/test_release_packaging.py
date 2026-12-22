@@ -7,12 +7,11 @@ def _read(relative_path: str) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
 
 
-def test_pyinstaller_spec_uses_windows_onedir_only() -> None:
+def test_pyinstaller_spec_preserves_onefile_until_mac_bundle_opt_in() -> None:
     spec = _read("mira-engine.spec")
 
-    assert 'if sys.platform == "win32":' in spec
-    windows_branch = spec.split('if sys.platform == "win32":', 1)[1].split("else:", 1)[0]
-    non_windows_branch = spec.split("else:", 1)[1]
+    assert 'sys.platform == "darwin" and os.environ.get("MIRA_MACOS_ONEDIR") == "1"' in spec
+    windows_branch, non_windows_branch = spec.split('if sys.platform == "win32" or mac_bundle:', 1)[1].split("else:", 1)
 
     assert "exclude_binaries=True" in windows_branch
     assert "COLLECT(" in windows_branch
@@ -50,3 +49,28 @@ def test_agent_release_uses_windows_onedir_zip_artifact() -> None:
     assert "mira-engine-windows-x86_64.zip" in workflow
     assert "mira-engine-windows-x86_64.exe" not in workflow
     assert "path.relative_to(src.parent).as_posix()" in workflow
+
+
+def test_service_cli_does_not_load_model_runtime():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", (
+        "import sys; from mira_engine.cli.agent_service import app; "
+        "assert 'mira_engine.mira_engine' not in sys.modules; "
+        "assert 'mira_engine.agent.loop' not in sys.modules"
+    )], cwd=ROOT, check=True)
+
+
+def test_mac_release_packages_both_engine_layouts_before_publishing() -> None:
+    workflow = _read(".github/workflows/agent-release.yml")
+    assert (
+        workflow.index("pyinstaller --clean mira-engine.spec")
+        < workflow.index("MIRA_MACOS_ONEDIR: '1'")
+        < workflow.index("--distpath build/mac-dist")
+        < workflow.index('python -m pip install "trustme')
+        < workflow.index("MIRA_FROZEN_ENGINE: build/mac-dist/mira-engine/mira-engine")
+        < workflow.index("Collect release artifacts")
+    )
+    assert "cp dist/mira-engine release-artifacts/mira-engine-macos-${ARCH}" in workflow
+    assert 'mira-engine-macos-${ARCH}-onedir.tar.gz" -C build/mac-dist mira-engine' in workflow

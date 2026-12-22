@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections import deque
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -21,6 +23,7 @@ class Writer:
     sensitive: bool = False
     stage: str | None = None
     tool: str | None = None
+    effective_profile: str | None = None
     step: int = 0
     accepting: bool = True
     instructions: list[str] = field(default_factory=list)
@@ -45,7 +48,7 @@ class SessionGuard:
     """Per-key FIFO. Only an admitted writer enters the agent loop and its lifecycle."""
 
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
+        self._queue: deque[asyncio.Event] = deque()
         self.owner: Writer | None = None
         self.tasks: dict[str, asyncio.Task] = {}
         # A targeted stop must finish draining children before the next writer starts.
@@ -58,7 +61,7 @@ class SessionGuard:
             return "write"
         # Explicit side requests must never turn into writes if the owner just exited.
         if action := meta.get("busy_action"):
-            return action if action in ("ask", "steer", "queue") else "reject"
+            return action if action in ("ask", "steer", "queue", "interrupt") else "reject"
         if self.owner is None:
             return "write"
         if (
@@ -71,8 +74,21 @@ class SessionGuard:
         return "ask"
 
     @asynccontextmanager
-    async def write(self, msg: InboundMessage, turn_id: str):
-        async with self.lock:
+    async def write(
+        self, msg: InboundMessage, turn_id: str, *, interrupt: Callable[[], Awaitable[None]] | None = None,
+    ):
+        # The active writer keeps the first ticket until it exits. Reserve the
+        # next slot *before* cancelling it, preserving the rest of the FIFO.
+        ready = asyncio.Event()
+        if interrupt:
+            self._queue.insert(1, ready)
+        else:
+            self._queue.append(ready)
+        try:
+            if interrupt:
+                await interrupt()
+            if self._queue[0] is not ready:
+                await ready.wait()
             await self.drained.wait()
             writer = Writer(
                 turn_id,
@@ -88,6 +104,10 @@ class SessionGuard:
                 writer.accepting = False
                 self.owner = None
                 current_writer.reset(token)
+        finally:
+            self._queue.remove(ready)
+            if self._queue:
+                self._queue[0].set()
 
 
 async def answer_question(

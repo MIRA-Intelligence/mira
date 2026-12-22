@@ -41,9 +41,9 @@ def test_custom_profile_storage_context_and_module_instructions(
 
     # Built-in names and path traversal are rejected as custom slugs.
     with pytest.raises(ValueError):
-        save_custom_profile(name="Bad", content="# x", slug="team")
+        save_custom_profile(name="Bad", description="Invalid slug", content="# x", slug="team")
     with pytest.raises(ValueError):
-        save_custom_profile(name="Bad", content="# x", slug="../escape")
+        save_custom_profile(name="Bad", description="Invalid slug", content="# x", slug="../escape")
 
     # resolve_agents_source returns custom AGENTS.md content for ContextBuilder.
     filename, override = resolve_agents_source(created["id"])
@@ -61,7 +61,7 @@ def test_custom_profile_storage_context_and_module_instructions(
 
     # Updating custom profile immediately changes instructions (no stale cache).
     updated = save_custom_profile(
-        name="放射科论文审稿 v2",
+        name="放射科论文审稿 v2", description="审核临床研究",
         slug=created["slug"],
         content="# 审稿规则 v2\n- 必须检查 TRIPOD+AI 清单。",
     )
@@ -96,7 +96,16 @@ async def test_profiles_http_crud_api(
         r0 = await client.get("/api/profiles", headers=headers)
         assert r0.status == 200
         d0 = await r0.json()
-        assert d0["builtin"] == ["engineer", "research", "team"]
+        assert d0["builtin"] == ["normal", "engineer", "research", "team"]
+        assert d0["auto_profiles"] == ["normal", "research", "engineer"]
+        assert d0["auto_profile_scope"] == "session"
+        assert all(d0["builtin_descriptions"][key] for key in d0["builtin"])
+        for invalid in (None, "", "   ", "x" * 241):
+            body = {"name": "Bad", "content": "body"}
+            if invalid is not None:
+                body["description"] = invalid
+            res = await client.post("/api/profiles", headers=headers, json=body)
+            assert res.status == 400
         assert d0["custom"] == []
         assert "zh" in d0["templates"] and "en" in d0["templates"]
 
@@ -115,11 +124,16 @@ async def test_profiles_http_crud_api(
         assert prof["id"] == "custom:code-reviewer"
         assert prof["slug"] == "code-reviewer"
 
+        catalog = await (await client.get("/api/profiles", headers=headers)).json()
+        assert prof["id"] in catalog["auto_profiles"]
+        blank = await client.put("/api/profiles/code-reviewer", headers=headers, json={"description": " "})
+        assert blank.status == 400
+
         # Duplicate explicit slug -> 409.
         r_dup = await client.post(
             "/api/profiles",
             headers=headers,
-            json={"name": "Dup", "slug": "code-reviewer", "content": "# dup"},
+            json={"name": "Dup", "description": "Review", "slug": "code-reviewer", "content": "# dup"},
         )
         assert r_dup.status == 409
 
@@ -153,7 +167,7 @@ def test_deleted_profile_falls_back_without_invalidating_historical_attempt(tmp_
     from mira_engine.workflows.models import AttemptRecord
 
     monkeypatch.setenv("MIRA_HOME", str(tmp_path))
-    saved = save_custom_profile(name="Reviewer", content="Review each cited result.")
+    saved = save_custom_profile(name="Reviewer", description="Review citations", content="Review each cited result.")
     profile = saved["id"]
     attempt = dict(attempt_id="try-1", number=1, lease_owner="qa", started_at="now")
     record = AttemptRecord(**attempt, agent_profile=profile)
@@ -173,7 +187,7 @@ def test_deleted_profile_falls_back_without_invalidating_historical_attempt(tmp_
 
 def test_invalid_local_profile_does_not_break_other_profiles(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRA_HOME", str(tmp_path))
-    saved = save_custom_profile(name="Working", content="Keep this profile")
+    saved = save_custom_profile(name="Working", description="Standard tasks", content="Keep this profile")
     broken = Path(saved["path"]).parent.parent / "broken"
     broken.mkdir()
     (broken / "AGENTS.md").write_bytes(b"\xff")

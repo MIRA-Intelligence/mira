@@ -251,7 +251,7 @@ class ResearchAgentLoop(BaseAgentLoop):
         if explicit:
             self._session_agent_profiles[session_key] = explicit
             return explicit
-        return self._session_agent_profiles.get(session_key, "research")
+        return self._session_agent_profiles.get(session_key, "auto")
 
     def _resolve_session_automation_policy(
         self,
@@ -1374,18 +1374,11 @@ class ResearchAgentLoop(BaseAgentLoop):
         raw_key = session_key or msg.session_key
         key = self._scoped_session_key(project_ref, raw_key)
         run_mode = self._resolve_session_run_mode(key, meta.get("run_mode"))
-        agent_profile = self._resolve_session_agent_profile(key, meta.get("agent_profile"))
+        selected = self._resolve_session_agent_profile(key, meta.get("agent_profile"))
         automation_policy = self._resolve_session_automation_policy(
             key,
             meta.get("automation_policy"),
         )
-        from mira_engine.profiles import resolve_agents_source
-
-        agents_filename, agents_override = resolve_agents_source(
-            agent_profile,
-            default_filename="AGENTS_RS.md",
-        )
-
         # Interactive plan-mode events (from /plan or the UI plan GUI) are
         # delivered as ordinary inbound messages carrying ``_plan_event`` in
         # metadata. Rewrite the content into a concrete instruction so the agent
@@ -1398,7 +1391,7 @@ class ResearchAgentLoop(BaseAgentLoop):
                 chat_id=msg.chat_id,
                 project_dir=project_dir,
                 run_mode=run_mode,
-                agent_profile=agent_profile,
+                agent_profile=selected,
                 decision=meta.get("_plan_decision"),
                 feedback=meta.get("_plan_feedback"),
             )
@@ -1474,6 +1467,14 @@ class ResearchAgentLoop(BaseAgentLoop):
             handled = await self._command_router.dispatch(ctx)
             if handled is not None:
                 return handled
+
+        agent_profile = await self._turn_profile(selected, msg, session, sessions_mgr, key)
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = resolve_agents_source(
+            agent_profile,
+            default_filename="AGENTS_RS.md",
+        )
 
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):

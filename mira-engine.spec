@@ -1,5 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +20,10 @@ _totalseg_dir = "mira_engine/mcp_hub/_totalseg_windows"
 _totalseg_data = [(f"{_totalseg_dir}/sitecustomize.py", _totalseg_dir)] if sys.platform == "win32" else []
 
 
+# A frozen Engine ships the public text, without the documentation website.
+subprocess.run([sys.executable, str(Path(SPECPATH) / 'scripts/sync_mira_faq.py')], check=True)
+
+
 a = Analysis(
     ['scripts/mira_engine_entry.py'],
     pathex=[],
@@ -29,6 +35,7 @@ a = Analysis(
             'mira_engine',
             includes=[
                 'templates/**/*',
+                'builtin_skills/**/*',
                 'skills/builtin_skills/**/*',
             ],
             # Workflow helpers run as external files, not as imports from PYZ.
@@ -67,7 +74,9 @@ _exe_kwargs = {
     "entitlements_file": None,
 }
 
-if sys.platform == "win32":
+# Opt in only for the desktop payload. Standalone Mac downloads remain one file.
+mac_bundle = sys.platform == "darwin" and os.environ.get("MIRA_MACOS_ONEDIR") == "1"
+if sys.platform == "win32" or mac_bundle:
     exe = EXE(
         pyz,
         a.scripts,

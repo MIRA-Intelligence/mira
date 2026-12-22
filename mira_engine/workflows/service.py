@@ -495,9 +495,9 @@ class WorkflowService:
             event_id = new_id()
             previous_attempt_id = run.attempt.current_attempt_id
             resolved_executor_name = executor_name or f"mira.{run.module_type}"
-            from mira_engine.profiles import normalize_agent_profile_id
+            from mira_engine.modules.profiles import normalize_agent_profile
 
-            resolved_agent_profile = normalize_agent_profile_id(agent_profile, default="research")
+            resolved_agent_profile = normalize_agent_profile(agent_profile)
             workflow.revision += 1
             workflow.last_project_sequence += 1
             run.revision += 1
