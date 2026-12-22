@@ -135,6 +135,26 @@ Codex disconnects before the first response use the provider's standard
 bounded retries. A protocol failure after response headers is not replayed,
 including via the image-stripping fallback.
 
+## Skill instructions across turns
+
+A skill history entry records a load of instructions. An entry for
+`segmentation` alone says nothing about whether the segmentation server ran.
+The Engine keeps the transcript and tool results on disk. When preparing a
+request for another task, it replaces earlier on-demand skill bodies with short
+receipts in the model's copy. Always-on skills remain in the system prompt.
+
+An explicit continuation such as “继续刚才的任务” can reuse skills from
+the preceding task. An unfinished workflow can also retain the skill owning
+its checkpoint. A queued task or interrupt starts without that inheritance.
+Answers submitted through `ask_user` stay in the same running turn.
+
+When consolidation or the history window removes an eligible instruction,
+the Engine restores it through the same persisted tool-message pair used for
+manual selection. The history shows one context restoration (`recent` on
+the wire). Later turns reuse that pair while it remains in view. Restorations
+are limited to 20,000 characters per skill and 40,000 in total, newest first.
+After changing topics, select the skill again to explicitly restart it.
+
 ## Opt into a verified assignment
 
 An ordinary skill requires no changes. A workflow can add this `harness.yaml`

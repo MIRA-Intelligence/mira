@@ -44,9 +44,11 @@ from mira_engine.agent.routing import RoutedProviderManager
 from mira_engine.agent.runner import AgentRunner
 from mira_engine.agent.skill_events import skill_loaded, skill_read_details
 from mira_engine.agent.skill_turn import (
-    invoked_skills_metadata,
+    finish_turn_skills,
     prepare_turn_skills,
+    recent_skill_names,
     record_invoked_skills,
+    scoped_skill_history,
 )
 from mira_engine.agent.skills import SKILL_RESULT_MAX_CHARS, SKILL_TOOL_NAME
 from mira_engine.agent.subagent import SubagentManager, wait_progress
@@ -1305,10 +1307,12 @@ class BaseAgentLoop:
         }
 
     @staticmethod
-    async def _audit_turn_skills(audit_cb, turn_skills, loaded_skills: list[str], always: set[str]) -> None:
+    async def _audit_turn_skills(audit_cb, turn_skills, loaded_skills: list[str]) -> None:
         """Audit skills in context at turn start: always-on/re-attached ones and UI selections."""
         for name in loaded_skills:
-            await audit_cb(skill_loaded(name, "always" if name in always else "recent", tool="system_prompt"))
+            await audit_cb(skill_loaded(name, "always", tool="system_prompt"))
+        for name in turn_skills.restored:
+            await audit_cb(skill_loaded(name, "recent", tool=SKILL_TOOL_NAME))
         for name in turn_skills.injected:
             await audit_cb(skill_loaded(name, "manual", tool=SKILL_TOOL_NAME))
         for name in turn_skills.selected:
@@ -2547,11 +2551,10 @@ class BaseAgentLoop:
             history = session.get_history(max_messages=self.memory_window)
             ctx = self._get_project_context(project_ref)
             messages = ctx.build_messages(
-                history=history,
+                history=scoped_skill_history(history, set()),
                 current_message=msg.content, channel=channel, chat_id=chat_id,
                 project_dir=str(project_ref.project_dir) if project_ref else None,
                 working_dir=str(chat_dir) if chat_dir else None,
-                invoked_skills=invoked_skills_metadata(session.metadata),
             )
             final_content, _, all_msgs = await self._run_agent_loop(messages, model_runtime=model_runtime)
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
@@ -2577,11 +2580,6 @@ class BaseAgentLoop:
         memory_workspace = project_ref.project_dir if project_ref else self.workspace
         ctx = self._get_project_context(project_ref)
         project_consolidator = self._get_project_consolidator(project_ref, sessions_mgr, ctx)
-        recent_skill_names: list[str] = []
-        if isinstance(session.metadata, dict):
-            raw_recent = session.metadata.get("_recent_skills")
-            if isinstance(raw_recent, list):
-                recent_skill_names = [str(s) for s in raw_recent if isinstance(s, str)]
 
         # Slash commands
         cmd = msg.content.strip().lower()
@@ -2735,7 +2733,8 @@ class BaseAgentLoop:
         extra_system = self._with_knowledge(extra_system, meta, project_ref)
 
         turn_skills = prepare_turn_skills(
-            ctx.skills, meta, current_user_content, recent=recent_skill_names, history=history,
+            ctx.skills, meta, current_user_content, recent=recent_skill_names(session.metadata), history=history,
+            session_metadata=session.metadata,
         )
         selected_skills = turn_skills.selected
         if on_progress and selected_skills:
@@ -2757,7 +2756,7 @@ class BaseAgentLoop:
         if not is_module_run and profile and team_speaker not in {"student", "critic"}:
             agents_filename, agents_override = resolve_agents_source(profile)
         initial_messages = ctx.build_messages(
-            history=history,
+            history=turn_skills.history,
             current_message=current_user_content,
             loaded_skills=loaded_skills,
             media=msg.media if msg.media else None,
@@ -2768,9 +2767,6 @@ class BaseAgentLoop:
             extra_system=extra_system,
             working_dir=str(chat_dir) if chat_dir else None,
             relevant_skills=turn_skills.suggested,
-            invoked_skills=[
-                name for name in invoked_skills_metadata(session.metadata) if name not in turn_skills.injected
-            ],
         )
         initial_messages.extend(turn_skills.synthetic_messages)
 
@@ -2790,7 +2786,7 @@ class BaseAgentLoop:
             ))
 
         progress_cb = on_progress or _bus_progress
-        current_turn_skills: set[str] = set()
+        skill_reads: set[str] = set()
         loaded_this_turn: set[tuple[str | None, str]] = set()
         audit_cb = None
         emit_audit_to_channel = msg.channel == "ui" or bool(meta.get("_emit_skill_audit"))
@@ -2807,8 +2803,11 @@ class BaseAgentLoop:
                     **details,
                 }
                 skill_name = enriched_details.get("skill_name")
-                if not details.get("loaded") and isinstance(skill_name, str) and skill_name.strip():
-                    current_turn_skills.add(skill_name.strip())
+                if (
+                    details.get("tool") == "read_file" and not details.get("agent")
+                    and isinstance(skill_name, str) and skill_name.strip()
+                ):
+                    skill_reads.add(skill_name.strip())
                 if audit_hook:
                     await audit_hook(enriched_details)
                 if not emit_audit_to_channel:
@@ -2829,9 +2828,7 @@ class BaseAgentLoop:
 
             audit_cb = _audit
         if audit_cb:
-            await self._audit_turn_skills(
-                audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
-            )
+            await self._audit_turn_skills(audit_cb, turn_skills, loaded_skills)
         harness_workspace = chat_dir or (project_ref.project_dir if project_ref else self.workspace)
         # A replacement must not resume the stopped skill on this or later turns.
         if meta.get("busy_action") == "interrupt" and session.metadata:
@@ -2885,15 +2882,9 @@ class BaseAgentLoop:
             final_content = "I've completed processing but have no response to give."
 
         if isinstance(session.metadata, dict):
-            merged: list[str] = []
-            # Remember this task's skills, not an ever-growing list of old topics.
-            for item in [*selected_skills, *sorted(current_turn_skills)]:
-                if item not in merged:
-                    merged.append(item)
-            session.metadata["_recent_skills"] = merged[-10:]
             if selected and (is_team_chat or meta.get("loop_mode") == "normal"):
                 session.metadata["agent_profile"] = selected
-            record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
+            finish_turn_skills(session.metadata, turn_skills, all_msgs[1 + len(history):], skill_reads)
 
         self._save_turn(
             session,

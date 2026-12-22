@@ -285,6 +285,8 @@ class Session:
         """Reset the Auto decision for a new session, but keep it during compaction."""
         if not preserve_profile:
             self.metadata.pop("auto_profile", None)
+            self.metadata.pop("_recent_skills", None)
+            self.metadata.pop("_invoked_skills", None)
         self.messages = []
         self.last_consolidated = 0
         self._reset_pending = True
