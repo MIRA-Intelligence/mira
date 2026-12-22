@@ -116,3 +116,82 @@ def test_save_turn_keeps_skill_results_whole() -> None:
     ], skip=0)
     assert session.messages[0]["content"] == body
     assert session.messages[1]["content"].endswith("... (truncated)")
+
+
+def test_checkpoint_recovers_only_its_own_skill_and_never_on_replacement(tmp_path):
+    owner = _write(tmp_path, "scan", "scan instructions")
+    _write(tmp_path, "unrelated", "unrelated instructions")
+    (owner.parent / "harness.yaml").write_text("name: scan-workflow")
+    loader = SkillsLoader(tmp_path, builtin_skills_dir=None)
+    metadata = {
+        "_active_harness": {"workflow_root": str(owner.parent), "harness_name": "scan-workflow"},
+        "_invoked_skills": ["scan", "unrelated"],
+    }
+
+    def prepare(action=None):
+        return prepare_turn_skills(
+            loader, {"busy_action": action}, "用 GPU", recent=[], history=[], session_metadata=metadata,
+        )
+
+    assert prepare().restored == ["scan"]
+    for action in ("interrupt", "queue"):
+        assert not prepare(action).synthetic_messages
+    (owner.parent / "harness.yaml").unlink()
+    assert not prepare().synthetic_messages
+
+
+def test_topic_switch_preserves_tool_receipts_and_excludes_skill_from_archives(tmp_path):
+    from mira_engine.agent.memory import MemoryStore
+
+    path = _write(tmp_path, "demo", "original instructions")
+    loader = SkillsLoader(tmp_path, builtin_skills_dir=None)
+    history = synthetic_skill_messages(loader, ["demo"])
+    history.append({"role": "tool", "name": "run_segmentation", "content": "result.nii.gz"})
+    saved = json.dumps(history)
+    turn = prepare_turn_skills(
+        loader, {}, "translate a document", recent=["demo"], history=history,
+        session_metadata={"_invoked_skills": ["demo"]},
+    )
+    assert turn.history[1]["tool_call_id"] == history[1]["tool_call_id"]
+    for view in (json.dumps(turn.history), MemoryStore._format_messages(history)):
+        assert "original instructions" not in view
+        assert "result.nii.gz" in view
+    assert json.dumps(history) == saved
+
+    path.write_text("updated instructions for another job")
+    manual = prepare_turn_skills(
+        loader, {"selected_skill_ids": ["demo"]}, "new task", recent=[], history=history,
+        session_metadata={"_invoked_skills": ["demo"]},
+    )
+    assert manual.injected == ["demo"] and not manual.restored
+    assert "updated instructions" in manual.synthetic_messages[-1]["content"]
+
+
+def test_new_session_drops_skill_state_but_compaction_preserves_it():
+    session = Session(key="ui:demo", metadata={"_invoked_skills": ["demo"], "_recent_skills": ["demo"]})
+    session.retain_recent_legal_suffix(0)
+    assert session.metadata["_invoked_skills"] == session.metadata["_recent_skills"] == ["demo"]
+    session.clear()
+    assert "_invoked_skills" not in session.metadata and "_recent_skills" not in session.metadata
+
+
+def test_recovery_skips_always_on_and_unavailable_skills(tmp_path):
+    _write(tmp_path, "always", "---\nalways: true\n---\n\nAlways on")
+    loader = SkillsLoader(tmp_path, builtin_skills_dir=None)
+    names = ["always", "removed"]
+    turn = prepare_turn_skills(
+        loader, {}, "continue", recent=names, history=[], session_metadata={"_invoked_skills": names},
+    )
+    assert not turn.restored and not turn.synthetic_messages
+
+
+def test_recovery_budget_keeps_most_recent_instructions_first(tmp_path):
+    names = ["first", "second", "last"]
+    for name in names:
+        _write(tmp_path, name, "x" * 30_000)
+    turn = prepare_turn_skills(
+        SkillsLoader(tmp_path, builtin_skills_dir=None), {}, "继续",
+        recent=names, history=[], session_metadata={"_invoked_skills": names},
+    )
+    assert turn.restored == ["last", "second"]
+    assert sum(len(m["content"]) for m in turn.synthetic_messages if m["role"] == "tool") == 40_000

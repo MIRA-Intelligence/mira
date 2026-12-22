@@ -10,6 +10,7 @@ import pytest
 from mira_engine.agent import skill_plugins as skill_plugins_mod
 from mira_engine.agent.context import ContextBuilder
 from mira_engine.agent.skill_plugins import SkillPluginManager
+from mira_engine.agent.skill_turn import prepare_turn_skills
 from mira_engine.agent.skills import SkillsLoader
 
 TAG = ContextBuilder._RUNTIME_CONTEXT_TAG
@@ -47,28 +48,36 @@ def test_skills_are_listed_not_inlined_and_prompt_is_stable(tmp_path: Path) -> N
     assert builder.build_system_prompt() == prompt
 
 
-def test_invoked_skill_is_reattached_only_after_leaving_history(tmp_path: Path) -> None:
+def test_invoked_skill_is_restored_only_on_continuation_after_leaving_history(tmp_path: Path) -> None:
     builder = _mrstation_builder(tmp_path)
+
+    def prepare(query, history):
+        return prepare_turn_skills(
+            builder.skills, {}, query, recent=["mrstation"], history=history,
+            session_metadata={"_invoked_skills": ["mrstation"]},
+        )
+
+    assert prepare("translate this", []).synthetic_messages == []
+    gone = prepare("continue", [])
+    assert gone.restored == ["mrstation"]
+    assert gone.synthetic_messages[-1]["content"].count("USE_MRSTATION_RECOMMENDED_FLOW") == 1
+    assert "Base directory for this skill: " in gone.synthetic_messages[-1]["content"]
+    assert "USE_MRSTATION_RECOMMENDED_FLOW" not in builder.build_system_prompt()
     rendered = builder.skills.render_skill("mrstation")
-
-    gone = builder.build_system_prompt(invoked_skills=["mrstation"], history=[])
-    assert "# Invoked Skills" in gone
-    assert gone.count("USE_MRSTATION_RECOMMENDED_FLOW") == 1
-    assert "Base directory for this skill: " in gone
-
-    present = builder.build_system_prompt(
-        invoked_skills=["mrstation"], history=_skill_exchange("mrstation", rendered),
-    )
-    assert "USE_MRSTATION_RECOMMENDED_FLOW" not in present
+    present = prepare("continue", _skill_exchange("mrstation", rendered))
+    assert present.synthetic_messages == []
+    assert present.history[-1]["content"] == rendered
 
 
 def test_reattached_skill_is_truncated(tmp_path: Path) -> None:
     builder = _mrstation_builder(tmp_path, body="x" * 30_000 + "TAIL_MARKER")
-    loaded: list[str] = []
-    prompt = builder.build_system_prompt(invoked_skills=["mrstation"], history=[], loaded_skills=loaded)
-    assert "skill content truncated" in prompt
-    assert "TAIL_MARKER" not in prompt
-    assert loaded == ["mrstation"]
+    turn = prepare_turn_skills(
+        builder.skills, {}, "continue", history=[], recent=["mrstation"],
+        session_metadata={"_invoked_skills": ["mrstation"]},
+    )
+    result = turn.synthetic_messages[-1]["content"]
+    assert "Skill truncated" in result and "TAIL_MARKER" not in result
+    assert turn.restored == ["mrstation"]
 
 
 def test_relevant_skills_ride_in_runtime_context_not_system_prompt(tmp_path: Path) -> None:
