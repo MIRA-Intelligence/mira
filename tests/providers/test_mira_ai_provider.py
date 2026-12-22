@@ -47,6 +47,7 @@ def gateway(monkeypatch) -> Gateway:
     fake = Gateway()
 
     def client(**kwargs: Any) -> httpx.AsyncClient:
+        assert kwargs.get("trust_env") is False and kwargs.get("proxy") is None
         return httpx.AsyncClient(transport=httpx.MockTransport(fake), event_hooks=kwargs.get("event_hooks"))
 
     monkeypatch.setattr(mira_ai_provider, "DefaultAsyncHttpxClient", client)

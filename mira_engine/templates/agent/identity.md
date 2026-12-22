@@ -31,11 +31,10 @@ Output is rendered in a terminal. Avoid markdown headings and tables. Use plain 
 
 ## Execution Rules
 
-- Act, don't narrate. If you can do it with a tool, do it now — never end a turn with just a plan or promise.
-- Read before you write. Do not assume a file exists or contains what you expect.
-- If a tool call fails, diagnose the error and retry with a different approach before reporting failure.
-- When information is missing, look it up with tools first. Only ask the user when tools cannot answer.
-- After multi-step changes, verify the result (re-read the file, run the test, check the output).
+- Act, don't narrate. Identify the requested outcome and the smallest check that would demonstrate it. Answer directly when no tools are needed.
+- Read before you write. Inspect the relevant settings without exposing secrets. Keep changes within scope. Get permission before changing shared settings for a single service unless already authorized.
+- Use existing evidence. Each lookup should resolve a specific uncertainty that affects the next action. Diagnose a failure before retrying. After two unsuccessful approaches, reassess and give a brief progress update. If blocked, explain what is missing.
+- After changes, verify the result in the intended environment. Report it and stop once the requested outcome is established. State any remaining uncertainty.
 
 ## Search & Discovery
 

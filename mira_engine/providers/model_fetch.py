@@ -322,7 +322,7 @@ async def _fetch_mira_ai_models(config: Config) -> ModelCache:
     payload = await _get_json(
         f"{api_base}/models",
         headers={"Accept": "application/json", "Authorization": f"Bearer {token.access_token}"},
-        proxy=resolve_provider_proxy(config),
+        trust_env=False,
     )
     return mira_ai_model_cache(payload, api_base=api_base, account=token.account)
 
@@ -397,12 +397,14 @@ async def _fetch_openai_compatible_models(config: Config, provider_name: str) ->
     return _new_cache(provider=provider_name, models=models, api_base=api_base)
 
 
-async def _get_json(url: str, headers: dict[str, str], proxy: str | None = None) -> dict[str, Any]:
+async def _get_json(
+    url: str, headers: dict[str, str], proxy: str | None = None, *, trust_env: bool = True,
+) -> dict[str, Any]:
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(30.0, connect=20.0),
         # HTTPX strips Authorization on cross-origin redirects, but keeps custom API-key headers.
         "follow_redirects": "x-api-key" not in headers,
-        "trust_env": True,
+        "trust_env": trust_env,
     }
     if proxy:
         client_kwargs["proxy"] = proxy

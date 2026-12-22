@@ -74,6 +74,11 @@ def html_to_markdown(html_text: str) -> str:
     return _normalize(_strip_tags(text))
 
 
+class WebSearchResults(str):
+    """Keep provider links separate from snippets for audited searches."""
+    rows: list[tuple[str, str, str]]
+
+
 class WebSearchTool(Tool):
     """Search the web via configured provider."""
 
@@ -157,7 +162,9 @@ class WebSearchTool(Tool):
             lines.append(f"{i}. {title}\n   {url}")
             if snippet:
                 lines.append(f"   {snippet}")
-        return "\n".join(lines)
+        result = WebSearchResults("\n".join(lines))
+        result.rows = rows
+        return result
 
     async def _search_brave(self, query: str, count: int) -> str:
         try:

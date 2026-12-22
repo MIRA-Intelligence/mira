@@ -16,7 +16,8 @@ RUN apt-get update && \
 WORKDIR /app
 
 # Install Python dependencies first (cached layer)
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE hatch_build.py ./
+COPY deploy/mira-server/ deploy/mira-server/
 RUN mkdir -p mira_engine mira_server bridge && touch mira_engine/__init__.py mira_server/__init__.py && \
     uv pip install --system --no-cache . && \
     rm -rf mira_engine mira_server bridge
@@ -25,7 +26,9 @@ RUN mkdir -p mira_engine mira_server bridge && touch mira_engine/__init__.py mir
 COPY mira_engine/ mira_engine/
 COPY mira_server/ mira_server/
 COPY bridge/ bridge/
-RUN uv pip install --system --no-cache .
+COPY scripts/sync_mira_faq.py scripts/
+RUN --mount=type=bind,source=vendor/mira-docs/docs,target=/app/vendor/mira-docs/docs \
+    uv pip install --system --no-cache .
 
 # Build the WhatsApp bridge
 WORKDIR /app/bridge

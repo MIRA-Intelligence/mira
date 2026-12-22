@@ -4,6 +4,8 @@ import json
 import os
 import stat
 import sys
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -12,6 +14,27 @@ from mira_engine.config import team_layer
 from mira_engine.config.loader import get_home_dir
 from mira_engine.config.schema import DEFAULT_ACCOUNT_BASE, DEFAULT_GATEWAY_BASE, Config
 from mira_engine.security import host_policy
+
+
+def test_installation_id_is_stable_per_home_across_logins(monkeypatch, tmp_path) -> None:
+    with ThreadPoolExecutor(max_workers=4) as threads:
+        ids = list(threads.map(lambda _: store.installation_id(), range(8)))
+    assert len(set(ids)) == 1
+    assert uuid.UUID(ids[0]).version == 4
+    path = get_home_dir() / "auth" / "mira-installation-id"
+    if sys.platform != "win32":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    store.save_token("mk_first", account_base=DEFAULT_ACCOUNT_BASE)
+    store.delete_token()
+    assert store.installation_id() == ids[0]
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "other"))
+    assert store.installation_id() != ids[0]
+
+
+def test_installation_id_recovers_from_invalid_contents() -> None:
+    old = store.installation_id()
+    (get_home_dir() / "auth" / "mira-installation-id").write_bytes(b"invalid")
+    assert store.installation_id() != old
 
 
 def test_token_lives_in_mira_home_auth_with_private_mode() -> None:

@@ -24,9 +24,10 @@ _GLOBAL_STATE_FILENAME = "plugin_state.json"
 _PROJECT_OVERRIDES_FILENAME = "plugin_overrides.json"
 _BUILTIN_PLUGIN_ID = "builtin-skills"
 _BUILTIN_PLUGIN_NAME = "Built-in Skills"
-# mira_engine/skills is the mira-skills submodule; only its builtin_skills/
-# ship with MIRA (its skills/ is the MIRA Hub catalogue, installed on demand).
-BUILTIN_SKILLS_DIR = Path(__file__).parent.parent / "skills" / "builtin_skills"
+# Engine-owned skills and the submodule share one set of built-in toggles.
+_ENGINE_DIR = Path(__file__).parent.parent
+ENGINE_SKILLS_DIR = _ENGINE_DIR / "builtin_skills"
+BUILTIN_SKILLS_DIR = _ENGINE_DIR / "skills" / "builtin_skills"
 _BUILTIN_MANIFEST_UNCACHED = object()
 _PLUGINS_CACHE_TTL_S = 5.0
 # Shared module-level cache keyed by resolved builtin_skills_dir path so each
@@ -211,24 +212,26 @@ class SkillPluginManager:
             self._builtin_manifest_cache = cached if cached is not None else _BUILTIN_MANIFEST_UNCACHED
             return cached
 
-        if not root.is_dir():
-            self._builtin_manifest_cache = _BUILTIN_MANIFEST_UNCACHED
-            return None
+        # A caller-supplied catalog stays isolated. Prefer the Engine copy
+        # during upgrades where the submodule still contains the same skill.
+        roots = (ENGINE_SKILLS_DIR, root) if root == BUILTIN_SKILLS_DIR else (root,)
+        install_dir = _ENGINE_DIR if root == BUILTIN_SKILLS_DIR else root
 
         skills: list[dict[str, Any]] = []
         groups_map: dict[str, set[str]] = {}
         seen: set[str] = set()
-        skill_files: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in _BUILTIN_SCAN_SKIP_DIRS and not d.startswith(".")
-            ]
-            if "SKILL.md" in filenames:
-                skill_files.append(Path(dirpath) / "SKILL.md")
-        for skill_file in sorted(skill_files):
-            rel = skill_file.relative_to(root)
+        skill_files: list[tuple[Path, Path]] = []
+        for catalog in roots:
+            for dirpath, dirnames, filenames in os.walk(catalog):
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d not in _BUILTIN_SCAN_SKIP_DIRS and not d.startswith(".")
+                ]
+                if "SKILL.md" in filenames:
+                    skill_files.append((catalog, Path(dirpath) / "SKILL.md"))
+        for catalog, skill_file in sorted(skill_files, key=lambda item: (item[0] != ENGINE_SKILLS_DIR, item[1])):
+            rel = skill_file.relative_to(catalog)
             parts = rel.parts
             if len(parts) < 2:
                 continue
@@ -243,7 +246,7 @@ class SkillPluginManager:
             skills.append({
                 "id": skill_id,
                 "name": skill_id,
-                "relative_path": str(rel),
+                "relative_path": str(skill_file.relative_to(install_dir)),
                 "group_ids": [group_id],
             })
 
@@ -264,7 +267,7 @@ class SkillPluginManager:
             "name": _BUILTIN_PLUGIN_NAME,
             "version": "1.0.0",
             "description": "Skills bundled with Mira.",
-            "install_path": str(root),
+            "install_path": str(install_dir),
             "groups": groups,
             "skills": skills,
         }
@@ -284,8 +287,8 @@ class SkillPluginManager:
             records.append(
                 (
                     builtin,
-                    self.builtin_skills_dir,
-                    {"type": "builtin", "path": str(self.builtin_skills_dir)},
+                    Path(builtin["install_path"]),
+                    {"type": "builtin", "path": builtin["install_path"]},
                 )
             )
         for plugin_dir in self._iter_plugin_dirs():

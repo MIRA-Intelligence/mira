@@ -2,6 +2,49 @@
 
 [Milestone 16](https://github.com/MIRA-Intelligence/mira/milestone/16) tracks the runtime changes.
 
+## How the default profile works
+
+New conversations start in **Auto**. The first user task triggers one short,
+tool-free request to the conversation model before the agent loads instructions.
+The request contains the first 4,096 characters of the task and a catalog of IDs
+and descriptions. The model chooses a listed profile. This extra call can use
+credits. A timeout (10 seconds), provider failure or invalid choice selects
+Normal. The agent stores the decision in the session before starting the task.
+
+* **Normal** covers general requests and loads `AGENTS.md`.
+* **Research** covers study design, literature and evidence analysis.
+* **Engineer** is for a delegated engineering goal with an observable end state
+  that calls for implementation, verification and iteration. Routine actions
+  such as installing software or running a test stay in **Normal**. Auto accepts
+  Engineer only if the same selection response quotes the requested outcome
+  from the first message. The engine discards the quote after checking it.
+  A manual Engineer choice requires no classification.
+* Custom profiles with a description are eligible. Their instructions stay out
+  of the selector request. Descriptions are required on save. Older profiles
+  without one remain available for manual use.
+* **Team** requires a manual choice because it activates multiple roles.
+
+Follow-ups, changes of topic, compaction and reloads retain the choice.
+A manual pin takes precedence. Re-enabling Auto restores the session decision,
+or Normal in a conversation that started manually. Existing chats without a
+decision keep Normal in Auto. A new session or `/new` starts fresh. A native
+scientific module or interactive plan uses Research in Auto without changing
+the chat decision. No selection grants permissions or changes execution mode.
+
+The profiles API reports `auto_profile_scope`, eligible IDs in `auto_profiles`,
+and `builtin_descriptions`. The selector remains `auto` on the wire. Responses
+include `effective_agent_profile`, and history includes the saved `auto_profile`.
+The selector prompt and response are not added to conversation history.
+
+## Live status
+
+A foreground UI turn reports selection, model requests, retry waits, tool starts
+and the arrival of non-visible model fragments. Counts are sampled at most once
+every two seconds during continuous streaming. The live frames contain no model
+text, command arguments or tool output. They do not enter chat history.
+After 15 seconds without an update the UI shows how long output has been quiet.
+A heartbeat alone does not clear this notice. The turn may still be running.
+
 ## What happens during a turn
 
 `BaseAgentLoop` and `AgentRunner` each create a fresh `GuardEngine` per invocation.
@@ -26,11 +69,23 @@ iteration budget; a workflow checkpoint, not the repeat counter, crosses turns.
 * Ordinary Quick Chat delegation (`spawn` and `consult`) inherits the chat
   working directory without creating a project. Verified assignments still
   take their root from the workflow contract.
-* `agent.guard` events carry a reason, action and step, not arguments or file
-  contents. Repeated failures, cycles, sustained exploration, low result
-  diversity and overlapping reads are **shadow** observations. They do not stop
-  an agent or run another model. A novel output is not a correctness verdict.
-* Authorized reads still execute. Two intact reads of the same complete text
+* After 6 successful lookups Mira asks the model to use existing evidence.
+  After 10 it asks which missing fact would change the next action. These
+  counts include file and web tools and recognized foreground shell
+  inspections. Mixed commands, tests, builds, jobs and opaque shell scripts
+  cannot establish a stalled window. The classifier never authorizes a call.
+* At each 15-lookup checkpoint, a pause requires 12 consecutive recognized
+  inspections with at most 3 distinct result digests or a repeating sequence
+  of 2 to 4 call/result pairs seen three times. Further lookups pause for
+  one model step. A successful write, a new stage or user steering resets
+  the search counters. An opaque shell command invalidates the evidence
+  window while retaining the counts for early reminders. Novel searches
+  can continue within the usual budget.
+* Three consecutive identical errors prompt a diagnosis. Reminders are
+  transient provider input. Blocked attempts retain an explicit tool receipt.
+  `agent.guard` records reason, action and step without arguments or file
+  contents. The numeric checkpoints are Mira policies.
+* Outside a guard refusal, authorized reads still execute. Two intact reads of the same complete text
   file, same version and same range can share one copy in the provider request.
   Reuse requires a visible anchor after context trimming; it never alters the
   actual tool return value. A changed file or potential mutation invalidates reuse.
@@ -49,30 +104,56 @@ question cannot load a skill, claim a worker's receipt or complete the
 workflow. Different chats and workers of the same coordinator still run
 concurrently. This is not a cross-process or filesystem lock.
 
-Quick Chat messages have a fresh `turn_id` and, while busy, a `busy_action`:
+Quick Chat gives each message a fresh `turn_id`. While a task is running,
+the composer sends one of three `busy_action` values. Selecting a mode has
+no effect until the user sends, and the selection resets after each send.
 
-* `ask` (also the default for plain text from older clients): make one
-  tool-free model request with the question and a bounded snapshot of the
-  current stage, tool and child statuses. No transcript, raw provider errors
-  or tool results are sent. Only the UI transcript gets the side exchange.
-* `steer`: deliver text once as user input to the current coordinator at
-  its next step. An active `wait_subagents` yields running statuses without
-  killing workers. Already-running commands are not rolled back. The request
-  does not reset the step budget or bypass any gate.
-* `queue`: start a normal writer after prior writers finish, in arrival order.
-  Attachments and explicitly selected skills use this path. A paused workflow
-  checkpoint is not handed to an unrelated queued task: the user is asked to
-  open a new chat instead. The queue is in memory, not a durable scheduler.
+* **Steer (调整)** is the default. `steer` delivers text once to the current
+  coordinator at its next step. An active `wait_subagents` yields running
+  statuses while workers continue. The same turn retains its step budget
+  and completion checks.
+* **Queue (排队)** uses `queue` to start a new turn after earlier work finishes.
+  Commands, attachments and explicitly selected skills use this path. A paused
+  workflow checkpoint blocks unrelated queued work. The queue lives in memory.
+* **Interrupt (打断)** sends `interrupt` with the active `target_turn_id`.
+  The engine reserves the next slot, stops that turn and drains its child
+  jobs. The new question then starts a fresh turn in the same chat, ahead
+  of previously queued work. Completed file changes remain in place.
 
-`target_turn_id` binds an ask or correction to a writer. Stale side requests
-never become writes. Replies and acknowledgements have `_side_reply: true`
-and `parent_turn_id`, not writer lifecycle events. An explicit Quick Chat
-stop frame targets its `turn_id`; a late stop cannot cancel the next writer.
+Older clients can use `ask` for a tool-free question about a bounded snapshot
+of stage, tool and child statuses. Plain text from clients without an explicit
+action still defaults to `ask` while busy. Only the UI transcript gets this
+side exchange.
+
+`target_turn_id` binds a request to the intended writer. Stale requests
+cannot affect a successor. Side replies use `_side_reply: true` and
+`parent_turn_id`. A successful interrupt emits the old turn's finish and
+the new turn's start. The separate Stop button only stops its target.
 The session-wide `/stop` command still includes queued work.
 
 Codex disconnects before the first response use the provider's standard
 bounded retries. A protocol failure after response headers is not replayed,
 including via the image-stripping fallback.
+
+## Skill instructions across turns
+
+A skill history entry records a load of instructions. An entry for
+`segmentation` alone says nothing about whether the segmentation server ran.
+The Engine keeps the transcript and tool results on disk. When preparing a
+request for another task, it replaces earlier on-demand skill bodies with short
+receipts in the model's copy. Always-on skills remain in the system prompt.
+
+An explicit continuation such as “继续刚才的任务” can reuse skills from
+the preceding task. An unfinished workflow can also retain the skill owning
+its checkpoint. A queued task or interrupt starts without that inheritance.
+Answers submitted through `ask_user` stay in the same running turn.
+
+When consolidation or the history window removes an eligible instruction,
+the Engine restores it through the same persisted tool-message pair used for
+manual selection. The history shows one context restoration (`recent` on
+the wire). Later turns reuse that pair while it remains in view. Restorations
+are limited to 20,000 characters per skill and 40,000 in total, newest first.
+After changing topics, select the skill again to explicitly restart it.
 
 ## Opt into a verified assignment
 

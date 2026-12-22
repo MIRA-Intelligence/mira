@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 import json_repair
 
+from mira_engine.bus.activity import report_activity
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.nvidia_gateway import normalize_api_base
 from mira_engine.providers.reasoning import reasoning_options
@@ -609,6 +610,10 @@ class NvidiaProvider(LLMProvider):
                         text = self._extract_text_content(delta.get("content")) if isinstance(delta, dict) else None
                         if text:
                             await on_content_delta(text)
+                        elif isinstance(delta, dict) and any(
+                            delta.get(k) for k in ("reasoning_content", "reasoning", "tool_calls")
+                        ):
+                            await report_activity("receiving")
         except asyncio.TimeoutError:
             return LLMResponse(
                 content=f"Error calling NVIDIA API: stream stalled for more than {int(idle_timeout)} seconds",

@@ -302,12 +302,34 @@ jobs:
                       proc.wait(timeout=10)
           PY
 
+      # Keep the standalone executable. The desktop app needs a relocatable
+      # directory so service commands never unpack the runtime on startup.
+      - name: Build macOS desktop Engine (onedir)
+        if: runner.os == 'macOS'
+        env:
+          MIRA_MACOS_ONEDIR: '1'
+        run: |
+          pyinstaller --clean --workpath build/mac-work --distpath build/mac-dist mira-engine.spec
+          test -x build/mac-dist/mira-engine/mira-engine
+          test -s build/mac-dist/mira-engine/_internal/base_library.zip
+          test -x build/mac-dist/mira-engine/_internal/uv
+
       - name: Verify packaged CA roots and HTTPS / Mesh WSS trust
         # Install the local test CA helper only after packaging. No certificate
         # or test helper is added to the distributed application.
         run: |
           python -m pip install "trustme>=1.2,<2"
           python scripts/smoke_frozen_tls.py
+
+      - name: Smoke test macOS desktop Engine
+        if: runner.os == 'macOS'
+        env:
+          MIRA_FROZEN_ENGINE: build/mac-dist/mira-engine/mira-engine
+        run: |
+          python scripts/smoke_frozen_tls.py
+          # Typer can still split option names with ANSI styling under GITHUB_ACTIONS.
+          help_text=$(TERM=dumb NO_COLOR=1 COLUMNS=120 "$MIRA_FROZEN_ENGINE" install-service --help)
+          grep -F -- '--checked-update' <<< "$help_text"
 
       - name: Collect release artifacts
         shell: bash
@@ -336,6 +358,10 @@ jobs:
             lipo dist/mira-engine -verify_arch "$ARCH"
             lipo bundled/uv -verify_arch "$ARCH"
             cp dist/mira-engine release-artifacts/mira-engine-macos-${ARCH}
+            lipo build/mac-dist/mira-engine/mira-engine -verify_arch "$ARCH"
+            lipo build/mac-dist/mira-engine/_internal/uv -verify_arch "$ARCH"
+            # Preserve PyInstaller framework symlinks and executable modes through Actions.
+            COPYFILE_DISABLE=1 tar -czf "release-artifacts/mira-engine-macos-${ARCH}-onedir.tar.gz" -C build/mac-dist mira-engine
           else
             cp dist/mira-engine release-artifacts/mira-engine-linux-x86_64
           fi
@@ -349,6 +375,7 @@ jobs:
         with:
           name: mira-engine-${{ matrix.os }}
           path: release-artifacts/*
+          if-no-files-found: error
 
   publish-pypi:
     needs: build-and-test
@@ -400,6 +427,11 @@ jobs:
           from hashlib import sha256
           from pathlib import Path
 
+          for arch in ("arm64", "x86_64"):
+              for suffix in ("", "-onedir.tar.gz"):
+                  artifact = Path("release-assets") / f"mira-engine-macos-{arch}{suffix}"
+                  if not artifact.is_file() or not artifact.stat().st_size:
+                      raise SystemExit(f"Missing macOS Engine artifact: {artifact}")
           out = []
           for path in sorted(Path("release-assets").glob("*")):
               if path.is_file():

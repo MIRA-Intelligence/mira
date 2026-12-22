@@ -137,3 +137,67 @@ def test_grammatical_words_alone_are_not_task_evidence(tmp_path):
     assert loader._score_skill_match(query_lc='a greeting with kindness',
         query_tokens=loader._tokenize('a greeting with kindness'), skill_name='sheet-helper',
         skill_text='a spreadsheet with formulas') == 0
+
+
+@pytest.mark.parametrize('loop_class', [BaseAgentLoop, ResearchAgentLoop])
+@pytest.mark.parametrize('boundary', ['compaction', 'window'])
+async def test_task_scoped_skill_recovery_and_topic_switch(tmp_path, monkeypatch, loop_class, boundary):
+    monkeypatch.setenv('MIRA_HOME', str(tmp_path / 'home'))
+    provider = CapturingProvider()
+    loop = loop_class(bus=MessageBus(), provider=provider, workspace=tmp_path,
+                      model='dummy/routing', channels_config=ChannelsConfig())
+    loop.context.skills = make_loader(tmp_path)
+    session = loop.sessions.get_or_create('ui:chat')
+    loads = []
+
+    async def audit(details):
+        if details.get('loaded'):
+            loads.append((details['skill_name'], details['source']))
+
+    async def turn(text, expected, **meta):
+        await loop._process_message(InboundMessage(
+            channel='ui', sender_id='u', chat_id='chat', content=text,
+            metadata={'run_mode': 'manual', **meta},
+        ), audit_hook=audit)
+        request = provider.messages[-1]
+        assert 'scan-helper instructions' not in request[0]['content']
+        assert sum('scan-helper instructions' in str(m.get('content')) for m in request) == expected
+
+    await turn('Segment MRI', 1, selected_skill_ids=['scan-helper'])
+    await turn('继续之前的任务', 1)
+    assert loads == [('scan-helper', 'manual')]
+    if boundary == 'compaction':
+        session.last_consolidated = len(session.messages)
+    else:
+        loop.memory_window = 2
+        loop._consolidating.add('ui:chat')
+    await turn('继续', 1)
+    loop.memory_window = 100
+    await turn('please continue', 1)
+    assert loads == [('scan-helper', 'manual'), ('scan-helper', 'recent')]
+    await turn('翻译会议通知', 0)
+    assert session.metadata['_recent_skills'] == []
+    # Original results remain available for transcript replay.
+    assert sum('scan-helper instructions' in str(m.get('content')) for m in session.messages) == 2
+    session.last_consolidated = len(session.messages)
+    await turn('帮我算 15 + 26', 0)
+    await turn('继续', 0)
+    assert len(loads) == 2
+    await turn('重新执行分割', 1, selected_skill_ids=['scan-helper'])
+    assert loads[-1] == ('scan-helper', 'manual')
+    assert len(provider.messages) == 8
+
+
+@pytest.mark.parametrize('loop_class', [BaseAgentLoop, ResearchAgentLoop])
+async def test_background_message_does_not_inherit_an_old_skill(tmp_path, monkeypatch, loop_class):
+    monkeypatch.setenv('MIRA_HOME', str(tmp_path / 'home'))
+    provider = CapturingProvider()
+    loop = loop_class(bus=MessageBus(), provider=provider, workspace=tmp_path,
+                      model='dummy/routing', channels_config=ChannelsConfig())
+    loop.context.skills = make_loader(tmp_path)
+    session = loop.sessions.get_or_create('ui:chat')
+    session.metadata['_invoked_skills'] = ['scan-helper']
+    await loop._process_message(InboundMessage(
+        channel='system', sender_id='worker', chat_id='ui:chat', content='Background search finished',
+    ))
+    assert 'scan-helper instructions' not in str(provider.messages[-1])

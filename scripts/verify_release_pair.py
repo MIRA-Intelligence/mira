@@ -40,6 +40,8 @@ def validate_pair(agent: dict, ui: dict, compatibility: dict, agent_tag: str, ui
     required_engine = {"SHA256SUMS.txt", "mira-engine-linux-x86_64", "mira-engine-windows-x86_64.zip"}
     if requires_intel_mac(agent_version):
         required_engine.update({"mira-engine-macos-arm64", "mira-engine-macos-x86_64"})
+    if tuple(map(int, agent_version.partition("rc")[0].split("."))) >= (0, 6, 2):
+        required_engine.update(f"mira-engine-macos-{arch}-onedir.tar.gz" for arch in ("arm64", "x86_64"))
     if not required_engine <= engine_assets or not any(n.startswith("mira-engine-macos-") for n in engine_assets):
         raise ValueError("missing engine executable/checksum assets")
     if not any(n.startswith(f"mira_engine-{agent_version}-") and n.endswith(".whl") for n in engine_assets):

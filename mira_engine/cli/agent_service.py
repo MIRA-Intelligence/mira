@@ -1339,6 +1339,25 @@ class LaunchdServiceManager(LocalServiceManager):
             return f"cannot verify launchd service definition: {exc}"
         return None
 
+    def checked_update(
+        self, host: str, port: int, home: str | None, config_path: str | None,
+    ) -> tuple[int, str]:
+        """Check the old registration and replace it in one lifecycle transaction."""
+        if home and Path(home).expanduser().resolve() != Path.home().resolve():
+            return EXIT_ERROR, "Cannot update another user's LaunchAgent"
+        plist = self.launchd_plist_path()
+        with interprocess_lock(plist.with_suffix(".lifecycle"), timeout=1):
+            # Do not run status()'s HTTP probes against a gateway being replaced.
+            result = self._run_launchctl("print", self._service_target)
+            if result.returncode not in {0, 113}:
+                return EXIT_ERROR, result.stderr.strip() or "launchctl query failed"
+            if result.returncode == 0 and not plist.is_file():
+                return EXIT_ERROR, "Cannot verify ownership of the loaded LaunchAgent without its plist"
+            error = self._ownership_error()
+            if error:
+                return EXIT_ERROR, error
+            return self.install_service(host=host, port=port, home=home, config_path=config_path)
+
     def _wait_for_service_unloaded(self, timeout_s: float = 15.0) -> bool:
         """Poll until the LaunchAgent is no longer registered in our domain.
 
@@ -1708,14 +1727,20 @@ def install_service(
         "--config",
         help="Config path for Windows service environment.",
     ),
+    checked_update: bool = typer.Option(False, "--checked-update", help="Verify launchd ownership before replacing the service."),
 ) -> None:
     try:
-        code, message = _manager_for_home(home).install_service(
-            host=host,
-            port=port,
-            home=home,
-            config_path=config_path,
-        )
+        if checked_update:
+            # Read the same MIRA_HOME as status, even for a custom desktop profile.
+            manager = _manager()
+            if not isinstance(manager, LaunchdServiceManager):
+                code, message = EXIT_ERROR, "--checked-update requires launchd"
+            else:
+                code, message = manager.checked_update(host, port, home, config_path)
+        else:
+            code, message = _manager_for_home(home).install_service(
+                host=host, port=port, home=home, config_path=config_path,
+            )
     except (OSError, RuntimeError, ValueError, psutil.Error, subprocess.SubprocessError) as exc:
         code, message = EXIT_ERROR, f"install-service failed: {exc}"
     console.print(message)

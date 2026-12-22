@@ -186,6 +186,10 @@ class _FsTool(Tool):
         self._runtime_allowed_dir.set(None)
         self._runtime_extra_allowed_dirs.set(None)
 
+    def set_default_cwd(self, path: Path | None) -> None:
+        """Resolve relative Quick Chat paths like exec, keeping the existing access rules."""
+        self._runtime_workspace.set(path)
+
     def _current_workspace(self) -> Path | None:
         if own := outbound.own_private_chat_dir():
             return own

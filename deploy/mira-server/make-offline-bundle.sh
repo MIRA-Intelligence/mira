@@ -96,6 +96,8 @@ if [[ -z $WHEEL ]]; then
 	[[ -f $REPO/pyproject.toml ]] || die "run this from a mira checkout, or pass --wheel"
 	[[ -f $REPO/mira_engine/skills/README.md ]] \
 		|| die "the skills are missing: git -C $REPO submodule update --init --depth 1 mira_engine/skills"
+	[[ -f $REPO/vendor/mira-docs/docs/variables.md ]] \
+		|| die "the manual is missing: git -C $REPO submodule update --init --depth 1 vendor/mira-docs"
 	say "building the mira-engine wheel from $REPO"
 	# Release tags give the version; a checkout without one gets --pretend-version.
 	if git -C "$REPO" describe --tags --exact-match --match 'v*' >/dev/null 2>&1; then

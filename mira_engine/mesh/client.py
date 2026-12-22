@@ -16,6 +16,7 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
+from mira_engine.mesh.account_bridge import PINNED_ACCOUNT_DOMAIN
 from mira_engine.mesh.auth import normalize_hub_url
 from mira_engine.mesh.crypto import MeshCryptoError, MeshIdentity
 from mira_engine.mesh.executor import MeshToolExecutor
@@ -79,8 +80,10 @@ def _build_client_ssl(hub_url: str, tls_ca: str = "") -> ssl.SSLContext | None:
     return ssl.create_default_context()
 
 
-def _is_lan_or_loopback_url(url: str) -> bool:
+def bypass_proxy(url: str) -> bool:
     host = (urlparse(url).hostname or "").strip().lower()
+    if host == PINNED_ACCOUNT_DOMAIN or host.endswith(f".{PINNED_ACCOUNT_DOMAIN}"):
+        return True
     if not host or host == "localhost" or host.endswith(".local"):
         return True
     try:
@@ -108,7 +111,7 @@ async def pair_with_hub(
         "open_timeout": timeout_s,
         "max_size": DEFAULT_MAX_FRAME_BYTES,
     }
-    if _is_lan_or_loopback_url(url):
+    if bypass_proxy(url):
         connect_kwargs["proxy"] = None
     try:
         async with connect(url, **connect_kwargs) as ws:
@@ -350,7 +353,7 @@ class MeshNodeClient:
                 "max_size": self.max_frame_bytes,
                 "ping_interval": None,
             }
-            if _is_lan_or_loopback_url(self.hub_url):
+            if self.use_bearer_header or bypass_proxy(self.hub_url):
                 connect_kwargs["proxy"] = None
             if self.use_bearer_header and self.token:
                 connect_kwargs["additional_headers"] = {"Authorization": f"Bearer {self.token}"}

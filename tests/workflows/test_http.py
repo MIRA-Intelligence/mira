@@ -310,3 +310,31 @@ async def test_events_from_agent_tool_services_reach_subscribers(tmp_path: Path)
     finally:
         await api.close()
         await client.close()
+
+
+async def test_literature_catalog_keeps_keys_private(workflow_client, tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_HOME", str(tmp_path / "home"))
+    url = "/api/workflow/v1/literature/sources"
+    payload = {"label": "Web of Science", "kind": "wos", "api_key": "never-return-this"}
+    response = await workflow_client.post(url, json=payload)
+    data = await response.json()
+    assert response.status == 200 and "never-return-this" not in str(data)
+    key = data["changed"]
+    assert (await workflow_client.post(url, json=payload)).status == 400
+    update = await workflow_client.put(f"{url}/{key}", json={"kind": "wos", "label": "WoS"})
+    assert update.status == 200
+    stored = await (await workflow_client.get(url)).json()
+    assert stored["sources"] == [{"key": key, "label": "WoS", "kind": "wos"}]
+    runs = "/api/workflow/v1/projects/PRJ-api/runs"
+    body = {"command_id": "create", "module_type": "initiation",
+            "module_data": {"literature_review": {"enabled": True, "sources": [key], "custom": {"bad": payload}}}}
+    created = await (await workflow_client.post(runs, json=body)).json()
+    run = await (await workflow_client.get(f"{runs}/{created['run_id']}")).json()
+    assert "never-return-this" not in str(run)
+    assert run["module_data"]["literature_review"]["custom"][key]["label"] == "WoS"
+    fake = await workflow_client.post(f"{runs}/{created['run_id']}/commands",
+                                      json={"command_type": "record_literature_search"})
+    assert fake.status == 403
+    assert (await workflow_client.delete(f"{url}/{key}")).status == 200
+    assert (await (await workflow_client.get(url)).json())["sources"] == []
+    assert (await workflow_client.post(runs, json={**body, "command_id": "missing"})).status == 422
