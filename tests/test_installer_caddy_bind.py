@@ -12,7 +12,7 @@ import pytest
 pytestmark = pytest.mark.skipif(
     os.name == "nt" or not shutil.which("bash"), reason="Ubuntu installer shell helpers"
 )
-SOURCE = (Path(__file__).parents[1] / "deploy/mira-server/install.sh").read_text()
+SOURCE = (Path(__file__).parents[1] / "deploy/mira-server/install.sh").read_text(encoding="utf-8")
 
 
 def function(name):
