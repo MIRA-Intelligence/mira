@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: Optional version for a build-only rehearsal (X.Y.Z or X.Y.ZrcN)
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -34,6 +39,30 @@ jobs:
       - name: Ensure git tags are available for versioning
         shell: bash
         run: git fetch --force --tags
+
+      - name: Resolve release or rehearsal version
+        shell: bash
+        env:
+          REHEARSAL_VERSION: ${{ inputs.release_version }}
+        run: |
+          python <<'PYVERSION'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ.get("REHEARSAL_VERSION", "")
+          tagged = os.environ.get("GITHUB_REF_TYPE") == "tag"
+          if tagged:
+              version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          if version:
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?", version):
+                  raise SystemExit("Expected X.Y.Z or X.Y.ZrcN")
+              with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env:
+                  env.write(f"MIRA_EXPECT_ENGINE_VERSION={version}\n")
+                  if not tagged:
+                      env.write(f"SETUPTOOLS_SCM_PRETEND_VERSION={version}\n")
+              print(f"Expected Engine version: {version}; tagged={tagged}")
+          PYVERSION
 
       # On Intel, cryptography may build from source. Linking it dynamically
       # collides with Python's different libssl.3.dylib in the frozen app.
@@ -109,8 +138,9 @@ jobs:
           version = importlib_metadata.version("mira-engine")
           if version == "0.0.0":
               raise SystemExit("mira-engine metadata version resolved to 0.0.0")
-          if os.environ.get("GITHUB_REF_TYPE") == "tag" and version != os.environ["GITHUB_REF_NAME"].removeprefix("v"):
-              raise SystemExit(f"Package version {version} does not match release tag")
+          expected = os.environ.get("MIRA_EXPECT_ENGINE_VERSION")
+          if expected and version != expected:
+              raise SystemExit(f"Package version {version} does not match expected {expected}")
           print(f"Resolved mira-engine metadata version: {version}")
           PY
 
@@ -246,7 +276,7 @@ jobs:
               agent_version = version_payload.get("agent_version")
               if not agent_version or agent_version == "0.0.0":
                   raise RuntimeError(f"unexpected standalone version payload: {version_payload}")
-              if os.environ.get("GITHUB_REF_TYPE") == "tag" and agent_version != os.environ["GITHUB_REF_NAME"].removeprefix("v"):
+              if os.environ.get("MIRA_EXPECT_ENGINE_VERSION") and agent_version != os.environ["MIRA_EXPECT_ENGINE_VERSION"]:
                   raise RuntimeError(f"standalone version does not match release tag: {version_payload}")
               if version_payload.get("api_contract") != "v1":
                   raise RuntimeError(f"unexpected api contract payload: {version_payload}")
@@ -301,6 +331,10 @@ jobs:
                       proc.kill()
                       proc.wait(timeout=10)
           PY
+
+      - name: Smoke test Windows desktop session
+        if: runner.os == 'Windows'
+        run: python scripts/smoke_desktop_session.py dist/mira-engine/mira-engine.exe
 
       # Keep the standalone executable. The desktop app needs a relocatable
       # directory so service commands never unpack the runtime on startup.
@@ -380,7 +414,7 @@ jobs:
   publish-pypi:
     needs: build-and-test
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     environment: pypi
     permissions:
       id-token: write
@@ -411,7 +445,7 @@ jobs:
   publish-release:
     needs: build-and-test
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
