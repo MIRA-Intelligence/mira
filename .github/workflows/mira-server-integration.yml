@@ -229,21 +229,9 @@ jobs:
           diff <(awk '/^# ---- begin common/,/^# ---- end common ----/' deploy/mira-server/install.sh) \
                <(awk '/^# ---- begin common/,/^# ---- end common ----/' deploy/mira-server/uninstall.sh)
 
-      - name: Reserve HTTP ports on the disposable installer runner
+      - name: Record existing HTTP listeners
         run: |
           sudo ss -ltnp '( sport = :80 or sport = :443 )'
-          # The installer job owns this VM. Keep preinstalled web servers from
-          # occupying Caddy's ports, including during apt package setup.
-          for service in nginx.service apache2.service; do
-            if systemctl cat "$service" >/dev/null 2>&1; then
-              sudo systemctl mask --now "$service"
-            fi
-          done
-          if [[ -n $(sudo ss -H -ltn '( sport = :80 or sport = :443 )') ]]; then
-            sudo ss -ltnp '( sport = :80 or sport = :443 )'
-            echo '::error::Installer CI requires free HTTP/HTTPS ports on its disposable runner'
-            exit 1
-          fi
 
       - name: Test account and LAN address
         run: |
@@ -257,7 +245,7 @@ jobs:
         run: |
           set +e
           sudo env MIRA_INSTALLER_FAIL_AT=launcher bash deploy/mira-server/install.sh -y \
-            --source "$PWD" --mode lan --ip "$LAN_IP" --users alice --admins alice \
+            --source "$PWD" --mode lan --ip "$LAN_IP" --bind-ip "$LAN_IP" --users alice --admins alice \
             --local-accounts yes --limits 8G,200%,3210 --ufw no
           code=$?
           set -e
@@ -272,6 +260,8 @@ jobs:
           grep -q 'Mira engine and Mira Server in /opt/mira: ok, skipped' /tmp/resume.txt
           grep -q '^\[5/15\] Engine launcher and sudoers rules$' /tmp/resume.txt
           sudo grep -q '^S_status=complete$' /var/lib/mira-server-installer/state
+          sudo grep -q "^S_bind_ip=$LAN_IP$" /var/lib/mira-server-installer/state
+          sudo grep -q "bind $LAN_IP" /etc/caddy/Caddyfile
           test -x /usr/local/sbin/mira-server-uninstall
 
       - name: Check the installed server
@@ -399,7 +389,8 @@ jobs:
           # From here on only apt (the Ubuntu mirror) is reachable.
           printf '127.0.0.1 %s\n' pypi.org files.pythonhosted.org github.com api.github.com \
             objects.githubusercontent.com release-assets.githubusercontent.com dl.cloudsmith.io | sudo tee -a /etc/hosts
-          sudo bash "$bundle/install.sh" -y --mode lan --ip "$LAN_IP" --users alice \
+          # Keep the runner's loopback outbound proxy on 127.0.0.2:443 intact.
+          sudo bash "$bundle/install.sh" -y --mode lan --ip "$LAN_IP" --bind-ip "$LAN_IP" --users alice \
             --local-accounts yes --limits none --ufw no | tee /tmp/offline.txt
           sudo grep -q "^S_source=${bundle}wheels/mira_engine-0.3.5.dev0-py3-none-any.whl$" /var/lib/mira-server-installer/state
           sudo grep -q "^S_wheels=${bundle}wheels$" /var/lib/mira-server-installer/state

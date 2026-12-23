@@ -369,6 +369,8 @@ options below (or the answers saved by an earlier run) are used.
                              domain with a Let's Encrypt certificate; proxy:
                              your own reverse proxy or SSH tunnels only
   --ip ADDRESS               LAN address clients use (lan mode)
+  --bind-ip ADDRESS          Optional local IPv4 interface for Caddy; an empty
+                             value restores listening on all interfaces
   --domain NAME              Public domain (public mode)
   --email ADDRESS            ACME account e-mail (public mode, optional)
   --public-url URL           URL clients use (proxy mode)
@@ -405,7 +407,7 @@ parse_args() {
 		-y | --non-interactive) INTERACTIVE=0 ;;
 		--upgrade) UPGRADE=1 ;;
 		-h | --help) usage; exit 0 ;;
-		--mode | --ip | --domain | --email | --public-url | --source | --wheels | --version | --ref | --pretend-version | \
+		--mode | --ip | --bind-ip | --domain | --email | --public-url | --source | --wheels | --version | --ref | --pretend-version | \
 			--users | --admins | --local-accounts | --sssd-gpo | --limits | --network | --ufw)
 			(($# >= 2)) || { printf 'Missing value for %s\n' "$1" >&2; exit 2; }
 			OPT[${1#--}]=$2
@@ -587,8 +589,17 @@ ask_source() {
 	fi
 }
 
+valid_bind_ip() {
+	local octet octets=()
+	[[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+	IFS=. read -r -a octets <<<"$1"
+	for octet in "${octets[@]}"; do
+		[[ $octet == 0 || $octet != 0* ]] && ((10#$octet <= 255)) || return 1
+	done
+}
+
 ask_mode() {
-	local mode=${OPT[mode]:-${S_mode:-lan}} ip domain email url items=() address
+	local mode=${OPT[mode]:-${S_mode:-lan}} ip domain email url items=() address bind_ip
 	if [[ -z ${OPT[mode]:-} ]]; then
 		mode=$(ui_menu "How will clients reach Mira Server?" "$mode" \
 			lan "Local network: HTTPS on this host's IP address, no domain needed" \
@@ -627,6 +638,10 @@ ask_mode() {
 	*) fail_input "--mode must be lan, public or proxy" ;;
 	esac
 	state_set mode "$mode"
+	bind_ip=${OPT[bind-ip]-${S_bind_ip:-}}
+	[[ $mode != proxy ]] || bind_ip=""
+	[[ -z $bind_ip ]] || valid_bind_ip "$bind_ip" || fail_input "'$bind_ip' is not an IPv4 bind address"
+	state_set bind_ip "$bind_ip"
 }
 
 ask_accounts() {
@@ -1202,6 +1217,7 @@ render_caddy_site() {
 	local address
 	if [[ $S_mode == lan ]]; then address="https://$S_ip"; else address=$S_domain; fi
 	printf '%s {\n' "$address"
+	[[ -z ${S_bind_ip:-} ]] || printf '\tbind %s\n' "$S_bind_ip"
 	[[ $S_mode == lan ]] && printf '\ttls internal\n'
 	printf '%s\n' $'\treverse_proxy 127.0.0.1:8740 {' \
 		$'\t\t# Streaming responses (chat, SSE) pass through unbuffered.' \
