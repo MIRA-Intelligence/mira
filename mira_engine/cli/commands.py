@@ -1401,7 +1401,7 @@ def gateway(
     console.print(f"{__logo__} Starting mira gateway on {gateway_host}:{gateway_port}...")
     _sync_workspace_templates_or_exit(config.workspace_path)
     bus = MessageBus()
-    provider = _make_gateway_provider(config)
+    provider = _make_gateway_provider_at_startup(config, desktop=desktop_session.active())
     provider_factory = lambda model: _make_gateway_provider(config, model)
     default_tz = config.agents.defaults.timezone
     session_manager = SessionManager(config.workspace_path)
@@ -1714,6 +1714,30 @@ def gateway(
     finally:
         shutdown.restore()
         engine_lease.release()
+
+
+def _make_gateway_provider_at_startup(config: Config, *, desktop: bool):
+    if not desktop or not config.channels.ui.enabled:
+        return _make_gateway_provider(config)
+    # aiohttp builds TLS contexts while the selected provider loads its SDK.
+    # Only module loading runs in the worker. Channel construction, callbacks,
+    # and Agent initialization retain their original main-thread ordering.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-import") as pool:
+        ui_import = pool.submit(_prefetch_ui_channel)
+        provider = _make_gateway_provider(config)
+        ui_import.result()
+    return provider
+
+
+def _prefetch_ui_channel() -> None:
+    try:
+        import importlib
+
+        importlib.import_module("mira_engine.channels.ui")
+    except Exception:
+        # ChannelManager retains responsibility for reporting an unavailable
+        # channel. A speculative import must not change its error semantics.
+        logger.debug("UI channel preload failed; channel discovery will report the error")
 
 
 def _refuse_exposed_remote_engine(gateway_host: str) -> None:

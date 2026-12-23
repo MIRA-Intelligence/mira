@@ -41,3 +41,49 @@ def test_setup_provider_does_not_load_unused_sdk():
              "c.agents.defaults.model = 'custom/mira-ui-bundle-setup'; "
              "assert isinstance(make_provider(c), BundleSetupRequiredProvider); "
              "assert 'openai' not in sys.modules")
+
+
+def test_desktop_import_overlaps_provider_and_finishes_before_return(monkeypatch):
+    import threading
+    from mira_engine.cli import commands
+    from mira_engine.config.schema import Config
+
+    config = Config()
+    config.channels.ui.enabled = True
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    caller = threading.get_ident()
+    provider = object()
+
+    def prefetch():
+        assert threading.get_ident() != caller
+        started.set()
+        assert release.wait(5)
+        finished.set()
+
+    def make_provider(_):
+        assert threading.get_ident() == caller
+        assert started.wait(5)
+        assert not finished.is_set()
+        release.set()
+        return provider
+
+    monkeypatch.setattr(commands, "_prefetch_ui_channel", prefetch)
+    monkeypatch.setattr(commands, "_make_gateway_provider", make_provider)
+    assert commands._make_gateway_provider_at_startup(config, desktop=True) is provider
+    assert finished.is_set()
+
+
+def test_non_desktop_and_disabled_ui_keep_sequential_startup(monkeypatch):
+    from mira_engine.cli import commands
+    from mira_engine.config.schema import Config
+
+    config = Config()
+    provider = object()
+    monkeypatch.setattr(commands, "_make_gateway_provider", lambda _: provider)
+    def unexpected():
+        raise AssertionError("UI preload should not run")
+    monkeypatch.setattr(commands, "_prefetch_ui_channel", unexpected)
+    config.channels.ui.enabled = True
+    assert commands._make_gateway_provider_at_startup(config, desktop=False) is provider
+    config.channels.ui.enabled = False
+    assert commands._make_gateway_provider_at_startup(config, desktop=True) is provider
