@@ -1,5 +1,7 @@
 """CLI commands for mira."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
@@ -25,14 +27,6 @@ if sys.platform == "win32":
             pass
 
 import typer
-from prompt_toolkit import PromptSession
-from prompt_toolkit.completion import Completer, Completion
-from prompt_toolkit.document import Document as PtDocument
-from prompt_toolkit.formatted_text import HTML
-from prompt_toolkit.history import FileHistory
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.keys import Keys
-from prompt_toolkit.patch_stdout import patch_stdout
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
@@ -62,14 +56,28 @@ console = Console()
 EXIT_COMMANDS = {"exit", "quit", "/exit", "/quit", ":q"}
 
 
-class SafeFileHistory(FileHistory):
-    """FileHistory that sanitizes surrogate characters on write."""
 
-    def store_string(self, string: str) -> None:
-        safe = string.encode("utf-8", errors="surrogateescape").decode(
-            "utf-8", errors="replace"
-        )
-        super().store_string(safe)
+# Keep the historical command-module exports without loading terminal UI in
+# the desktop gateway or service lifecycle process.
+_PROMPT_EXPORTS = frozenset({
+    "PromptSession", "Completer", "Completion", "PtDocument", "HTML", "FileHistory",
+    "KeyBindings", "Keys", "patch_stdout", "SafeFileHistory", "MiraCompleter",
+    "_COMPLETER_IGNORE_DIRS",
+})
+
+
+def _load_prompt_support() -> None:
+    from mira_engine.cli import prompt
+
+    for name in _PROMPT_EXPORTS:
+        globals().setdefault(name, getattr(prompt, name))
+
+
+def __getattr__(name: str):
+    if name in _PROMPT_EXPORTS:
+        _load_prompt_support()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _format_model_selection(value: str | list[str] | None) -> str:
@@ -486,77 +494,11 @@ def _restore_terminal() -> None:
         pass
 
 
-# Directories never suggested in file-path completions.
-_COMPLETER_IGNORE_DIRS = {
-    ".git",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".tox",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".coverage",
-    "htmlcov",
-}
-
-
-class MiraCompleter(Completer):
-    """File-path completer triggered by @ in the CLI prompt."""
-
-    def __init__(self, workspace: Path) -> None:
-        self.workspace = workspace
-        self._file_cache: list[tuple[str, Path]] | None = None
-
-    def _scan_files(self) -> list[str]:
-        """Scan workspace once and return sorted relative paths as strings."""
-        if self._file_cache is not None:
-            return [p for p, _ in self._file_cache]
-        entries: list[tuple[str, Path]] = []
-        for root_str, dirnames, filenames in os.walk(self.workspace):
-            dirnames[:] = [
-                d for d in dirnames
-                if not d.startswith(".") and d not in _COMPLETER_IGNORE_DIRS
-            ]
-            root_path = Path(root_str)
-            for fname in filenames:
-                if fname.startswith("."):
-                    continue
-                f = root_path / fname
-                rel = f.relative_to(self.workspace)
-                # Emit POSIX-style separators so completions are consistent across
-                # platforms (Windows ``str(rel)`` would yield backslashes, breaking
-                # "@dir/file" matching and downstream "/"-style path references).
-                entries.append((rel.as_posix(), f))
-        entries.sort(key=lambda e: e[0])
-        self._file_cache = entries
-        return [p for p, _ in entries]
-
-    def get_completions(
-        self, document: PtDocument, complete_event: object | None
-    ) -> list[Completion]:
-        text = document.text_before_cursor
-        at_pos = text.rfind("@")
-        if at_pos == -1:
-            return []
-        raw_partial = text[at_pos + 1:]
-        filtered_partial = raw_partial.strip()
-        yielded = 0
-        for rel_str in self._scan_files():
-            if filtered_partial and filtered_partial not in rel_str:
-                continue
-            yield Completion(rel_str, -(len(raw_partial) + 1))
-            yielded += 1
-            if yielded >= 50:
-                break
-
 
 def _init_prompt_session(workspace: Path | None = None) -> None:
     """Create the prompt_toolkit session with persistent file history."""
     global _PROMPT_SESSION, _SAVED_TERM_ATTRS
+    _load_prompt_support()
 
     # Save terminal state so we can restore it on exit
     try:
@@ -724,6 +666,7 @@ async def _read_interactive_input_async() -> str:
     - History navigation (up/down arrows)
     - Clean display (no ghost characters or artifacts)
     """
+    _load_prompt_support()
     if _PROMPT_SESSION is None:
         raise RuntimeError("Call _init_prompt_session() first")
     try:
