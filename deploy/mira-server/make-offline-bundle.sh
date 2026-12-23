@@ -155,7 +155,12 @@ done
 
 # ---- GitHub release assets (python-build-standalone, Caddy)
 release_asset() { # repo, Python regex for the asset name -> download URL
-	curl -fsSL "https://api.github.com/repos/$1/releases/latest" | "$PYTHON" -c '
+	# Authenticate only the GitHub API request, never arbitrary asset URLs.
+	# Hosted CI runners share the much smaller unauthenticated API quota.
+	local github_token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+	local -a curl_args=(-fsSL --retry 3)
+	[[ -z $github_token ]] || curl_args+=(-H "Authorization: Bearer $github_token")
+	curl "${curl_args[@]}" "https://api.github.com/repos/$1/releases/latest" | "$PYTHON" -c '
 import json, re, sys
 pattern = re.compile(sys.argv[1])
 names = [a for a in json.load(sys.stdin)["assets"] if pattern.fullmatch(a["name"])]
