@@ -31,7 +31,7 @@ from mira_engine.agent.tools.sandbox import (
     sandbox_available,
 )
 from mira_engine.config.paths import get_media_dir
-from mira_engine.security import egress, outbound, vault
+from mira_engine.security import command_leases, egress, outbound, vault
 from mira_engine.security.network import contains_internal_url
 
 if TYPE_CHECKING:
@@ -525,7 +525,8 @@ class ExecTool(Tool):
         may_leave = self._may_leave_sandbox(bool(kwargs.get("background")))
         tokens: list[str] = []
         try:
-            result = await self._execute(command, working_dir, tokens, **kwargs)
+            with command_leases.command():
+                result = await self._execute(command, working_dir, tokens, **kwargs)
         finally:
             # A background job keeps its proxy token while it runs.
             denied = [] if kwargs.get("background") else [h for t in tokens for h in egress.proxy().close(t)]
@@ -776,6 +777,9 @@ class ExecTool(Tool):
             return f"Error launching background job: {e}"
         if egress_tokens is not None:
             egress_tokens.clear()
+        if lease := command_leases.current():
+            job.command_lease = lease
+            lease.transferred = True
         return (
             f"Started background job {job.job_id} (pid={job.pid}).\n"
             f"Logs: {job.log_dir}\n"

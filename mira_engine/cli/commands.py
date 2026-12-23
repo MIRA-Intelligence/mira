@@ -13,6 +13,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 # Force UTF-8 encoding for Windows console
@@ -25,6 +26,11 @@ if sys.platform == "win32":
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+if TYPE_CHECKING:
+    from mira_engine.cli.prompt import (
+        HTML, KeyBindings, Keys, MiraCompleter, PromptSession, SafeFileHistory, patch_stdout,
+    )
 
 import typer
 from rich.console import Console
@@ -2553,11 +2559,11 @@ def research(
         help="Run mode: manual | auto. (auto-continue rounds are honoured by the ui channel.)",
     ),
     profile: str = typer.Option(
-        "default",
+        "auto",
         "--profile",
         "-p",
         case_sensitive=False,
-        help="Agent profile: default | engineer | research | team. Selects AGENTS_*.md bootstrap.",
+        help="Agent profile: auto | normal | engineer | research | team. Selects AGENTS_*.md bootstrap.",
     ),
     max_tokens: int | None = typer.Option(
         None,
@@ -2592,11 +2598,11 @@ def research(
             f"[red]Invalid --mode value: {mode!r}. Expected one of: manual, auto.[/red]"
         )
         raise typer.Exit(1)
-    profile_value = (profile or "default").strip().lower()
-    if profile_value not in {"default", "engineer", "research", "team"}:
+    profile_value = (profile or "auto").strip().lower()
+    if profile_value not in {"default", "auto", "normal", "engineer", "research", "team"}:
         console.print(
             f"[red]Invalid --profile value: {profile!r}. "
-            "Expected one of: default, engineer, research, team.[/red]"
+            "Expected one of: auto, normal, engineer, research, team, default.[/red]"
         )
         raise typer.Exit(1)
     if max_tokens is not None and max_tokens <= 0:
@@ -3126,7 +3132,6 @@ def _login_mira_ai(open_browser: bool = True) -> None:
     from mira_engine.account import client as account_client
     from mira_engine.account import device_flow, store
     from mira_engine.config.loader import load_config
-    from mira_engine.providers.factory import resolve_provider_proxy
 
     config = load_config()
     if (reason := store.disabled_reason(config)) is not None:
@@ -3135,8 +3140,7 @@ def _login_mira_ai(open_browser: bool = True) -> None:
     base = store.account_base(config)
     console.print("[cyan]Signing in to your Mira account...[/cyan]\n")
     try:
-        result = device_flow.login(base, proxy=resolve_provider_proxy(config),
-                                   print_fn=lambda s: console.print(s), open_browser=open_browser)
+        result = device_flow.login(base, print_fn=lambda s: console.print(s), open_browser=open_browser)
     except device_flow.DeviceFlowError as exc:
         console.print(f"[red]Sign-in failed: {exc}[/red]")
         raise typer.Exit(1)
@@ -3181,7 +3185,7 @@ def account_logout():
 
 @account_app.command("status")
 def account_status():
-    """Show the signed-in account, its plan and balance."""
+    """Show the signed-in account, device, plan and balance."""
     from mira_engine.account import client as account_client
     from mira_engine.config.loader import load_config
 
@@ -3198,6 +3202,9 @@ def account_status():
     plan = me.get("plan") if isinstance(me.get("plan"), dict) else {}
     balance = me.get("balance") if isinstance(me.get("balance"), dict) else {}
     console.print(f"Account: [green]{_account_label(me) or 'signed in'}[/green]  [dim]{state['account_base']}[/dim]")
+    device = me.get("device")
+    if isinstance(device, dict) and isinstance(device.get("id"), str) and device["id"]:
+        console.print(f"Device: #{device['id'][:8]}", markup=False)
     if plan:
         console.print(f"Plan: {plan.get('name') or plan.get('id')}")
     if balance:

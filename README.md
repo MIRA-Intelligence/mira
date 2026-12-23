@@ -33,6 +33,7 @@ For details on long-term conversation context, see [Memory in Mira](docs/MEMORY.
 ```bash
 git clone https://github.com/MIRA-Intelligence/mira.git
 cd mira
+git submodule update --init --depth 1 mira_engine/skills vendor/mira-docs
 pip install -e .
 ```
 
@@ -191,6 +192,12 @@ Tagging `v*` triggers `.github/workflows/agent-release.yml` to:
 - build/test the project on Linux/macOS/Windows
 - publish `mira` package artifacts (wheel/sdist)
 - build standalone `mira-engine` executables with checksums
+- publish both macOS desktop runtimes as `mira-engine-macos-{arm64,x86_64}-onedir.tar.gz` starting with 0.6.2 (including RCs)
+
+The macOS desktop archives contain `mira-engine/mira-engine` and its sibling
+`_internal/` directory. Keep the executable modes and Python framework symlinks
+when extracting them. The desktop release checks each archive against
+`SHA256SUMS.txt`. Publish the Engine release before the matching desktop build.
 
 Use `.github/workflows/release-train.yml` (`workflow_dispatch`) to validate an
 `agent_tag + ui_tag` pair and run smoke checks before announcing a combined release.

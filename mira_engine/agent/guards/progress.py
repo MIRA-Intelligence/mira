@@ -20,7 +20,7 @@ def fingerprint(value: Any) -> bytes:
 
 @dataclass
 class ProgressTracker:
-    """Heuristics are shadow-only: emit a signal, never decide that work failed."""
+    """Use bounded observations for feedback, never infer successful delivery."""
 
     calls: int = 0
     blocked: int = 0
@@ -35,6 +35,8 @@ class ProgressTracker:
     _recent: deque[tuple[bytes, bytes]] = field(default_factory=lambda: deque(maxlen=12))
     _failures: deque[bytes] = field(default_factory=lambda: deque(maxlen=3))
     _exploration: int = 0
+    _checkpoint: int = 0
+    _failure_pending: bool = False
 
     def usage(self, usage: dict[str, Any]) -> None:
         # Diagnostics must not make a provider's optional usage fields fatal.
@@ -49,46 +51,85 @@ class ProgressTracker:
             if self.stage is not None:
                 self.stage_changes += 1
             self.stage = stage
-            self._recent.clear()
-            self._failures.clear()
-            self._exploration = 0
+            self.reset_exploration()
 
-    def observe(self, name: str, key: bytes, output: bytes, status: str) -> str | None:
+    def reset_exploration(self) -> None:
+        self._recent.clear()
+        self._failures.clear()
+        self._exploration = self._checkpoint = 0
+        self._failure_pending = False
+
+    def _cycle(self) -> bool:
+        recent = list(self._recent)
+        return any(
+            len(recent) >= 3 * width
+            and len(set(recent[-width:])) > 1
+            and recent[-3 * width:] == recent[-width:] * 3
+            for width in (2, 3, 4)
+        )
+
+    def exploration_checkpoint(self) -> str | None:
+        """Coalesce a batch into at most one reminder on the next model request."""
+        if self._failure_pending:
+            # A new strategy after repeated errors supersedes earlier search advice.
+            self.reset_exploration()
+            return "diagnose_failure"
+        count = self._exploration
+        if count < 6:
+            return None
+        milestone = count // 15 * 15 if count >= 15 else (10 if count >= 10 else 6)
+        previous = self._checkpoint
+        if milestone <= previous:
+            return None
+        self._checkpoint = milestone
+        # Pausing requires a full, uninterrupted window of known inspections.
+        # A different result alone is never a reason to stop an investigation.
+        if milestone >= 15 and len(self._recent) == self._recent.maxlen and (
+            len({output for _, output in self._recent}) <= 3 or self._cycle()
+        ):
+            return "stalled_exploration"
+        if milestone == 6:
+            return "review_exploration"
+        if previous < 10:
+            return "focus_exploration"
+        return None
+
+    def observe(
+        self, name: str, key: bytes, output: bytes, status: str, *, inspection: bool = False,
+    ) -> str | None:
         self.calls += 1
         if status == "blocked":
             self.blocked += 1
             return None
+        if not inspection or status != "ok":
+            self._recent.clear()
         if status == "error":
             self.errors += 1
             self._failures.append(output)
             if len(self._failures) == 3 and len(set(self._failures)) == 1:
                 self._failures.clear()
+                self._failure_pending = True
                 return "repeated_failure"
             return None
         self._failures.clear()
+        self._failure_pending = False
         if name == "submit_result":
             self.deliveries += 1
         if name in {"write_file", "edit_file", "publish_workflow_artifact", "submit_result"}:
             self.artifact_writes += 1
-        if name not in {"list_dir", "read_file", "glob", "grep", "web_search", "web_fetch", "exec"}:
-            self._exploration = 0
-            self._recent.clear()
+        if not inspection:
+            # Interleaved opaque shell commands must invalidate any pause evidence.
+            # They do not erase the two advisory lookup milestones.
+            if name != "exec":
+                self.reset_exploration()
             return None
         if not any(previous == output for _, previous in self._recent):
             self.evidence_changes += 1
         self._recent.append((key, output))
-        recent = list(self._recent)
-        for width in (2, 3, 4):
-            if (
-                len(recent) >= 3 * width
-                and len(set(recent[-width:])) > 1
-                and recent[-3 * width :] == recent[-width:] * 3
-            ):
-                self._recent.clear()
-                return "pattern_loop"
-        # exec can also be a build or a test. Do not infer a lack of output from it.
-        self._exploration = 0 if name == "exec" else self._exploration + 1
-        if self._exploration and self._exploration % 12 == 0:
+        self._exploration += 1
+        if self._cycle():
+            return "pattern_loop"
+        if self._exploration % 12 == 0:
             if len({digest for _, digest in self._recent}) <= 3:
                 return "low_information_gain"
             return "extended_exploration"

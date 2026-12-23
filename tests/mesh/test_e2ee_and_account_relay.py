@@ -244,3 +244,13 @@ async def test_e2ee_blind_relay_hides_plaintext_and_dual_transport_prefers_lan(
         await rt_b.stop()
         await rt_a.stop()
         await relay_hub.stop()
+
+
+def test_account_relay_bypasses_proxies_without_matching_similar_hosts():
+    from mira_engine.mesh.client import bypass_proxy
+
+    assert bypass_proxy(DEFAULT_MESH_RELAY_URL)
+    assert bypass_proxy("wss://relay.mira-intelligence.com/mesh/ws")
+    assert bypass_proxy("ws://127.0.0.1:8765")
+    assert not bypass_proxy("wss://othermira-intelligence.com/mesh/ws")
+    assert not bypass_proxy("wss://api.mira-intelligence.com.example.org/")

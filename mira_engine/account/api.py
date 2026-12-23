@@ -121,11 +121,6 @@ class AccountHttpApi:
         reason = store.disabled_reason(config)
         return _error("account_disabled", reason, 403) if reason else None
 
-    def _proxy(self, config: Config) -> str | None:
-        from mira_engine.providers.factory import resolve_provider_proxy
-
-        return resolve_provider_proxy(config)
-
     # ── account ──────────────────────────────────────────────────────
 
     async def get_account(self, request: web.Request) -> web.Response:
@@ -149,7 +144,7 @@ class AccountHttpApi:
             return refused
         base = store.account_base(config)
         try:
-            code = await device_flow.start(base, proxy=self._proxy(config), transport=self._transport)
+            code = await device_flow.start(base, transport=self._transport)
         except device_flow.DeviceFlowError as exc:
             return _error("unreachable", str(exc), 502)
         self._prune_flows()
@@ -195,8 +190,7 @@ class AccountHttpApi:
         # Set before asking, so a concurrent poll does not consume the token twice.
         flow.next_poll_at = now + flow.interval
         try:
-            result = await device_flow.poll(flow.account_base, flow.device_code, proxy=self._proxy(config),
-                                            transport=self._transport)
+            result = await device_flow.poll(flow.account_base, flow.device_code, transport=self._transport)
         except device_flow.DeviceFlowError as exc:
             return _error("unreachable", str(exc), 502)
         if result.status == device_flow.SLOW_DOWN:

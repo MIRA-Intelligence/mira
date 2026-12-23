@@ -1,3 +1,4 @@
+import json
 import plistlib
 import sys
 from types import SimpleNamespace
@@ -263,3 +264,56 @@ def test_launchd_status_includes_launchd_metadata(monkeypatch, tmp_path):
     assert payload["service_mode"] == "launchd"
     assert payload["launchd_label"] == LAUNCHD_LABEL
     assert payload["running"] is True
+
+
+@pytest.mark.parametrize("scenario", ["upgrade", "unloaded", "conflict", "malformed", "query-error", "unknown-job"])
+def test_checked_update_checks_owner_before_teardown(monkeypatch, tmp_path, scenario):
+    from typer.testing import CliRunner
+
+    from mira_engine.cli import agent_service
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows resolves Path.home() from USERPROFILE and has no os.getuid().
+    # Keep the simulated LaunchAgent and its launchctl domain local to this test.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(LaunchdServiceManager, "_domain", "gui/501")
+    monkeypatch.setenv("MIRA_AGENT_SERVICE_MODE", "launchd")
+    paths = AgentPaths.default()
+    paths.ensure()
+    previous_config = paths.root / "previous.json"
+    paths.state_file.write_text(json.dumps({"config_path": str(previous_config), "installed": True}))
+    plist = paths.launchd_plist
+    plist.parent.mkdir(parents=True)
+    env = {"MIRA_CONFIG_PATH": str(previous_config), "MIRA_HOME": str(paths.root)}
+    if scenario == "conflict":
+        env["MIRA_HOME"] = str(tmp_path / "other")
+    if scenario != "unknown-job":
+        plist.write_bytes(b"invalid" if scenario == "malformed" else plistlib.dumps({"EnvironmentVariables": env}))
+    original = plist.read_bytes() if plist.exists() else None
+    state = paths.state_file.read_bytes()
+    calls = []
+
+    def launchctl(self, command, *args):
+        calls.append(command)
+        if command == "print":
+            if scenario == "query-error":
+                return _fake_completed(returncode=5, stderr="unavailable")
+            if scenario == "unloaded" or "bootout" in calls:
+                return _fake_completed(returncode=113)
+        return _fake_completed()
+
+    monkeypatch.setattr(LaunchdServiceManager, "_run_launchctl", launchctl)
+    result = CliRunner().invoke(agent_service.app, [
+        "install-service", "--checked-update", "--home", str(tmp_path),
+        "--config", str(paths.root / "config.json"),
+    ])
+    if scenario in ("upgrade", "unloaded"):
+        assert result.exit_code == 0, result.output
+        assert calls[:2] == ["print", "bootout"]
+        assert calls.count("bootstrap") == 1
+        assert plistlib.loads(plist.read_bytes())["EnvironmentVariables"]["MIRA_CONFIG_PATH"] == str(paths.root / "config.json")
+    else:
+        assert result.exit_code != 0
+        assert calls == ["print"]
+        assert (plist.read_bytes() if plist.exists() else None) == original
+        assert paths.state_file.read_bytes() == state

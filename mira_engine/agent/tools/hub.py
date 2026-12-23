@@ -28,6 +28,14 @@ _MAX_ZIP_BYTES = 50 * 1024 * 1024
 _SEARCH_LIMIT = 10
 
 
+def _hub_client(hub_url: str, proxy: str | None, timeout: float) -> httpx.AsyncClient:
+    """Connect directly to MIRA Hub while preserving custom mirrors' proxy settings."""
+    official = urlparse(hub_url).hostname == urlparse(HUB_URL).hostname
+    return httpx.AsyncClient(
+        proxy=None if official else proxy, trust_env=not official, timeout=timeout, follow_redirects=True,
+    )
+
+
 class HubInstallError(Exception):
     """A hub install that cannot proceed; the message is shown to the agent."""
 
@@ -127,7 +135,7 @@ class HubSearchTool(Tool):
 
     async def execute(self, query: str, **kwargs: Any) -> str:
         try:
-            async with httpx.AsyncClient(proxy=self.proxy, timeout=30.0, follow_redirects=True) as client:
+            async with _hub_client(self.hub_url, self.proxy, timeout=30.0) as client:
                 skills = await fetch_index(client, self.hub_url)
         except httpx.HTTPError as exc:
             return json.dumps({"error": f"MIRA Hub request failed: {exc}"}, ensure_ascii=False)
@@ -200,7 +208,7 @@ class HubInstallTool(Tool):
                     "remove it in Settings → Skills & Plugins first"
                 )
 
-        async with httpx.AsyncClient(proxy=self.proxy, timeout=60.0, follow_redirects=True) as client:
+        async with _hub_client(self.hub_url, self.proxy, timeout=60.0) as client:
             skills = await fetch_index(client, self.hub_url)
             entry = next((s for s in skills if s.get("slug") == slug), None)
             if entry is None:

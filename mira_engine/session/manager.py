@@ -281,8 +281,12 @@ class Session:
                 fallback[key] = msg[key]
         return fallback
 
-    def clear(self) -> None:
-        """Clear all messages and reset session to initial state."""
+    def clear(self, *, preserve_profile: bool = False) -> None:
+        """Reset the Auto decision for a new session, but keep it during compaction."""
+        if not preserve_profile:
+            self.metadata.pop("auto_profile", None)
+            self.metadata.pop("_recent_skills", None)
+            self.metadata.pop("_invoked_skills", None)
         self.messages = []
         self.last_consolidated = 0
         self._reset_pending = True
@@ -292,7 +296,7 @@ class Session:
     def retain_recent_legal_suffix(self, keep_count: int) -> None:
         """Keep a recent message suffix, aligned to a legal user-start boundary."""
         if keep_count <= 0:
-            self.clear()
+            self.clear(preserve_profile=True)
             return
         if keep_count >= len(self.messages):
             return

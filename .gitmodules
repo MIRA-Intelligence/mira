@@ -5,3 +5,6 @@
 [submodule "mira_engine/skills"]
 	path = mira_engine/skills
 	url = https://github.com/MIRA-Intelligence/mira-skills.git
+[submodule "vendor/mira-docs"]
+	path = vendor/mira-docs
+	url = https://github.com/MIRA-Intelligence/mira-docs.git

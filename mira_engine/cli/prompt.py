@@ -14,6 +14,13 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.patch_stdout import patch_stdout
 
+__all__ = [
+    "PromptSession", "Completer", "Completion", "PtDocument", "HTML", "FileHistory",
+    "KeyBindings", "Keys", "patch_stdout", "SafeFileHistory", "MiraCompleter",
+    "_COMPLETER_IGNORE_DIRS",
+]
+
+
 class SafeFileHistory(FileHistory):
     """FileHistory that sanitizes surrogate characters on write."""
 

@@ -408,3 +408,15 @@ async def test_completed_run_switches_to_critic_without_reclaiming_attempt(tmp_p
     tools = {t["function"]["name"] for t in critic.calls[0]["tools"]}
     assert "read_file" in tools and not tools & {"write_file", "complete_workflow_run", "exec"}
     assert service.repository.load_run(run.run_id).attempts == run.attempts
+
+
+@pytest.mark.parametrize(("selected", "effective"), [("auto", "research"), ("normal", "normal")])
+async def test_module_pins_one_effective_profile(tmp_path, selected, effective):
+    main = Provider([complete()])
+    _, service = await run_native(tmp_path, main, profile=selected, metadata_profile="team")
+    run = service.repository.list_runs()[0]
+    assert run.attempts[0].agent_profile == effective
+    prompt = main.calls[0]["messages"][0]["content"]
+    assert prompt.count("## Doing tasks") == (1 if selected == "normal" else 0)
+    assert ("Scientific Tenacity" in prompt) == (selected == "auto")
+    assert f"Active agent profile: {effective}." in prompt

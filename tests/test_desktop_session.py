@@ -62,3 +62,35 @@ def test_drain_includes_background_jobs_and_bundle_install():
     assert not desktop_session.busy(agent, channels)
     api.installing = True
     assert desktop_session.busy(agent, channels)
+
+
+@pytest.mark.asyncio
+async def test_deferred_literature_tools_remain_visible_after_dev_integration(monkeypatch):
+    from contextlib import AsyncExitStack
+    from types import SimpleNamespace
+
+    from mira_engine.agent.tools import mcp
+    from mira_engine.agent.tools.registry import ToolRegistry
+
+    definition = types.Tool(
+        name="lookup", inputSchema={"type": "object", "properties": {"q": {"type": "string"}}},
+    )
+    session = SimpleNamespace(
+        list_tools=AsyncMock(return_value=SimpleNamespace(tools=[definition])),
+        list_resources=AsyncMock(return_value=SimpleNamespace(resources=[])),
+        list_prompts=AsyncMock(return_value=SimpleNamespace(prompts=[])),
+    )
+    connect = AsyncMock()
+    monkeypatch.setattr(mcp, "connect_mcp_session", connect)
+    monkeypatch.setattr(mcp, "_mcp_status", {})
+    async with AsyncExitStack() as stack:
+        await mcp.connect_mcp_servers(
+            {"library": MCPServerConfig(command="mock", permission="auto")},
+            ToolRegistry(), stack, deferred=session,
+        )
+    connect.assert_not_awaited()
+    state = mcp.mcp_status_snapshot()["library"]
+    assert state["state"] == "idle"
+    assert state["literature_tools"] == [
+        {"server": "library", "tool": "mcp_library_lookup", "original": "lookup", "field": "q"},
+    ]

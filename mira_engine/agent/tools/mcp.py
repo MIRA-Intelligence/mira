@@ -258,6 +258,10 @@ def _mcp_request(tool: Tool, server: str, summary: str, cfg: Any = None) -> Outb
     return OutboundRequest(tool=tool.name, kind="mcp", target=_mcp_target(server, cfg), summary=summary)
 
 
+class MCPToolError(str):
+    """The MCP server returned an error result, even if its text contains links."""
+
+
 class MCPToolWrapper(Tool):
     """Wraps a single MCP server tool as a mira Tool."""
 
@@ -303,6 +307,20 @@ class MCPToolWrapper(Tool):
     @property
     def parameters(self) -> dict[str, Any]:
         return self._parameters
+
+    @property
+    def literature_field(self) -> str | None:
+        """Expose only enabled, non-destructive tools callable with one query."""
+        fields = self.parameters.get("properties")
+        required = self.parameters.get("required") or []
+        if self._destructive or self._permission == "blocked" or not isinstance(fields, dict):
+            return None
+        for field in ("query", "q", "search_query", "keywords", "term"):
+            spec = fields.get(field)
+            if (isinstance(spec, dict) and spec.get("type") == "string"
+                    and isinstance(required, list) and all(k == field for k in required)):
+                return field
+        return None
 
     def outbound_request(self, params: dict[str, Any]) -> OutboundRequest | None:
         if mcp_offline.runs_offline(self._config):
@@ -362,8 +380,10 @@ class MCPToolWrapper(Tool):
             else:
                 parts.append(str(block))
         text = "\n".join(parts) or "(no output)"
-        if offline_root and result.isError:
-            text += mcp_offline.denial_note(text, offline_root)
+        if getattr(result, "isError", False):
+            if offline_root:
+                text += mcp_offline.denial_note(text, offline_root)
+            return MCPToolError(text)
         return text
 
     async def _confirm(self, arguments: dict[str, Any]) -> bool:
@@ -793,6 +813,7 @@ async def connect_mcp_servers(
             enabled_tools = set(cfg.enabled_tools)
             allow_all_tools = "*" in enabled_tools
             registered_count = 0
+            literature_tools = []
             matched_enabled_tools: set[str] = set()
             available_raw_names = [tool_def.name for tool_def in tools.tools]
             available_wrapped_names = [
@@ -834,6 +855,9 @@ async def connect_mcp_servers(
                     name=registered_name,
                 )
                 registry.register(wrapper)
+                if field := wrapper.literature_field:
+                    literature_tools.append({"server": name, "tool": registered_name,
+                                             "original": tool_def.name, "field": field})
                 logger.debug("MCP: registered tool '{}' from server '{}'", wrapper.name, name)
                 registered_count += 1
                 if enabled_tools:
@@ -916,6 +940,8 @@ async def connect_mcp_servers(
                 await asyncio.to_thread(save, name, cfg, tools.tools, resources, prompts)
             logger.info("MCP server '{}': connected, {} entries registered", name, registered_count)
             _record_status(name, "idle" if deferred else "connected", tools=available_raw_names)
+            if literature_tools:
+                _mcp_status[name]["literature_tools"] = literature_tools
         except Exception as e:
             logger.error("MCP server '{}': failed to connect: {}", name, e)
             _record_status(name, "failed", error=str(e) if isinstance(e, MCPConnectError) else describe_mcp_error(e))

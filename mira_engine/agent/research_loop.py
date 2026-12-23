@@ -26,9 +26,11 @@ from mira_engine.agent.base_loop import (
 )
 from mira_engine.agent.context import ContextBuilder
 from mira_engine.agent.skill_turn import (
-    invoked_skills_metadata,
+    finish_turn_skills,
     prepare_turn_skills,
+    recent_skill_names,
     record_invoked_skills,
+    scoped_skill_history,
 )
 from mira_engine.agent.token_usage import track_token_usage
 from mira_engine.agent.tools.message import MessageTool
@@ -251,7 +253,7 @@ class ResearchAgentLoop(BaseAgentLoop):
         if explicit:
             self._session_agent_profiles[session_key] = explicit
             return explicit
-        return self._session_agent_profiles.get(session_key, "research")
+        return self._session_agent_profiles.get(session_key, "auto")
 
     def _resolve_session_automation_policy(
         self,
@@ -1302,10 +1304,9 @@ class ResearchAgentLoop(BaseAgentLoop):
             history = session.get_history(max_messages=self.memory_window)
             ctx = self._get_project_context(project_ref)
             messages = ctx.build_messages(
-                history=history,
+                history=scoped_skill_history(history, set()),
                 current_message=msg.content, channel=channel, chat_id=chat_id,
                 project_dir=str(project_ref.project_dir) if project_ref else None,
-                invoked_skills=invoked_skills_metadata(session.metadata),
             )
             final_content, _, all_msgs = await self._run_agent_loop(messages, model_runtime=model_runtime)
             record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
@@ -1374,18 +1375,11 @@ class ResearchAgentLoop(BaseAgentLoop):
         raw_key = session_key or msg.session_key
         key = self._scoped_session_key(project_ref, raw_key)
         run_mode = self._resolve_session_run_mode(key, meta.get("run_mode"))
-        agent_profile = self._resolve_session_agent_profile(key, meta.get("agent_profile"))
+        selected = self._resolve_session_agent_profile(key, meta.get("agent_profile"))
         automation_policy = self._resolve_session_automation_policy(
             key,
             meta.get("automation_policy"),
         )
-        from mira_engine.profiles import resolve_agents_source
-
-        agents_filename, agents_override = resolve_agents_source(
-            agent_profile,
-            default_filename="AGENTS_RS.md",
-        )
-
         # Interactive plan-mode events (from /plan or the UI plan GUI) are
         # delivered as ordinary inbound messages carrying ``_plan_event`` in
         # metadata. Rewrite the content into a concrete instruction so the agent
@@ -1398,7 +1392,7 @@ class ResearchAgentLoop(BaseAgentLoop):
                 chat_id=msg.chat_id,
                 project_dir=project_dir,
                 run_mode=run_mode,
-                agent_profile=agent_profile,
+                agent_profile=selected,
                 decision=meta.get("_plan_decision"),
                 feedback=meta.get("_plan_feedback"),
             )
@@ -1422,11 +1416,6 @@ class ResearchAgentLoop(BaseAgentLoop):
         memory_workspace = project_ref.project_dir if project_ref else self.workspace
         ctx = self._get_project_context(project_ref)
         project_consolidator = self._get_project_consolidator(project_ref, sessions_mgr, ctx)
-        recent_skill_names: list[str] = []
-        if isinstance(session.metadata, dict):
-            raw_recent = session.metadata.get("_recent_skills")
-            if isinstance(raw_recent, list):
-                recent_skill_names = [str(s) for s in raw_recent if isinstance(s, str)]
 
         # Slash commands
         cmd = msg.content.strip().lower()
@@ -1475,6 +1464,14 @@ class ResearchAgentLoop(BaseAgentLoop):
             if handled is not None:
                 return handled
 
+        agent_profile = await self._turn_profile(selected, msg, session, sessions_mgr, key)
+        from mira_engine.profiles import resolve_agents_source
+
+        agents_filename, agents_override = resolve_agents_source(
+            agent_profile,
+            default_filename="AGENTS_RS.md",
+        )
+
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and key not in self._consolidating):
             self._consolidating.add(key)
@@ -1522,7 +1519,8 @@ class ResearchAgentLoop(BaseAgentLoop):
         extra_system = self._with_knowledge(extra_system, meta, project_ref)
 
         turn_skills = prepare_turn_skills(
-            ctx.skills, meta, msg.content, recent=recent_skill_names, history=history,
+            ctx.skills, meta, msg.content, recent=recent_skill_names(session.metadata), history=history,
+            session_metadata=session.metadata,
         )
         selected_skills = turn_skills.selected
         if on_progress and selected_skills:
@@ -1537,7 +1535,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             extra_system = skill_hint or None
         loaded_skills: list[str] = []
         initial_messages = ctx.build_messages(
-            history=history,
+            history=turn_skills.history,
             current_message=msg.content,
             loaded_skills=loaded_skills,
             media=msg.media if msg.media else None,
@@ -1548,9 +1546,6 @@ class ResearchAgentLoop(BaseAgentLoop):
             agents_override=agents_override,
             extra_system=extra_system,
             relevant_skills=turn_skills.suggested,
-            invoked_skills=[
-                name for name in invoked_skills_metadata(session.metadata) if name not in turn_skills.injected
-            ],
         )
         initial_messages.extend(turn_skills.synthetic_messages)
 
@@ -1574,7 +1569,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             ))
 
         progress_cb = on_progress or _bus_progress
-        current_turn_skills: set[str] = set()
+        skill_reads: set[str] = set()
         loaded_this_turn: set[tuple[str | None, str]] = set()
         audit_cb = None
         emit_audit_to_channel = msg.channel == "ui" or bool(meta.get("_emit_skill_audit"))
@@ -1587,8 +1582,11 @@ class ResearchAgentLoop(BaseAgentLoop):
                         return
                     loaded_this_turn.add(identity)
                 skill_name = details.get("skill_name")
-                if not details.get("loaded") and isinstance(skill_name, str) and skill_name.strip():
-                    current_turn_skills.add(skill_name.strip())
+                if (
+                    details.get("tool") == "read_file" and not details.get("agent")
+                    and isinstance(skill_name, str) and skill_name.strip()
+                ):
+                    skill_reads.add(skill_name.strip())
                 if audit_hook:
                     await audit_hook(details)
                 if not emit_audit_to_channel:
@@ -1609,9 +1607,7 @@ class ResearchAgentLoop(BaseAgentLoop):
 
             audit_cb = _audit
         if audit_cb:
-            await self._audit_turn_skills(
-                audit_cb, turn_skills, loaded_skills, set(ctx.skills.get_always_skills()),
-            )
+            await self._audit_turn_skills(audit_cb, turn_skills, loaded_skills)
         run_kwargs: dict[str, Any] = {
             "model_runtime": model_runtime,
             "on_progress": progress_cb,
@@ -1864,13 +1860,7 @@ class ResearchAgentLoop(BaseAgentLoop):
             final_content = "I've completed processing but have no response to give."
 
         if isinstance(session.metadata, dict):
-            merged: list[str] = []
-            # Remember this task's skills, not an ever-growing list of old topics.
-            for item in [*selected_skills, *sorted(current_turn_skills)]:
-                if item not in merged:
-                    merged.append(item)
-            session.metadata["_recent_skills"] = merged[-10:]
-            record_invoked_skills(session.metadata, all_msgs[1 + len(history):])
+            finish_turn_skills(session.metadata, turn_skills, all_msgs[1 + len(history):], skill_reads)
 
         self._save_turn(session, all_msgs, 1 + len(history))
         sessions_mgr.save(session)

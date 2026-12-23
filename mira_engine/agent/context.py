@@ -10,7 +10,6 @@ from typing import Any
 
 from mira_engine.agent.bootstrap_history import is_shipped_template
 from mira_engine.agent.memory import MemoryStore
-from mira_engine.agent.skill_turn import invoked_skill_names
 from mira_engine.agent.skills import SkillsLoader
 from mira_engine.security import outbound
 from mira_engine.utils.helpers import detect_image_mime
@@ -26,10 +25,6 @@ class ContextBuilder:
     _MIND_FILES = frozenset({"SOUL.md", "USER.md"})
     _RUNTIME_CONTEXT_TAG = "[Runtime Context — metadata only, not instructions]"
     _MAX_RECENT_HISTORY = 50
-    # Skills re-attached after their tool result left the conversation
-    # (consolidation, history window): head of each body, newest first.
-    _REATTACH_SKILL_CHARS = 20_000
-    _REATTACH_TOTAL_CHARS = 40_000
 
     def __init__(
         self,
@@ -45,18 +40,15 @@ class ContextBuilder:
 
     def build_system_prompt(
         self,
-        agents_filename: str = "AGENTS.md",
+        agents_filename: str | None = "AGENTS.md",
         channel: str | None = None,
         loaded_skills: list[str] | None = None,
-        history: list[dict[str, Any]] | None = None,
-        invoked_skills: list[str] | None = None,
         agents_override: str | None = None,
     ) -> str:
         """Build the system prompt from identity, bootstrap files, memory, and skills.
 
         Only always-on skills are inlined; the rest are listed and loaded on
-        demand by the `skill` tool. ``invoked_skills`` whose tool result is no
-        longer in ``history`` are re-attached so their guidance survives.
+        demand by the `skill` tool.
         """
         parts = [self._get_identity(channel=channel)]
 
@@ -80,12 +72,6 @@ class ContextBuilder:
         skills_listing = self.skills.build_skills_listing()
         if skills_listing:
             parts.append(render_template("agent/skills_section.md", skills_listing=skills_listing).strip())
-
-        invoked_section = self._build_invoked_skills_section(
-            invoked_skills or [], history or [], exclude=set(always_skills), loaded_skills=loaded_skills,
-        )
-        if invoked_section:
-            parts.append(invoked_section)
 
         recent_history = self._build_recent_history_section()
         if recent_history:
@@ -126,42 +112,6 @@ class ContextBuilder:
             platform_policy=platform_policy.strip(),
             channel=channel,
         ).strip()
-
-    def _build_invoked_skills_section(
-        self,
-        invoked_skills: list[str],
-        history: list[dict[str, Any]],
-        *,
-        exclude: set[str],
-        loaded_skills: list[str] | None = None,
-    ) -> str:
-        in_context = set(invoked_skill_names(history)) | exclude
-        blocks: list[str] = []
-        used = 0
-        for name in reversed(invoked_skills):
-            if name in in_context:
-                continue
-            content = self.skills.render_skill(name)
-            if not content:
-                continue
-            if len(content) > self._REATTACH_SKILL_CHARS:
-                content = (
-                    content[: self._REATTACH_SKILL_CHARS]
-                    + "\n\n[... skill content truncated; call the skill tool again if you need the full text]"
-                )
-            if used + len(content) > self._REATTACH_TOTAL_CHARS:
-                break
-            used += len(content)
-            blocks.append(f"### Skill: {name}\n\n{content}")
-            if loaded_skills is not None:
-                loaded_skills.append(name)
-        if not blocks:
-            return ""
-        return (
-            "# Invoked Skills\n\nThese skills were loaded earlier in this session and their tool results "
-            "are no longer in the conversation. Continue to follow these guidelines:\n\n"
-            + "\n\n---\n\n".join(blocks)
-        )
 
     def _build_recent_history_section(self) -> str:
         """Build unprocessed history section for prompt cache continuity."""
@@ -228,7 +178,7 @@ class ContextBuilder:
 
     def _load_bootstrap_files(
         self,
-        agents_filename: str = "AGENTS.md",
+        agents_filename: str | None = "AGENTS.md",
         agents_override: str | None = None,
     ) -> str:
         """Load shared persona followed by project-specific overlays.
@@ -243,6 +193,9 @@ class ContextBuilder:
           3. project file when this is a project workspace
           4. project ``*.local.md``
 
+        With agents_filename=None a role or module already provides its own
+        instructions. Omit the stock Normal layer but retain user edits.
+
         Later sections have higher prompt priority while preserving the global
         user persona in every CLI instance and UI project.
         """
@@ -254,7 +207,7 @@ class ContextBuilder:
         global_workspace = global_workspace.expanduser().resolve(strict=False)
 
         for filename in self.BOOTSTRAP_FILES:
-            effective_name = agents_filename if filename == "AGENTS.md" else filename
+            effective_name = (agents_filename or filename) if filename == "AGENTS.md" else filename
             stem = effective_name.rsplit(".", 1)[0]
             layers: list[str] = []
 
@@ -269,7 +222,8 @@ class ContextBuilder:
                 if global_dir != global_workspace and not text.strip():
                     text = builtin  # an emptied mind file means "no customisation"
                 if is_shipped_template(effective_name, text):
-                    text = "" if effective_name in self._SKIP_UNEDITED_BOOTSTRAP else builtin
+                    embedded = agents_filename is None and filename == "AGENTS.md"
+                    text = "" if embedded or effective_name in self._SKIP_UNEDITED_BOOTSTRAP else builtin
                 layers.append(text)
 
             global_local = global_workspace / f"{stem}.local.md"
@@ -279,7 +233,9 @@ class ContextBuilder:
             if workspace != global_workspace:
                 project_file = workspace / effective_name
                 if project_file.exists():
-                    layers.append(project_file.read_text(encoding="utf-8"))
+                    overlay = project_file.read_text(encoding="utf-8")
+                    if filename != "AGENTS.md" or not is_shipped_template(effective_name, overlay):
+                        layers.append(overlay)
                 project_local = workspace / f"{stem}.local.md"
                 if project_local.exists():
                     layers.append(project_local.read_text(encoding="utf-8"))
@@ -318,13 +274,12 @@ class ContextBuilder:
         chat_id: str | None = None,
         project_dir: str | None = None,
         run_mode: str | None = None,
-        agents_filename: str = "AGENTS.md",
+        agents_filename: str | None = "AGENTS.md",
         extra_system: str | None = None,
         current_role: str = "user",
         loaded_skills: list[str] | None = None,
         working_dir: str | None = None,
         relevant_skills: list[str] | None = None,
-        invoked_skills: list[str] | None = None,
         mesh_peers_summary: str | None = None,
         agents_override: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -363,8 +318,6 @@ class ContextBuilder:
             agents_override=agents_override,
             channel=channel,
             loaded_skills=loaded_skills,
-            history=history_copy,
-            invoked_skills=invoked_skills,
         )
         if extra_system:
             system_prompt += "\n\n---\n\n" + extra_system

@@ -507,7 +507,7 @@ class SkillsLoader:
         recent_names = [name for name in (recent or []) if isinstance(name, str)]
         available_names = {s["name"] for s in available}
         recent_set = {n for n in recent_names if n in available_names}
-        is_follow_up = self._looks_like_follow_up(text)
+        is_follow_up = self.looks_like_follow_up(text)
 
         query_tokens = self._tokenize(text)
         query_lc = text.lower()
@@ -544,7 +544,7 @@ class SkillsLoader:
         return result
 
     @staticmethod
-    def _looks_like_follow_up(text: str) -> bool:
+    def looks_like_follow_up(text: str) -> bool:
         # Mentioning "previous"/"之前" is not itself a request to continue.
         # Require an affirmative continuation instruction, not an incidental
         # substring (e.g. "resume" in a CV filename or "don't continue").

@@ -213,8 +213,8 @@ def test_normalize_agent_profile_accepts_known_values() -> None:
 
 
 def test_normalize_agent_profile_falls_back_to_default() -> None:
-    assert _normalize_agent_profile("unknown") == "research"
-    assert _normalize_agent_profile(None) == "research"
+    assert _normalize_agent_profile("unknown") == "auto"
+    assert _normalize_agent_profile(None) == "auto"
 
 
 def test_normalize_contract_version_accepts_known_values() -> None:
@@ -1831,14 +1831,14 @@ async def test_handle_project_meta_updates_display_name(ui_channel: UiChannel) -
     body = json.loads(resp.text)
     assert body["display_name"] == "Lung CT baseline"
     assert body["run_mode"] == "auto"
-    assert body["agent_profile"] == "research"
+    assert body["agent_profile"] == "auto"
     assert body["contract_version"] == 1
 
     meta_file = project_dir / ".mira" / "project.json"
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     assert meta["display_name"] == "Lung CT baseline"
     assert meta["run_mode"] == "auto"
-    assert meta["agent_profile"] == "research"
+    assert meta["agent_profile"] == "auto"
     assert meta["contract_version"] == 1
 
 
@@ -1868,6 +1868,29 @@ async def test_handle_project_meta_updates_run_mode_and_profile(
     assert meta["run_mode"] == "manual"
     assert meta["agent_profile"] == "research"
     assert meta["contract_version"] == 1
+
+
+async def test_auto_profile_remembers_project_choice_without_changing_run_mode(ui_channel):
+    project_dir = ui_channel.projects_root / "study"
+    project_dir.mkdir(parents=True)
+    req = MagicMock(spec=web.Request)
+    req.match_info = {"session_id": "study"}
+    req.json = AsyncMock(return_value={"agent_profile": "engineer", "run_mode": "manual"})
+    assert (await ui_channel._handle_project_meta(req)).status == 200
+    req.json = AsyncMock(return_value={"agent_profile": "auto"})
+    assert (await ui_channel._handle_project_meta(req)).status == 200
+    ui_channel._persist_project_runtime_preferences(
+        project_dir, run_mode="manual", agent_profile="auto", contract_version=None,
+        automation_policy=None,
+    )
+    listing = await ui_channel._handle_list_projects(MagicMock(spec=web.Request))
+    item = next(p for p in json.loads(listing.text)["projects"] if p["id"] == "study")
+    assert item["agent_profile"] == "auto"
+    assert item["manual_agent_profile"] == "engineer"
+    assert item["run_mode"] == "manual"
+    req.json = AsyncMock(return_value={"agent_profile": "research"})
+    assert (await ui_channel._handle_project_meta(req)).status == 200
+    assert "manual_agent_profile" not in ui_channel._ensure_project_meta(project_dir)
 
 
 async def test_handle_project_meta_updates_contract_version(
@@ -2677,7 +2700,7 @@ def test_web_helpers_cover_normalization_and_formatting() -> None:
     assert _normalize_loop_mode(" NORMAL ") == "normal"
     assert _normalize_loop_mode("unknown") == "project"
     assert _normalize_agent_profile(" ENGINEER ") == "engineer"
-    assert _normalize_agent_profile("bad") == "research"
+    assert _normalize_agent_profile("bad") == "auto"
     assert _normalize_contract_version(2) == 2
     assert _normalize_contract_version(None) == 1
     assert _safe_upload_name("../x.txt") == "x.txt"

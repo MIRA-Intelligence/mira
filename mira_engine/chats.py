@@ -9,8 +9,8 @@ projects/<chat-id>" without saying what it was relative to, so files ended up
 in ``<workspace>/.mira/projects/<chat-id>`` or ``<workspace>/projects/<chat-id>``.
 A chat that already has such a folder keeps using it.
 
-A private chat works in ``MIRA_HOME/private/chats/<chat-id>/`` instead; files
-from before it became private stay where they were.
+An existing chat becomes private in place, keeping every input and output path.
+New private chats default to ``MIRA_HOME/private/chats/<chat-id>/``.
 """
 
 from __future__ import annotations
@@ -43,13 +43,15 @@ def chat_workdir(workspace: Path, chat_id: str) -> Path:
 
 
 def private_chat_workdir(chat_id: str) -> Path:
-    """A private chat's folder: ``MIRA_HOME/private/chats/<chat-id>``.
+    """The registered folder, or ``MIRA_HOME/private/chats/<chat-id>`` for a new private chat.
 
     Only that chat's own turns can see it; normal sessions' tools cannot.
     """
     from mira_engine.config.loader import get_home_dir
+    from mira_engine.security.outbound import private_chat_root
 
-    return get_home_dir().expanduser().resolve() / "private" / CHATS_DIRNAME / validate_project_id(chat_id)
+    chat_id = validate_project_id(chat_id)
+    return private_chat_root(chat_id) or get_home_dir().expanduser().resolve() / "private" / CHATS_DIRNAME / chat_id
 
 
 def _ensure_private_workdir(path: Path) -> Path:
@@ -58,8 +60,17 @@ def _ensure_private_workdir(path: Path) -> Path:
     return path
 
 
-def ensure_private_chat_workdir(chat_id: str) -> Path:
-    return _ensure_private_workdir(private_chat_workdir(chat_id))
+def ensure_private_chat_workdir(chat_id: str, *, existing_dir: Path | None = None) -> Path:
+    from mira_engine.security.outbound import mark_private_chat_root, private_chat_root
+
+    chat_id = validate_project_id(chat_id)
+    registered = private_chat_root(chat_id)
+    # Preserve old private folders too: already-generated files must stay visible.
+    fallback = private_chat_workdir(chat_id)
+    path = registered or (fallback if fallback.exists() else existing_dir) or fallback
+    path = _ensure_private_workdir(path)
+    mark_private_chat_root(chat_id, path)
+    return path
 
 
 def ensure_private_channel_workdir(session_key: str) -> Path:

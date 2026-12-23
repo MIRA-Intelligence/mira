@@ -40,7 +40,7 @@ from mira_engine.agent.tools.sandbox import sandbox_status
 from mira_engine.agent.interactions import INTERACTIONS
 from mira_engine.bus.events import OutboundMessage
 from mira_engine.bus.queue import MessageBus
-from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir, private_chat_workdir
+from mira_engine.chats import chat_workdir, ensure_chat_workdir, ensure_private_chat_workdir
 from mira_engine.channels.base import BaseChannel
 from mira_engine.cli.agent_service import _current_engine_identity
 from mira_engine.config import loader as config_loader
@@ -51,6 +51,7 @@ from mira_engine.knowledge import PROJECT_META_KEY, clean_kb_ids
 from mira_engine.knowledge.api import KnowledgeHttpApi
 from mira_engine.knowledge.service import KnowledgeService
 from mira_engine.account.api import AccountHttpApi
+from mira_engine.account.speech import SpeechHttpApi
 from mira_engine.mcp_hub.api import McpHttpApi
 from mira_engine.mesh.api import MeshHttpApi
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
@@ -75,6 +76,7 @@ from mira_engine.projects import (
     validate_project_id,
 )
 from mira_engine.providers import subscription_quota
+from mira_engine.providers.oauth_api import ProviderOAuthApi
 from mira_engine.providers.model_fetch import (
     ModelCache,
     ModelFetchError,
@@ -100,6 +102,7 @@ from mira_engine.security.host_policy import (
     load_host_policy,
 )
 from mira_engine.security.outbound import SENSITIVE, TurnScope, is_marked, mark_private, normalize_sensitivity
+from mira_engine.security.command_leases import PrivateFolderBusyError
 from mira_engine.security.outbound_confirm import broker as outbound_broker
 from mira_engine.session.manager import SessionManager
 from mira_engine.task_plan.guardrails import (
@@ -498,6 +501,16 @@ def _normalize_agent_profile(value: Any) -> str:
     if is_custom_profile_id(profile) and not read_custom_profile_agents_md(profile):
         return "research"
     return profile
+
+
+def _set_project_profile(meta: dict[str, Any], selection: str) -> None:
+    """Remember a manual choice while Auto controls the next turn."""
+    previous = meta.get("agent_profile")
+    if selection != "auto":
+        meta.pop("manual_agent_profile", None)
+    elif previous and previous != "auto":
+        meta["manual_agent_profile"] = previous
+    meta["agent_profile"] = selection
 
 
 def _normalize_workflow_selection(value: Any) -> dict[str, Any] | None:
@@ -1233,6 +1246,7 @@ class UiChannel(BaseChannel):
             apply_runtime=self._apply_account_runtime,
             audit=lambda action, details: self._audit(source="ui", action=action, details=details),
         )
+        self._speech_api = SpeechHttpApi(self._resolve_project_dir)
         self._mesh_api = MeshHttpApi(mesh_runtime)
         self._workflow_executor_id = uuid4().hex
         # Auto-mode experiment forms answer themselves with the recommended choice.
@@ -1356,17 +1370,21 @@ class UiChannel(BaseChannel):
         return is_marked(session_key=f"ui:{chat_id}")
 
     def _chat_folder(self, chat_id: str) -> Path:
-        """A chat's folder: in MIRA_HOME/private once the chat is private."""
+        """Use the same folder before and after an existing chat becomes private."""
         if self._chat_is_private(chat_id):
-            return private_chat_workdir(chat_id)
+            normal = chat_workdir(self.projects_root, chat_id)
+            return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
         return chat_workdir(self.projects_root, chat_id)
 
     def _ensure_chat_dir(self, chat_id: str, *, private: bool = False) -> Path | None:
         """Create the Quick Chat working directory; ``None`` if the id or disk refuses."""
         try:
             if private or self._chat_is_private(chat_id):
-                return ensure_private_chat_workdir(chat_id)
+                normal = chat_workdir(self.projects_root, chat_id)
+                return ensure_private_chat_workdir(chat_id, existing_dir=normal if normal.is_dir() else None)
             return ensure_chat_workdir(self.projects_root, chat_id)
+        except PrivateFolderBusyError:
+            raise
         except (OSError, ValueError) as exc:
             logger.warning("No working directory for chat {}: {}", chat_id, exc)
             return None
@@ -1589,7 +1607,9 @@ class UiChannel(BaseChannel):
         self._app.router.add_delete("/api/projects/{session_id}/skill-plugins/{plugin_id}", self._handle_skill_plugins_uninstall)
         self._workflow_api.add_routes(self._app)
         self._mcp_api.add_routes(self._app)
+        ProviderOAuthApi().add_routes(self._app)
         self._account_api.add_routes(self._app)
+        self._speech_api.add_routes(self._app)
         self._app.router.add_post("/api/interactions/{interaction_id}/answer", self._handle_interaction_answer)
         self._mesh_api.add_routes(self._app)
         if _knowledge_config().enabled:
@@ -1874,6 +1894,7 @@ class UiChannel(BaseChannel):
             isinstance(workflow_run_id, str)
             and isinstance(workflow_project_id, str)
             and not metadata.get("_audit_only")
+            and not metadata.get("_activity_phase")
         ):
             if (
                 metadata.get("_activity_ping")
@@ -2622,7 +2643,8 @@ class UiChannel(BaseChannel):
                     busy_action = data.get("busy_action")
                     target_turn_id = data.get("target_turn_id")
                     if busy_action is not None and (
-                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue")
+                        loop_mode != "normal" or busy_action not in ("ask", "steer", "queue", "interrupt")
+                        or (busy_action == "interrupt" and (not target_turn_id or workflow_run_id))
                         or (target_turn_id is not None and not isinstance(target_turn_id, str))
                     ):
                         await ws.send_json({"type": "error", "content": "invalid busy action or target"})
@@ -2813,6 +2835,9 @@ class UiChannel(BaseChannel):
                         # Quick-chat sessions have no project dir; persist the user
                         # turn under the workspace-level session log so history loads.
                         normal_sessions = self._get_session_manager(self.workspace)
+                        if "agent_profile" not in data:
+                            saved = normal_sessions.get_or_create(f"ui:{session_id}").metadata
+                            agent_profile = _normalize_agent_profile(saved.get("agent_profile"))
                         user_event_meta: dict[str, Any] = {"_user": True}
                         if busy_action:
                             user_event_meta.update(busy_action=busy_action, turn_id=turn_id)
@@ -2821,6 +2846,10 @@ class UiChannel(BaseChannel):
                         if "agent_profile" in data and not busy_action and not self._active_turns.get(session_id):
                             sess = normal_sessions.get_or_create(f"ui:{session_id}")
                             if sess.metadata.get("agent_profile") != agent_profile:
+                                # Refresh only when changing a selection. The agent can
+                                # have saved its Auto decision via another manager.
+                                normal_sessions.invalidate(sess.key)
+                                sess = normal_sessions.get_or_create(sess.key)
                                 sess.metadata["agent_profile"] = agent_profile
                                 normal_sessions.save(sess)
                         normal_sessions.append_ui_event(
@@ -2860,9 +2889,13 @@ class UiChannel(BaseChannel):
                         metadata["project_id"] = session_id
                         metadata["project_dir"] = project_dir
                     elif loop_mode == "normal":
-                        chat_dir = self._ensure_chat_dir(
-                            session_id, private=metadata.get("sensitivity") == SENSITIVE,
-                        )
+                        try:
+                            chat_dir = self._ensure_chat_dir(
+                                session_id, private=metadata.get("sensitivity") == SENSITIVE,
+                            )
+                        except PrivateFolderBusyError as exc:
+                            await ws.send_json({"type": "error", "session_id": session_id, "content": str(exc)})
+                            continue
                         if chat_dir is not None:
                             metadata["chat_dir"] = str(chat_dir)
                     if workflow_run is not None:
@@ -3284,7 +3317,8 @@ class UiChannel(BaseChannel):
         return rows
 
     def _load_history_entries(
-        self, session_id: str, *, workflow_run_id: str | None = None
+        self, session_id: str, *, workflow_run_id: str | None = None,
+        profile_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         project_dir = self._resolve_project_dir(session_id)
         if project_dir is not None and project_dir.is_dir():
@@ -3300,6 +3334,11 @@ class UiChannel(BaseChannel):
             else f"ui:{session_id}"
         )
         session = manager.get_or_create(session_key)
+        if profile_info is not None and not workflow_run_id:
+            if project_dir is None and isinstance(session.metadata.get("agent_profile"), str):
+                profile_info["agent_profile"] = _normalize_agent_profile(session.metadata["agent_profile"])
+            if isinstance(session.metadata.get("auto_profile"), str):
+                profile_info["auto_profile"] = session.metadata["auto_profile"]
         ui_entries = manager.get_ui_history(session_key)
         for entry in ui_entries:
             meta = entry.get("metadata") or {}
@@ -3785,20 +3824,12 @@ class UiChannel(BaseChannel):
                 return web.json_response({"error": str(exc)}, status=404)
             if run.project_id != session_id:
                 return web.json_response({"error": "Run belongs to another Project"}, status=409)
-        response_payload: dict[str, Any] = {
-            "session_id": session_id,
-            "entries": self._load_history_entries(
-                session_id, workflow_run_id=workflow_run_id
-            ),
-        }
+        response_payload: dict[str, Any] = {"session_id": session_id}
+        response_payload["entries"] = self._load_history_entries(
+            session_id, workflow_run_id=workflow_run_id, profile_info=response_payload,
+        )
         if workflow_run_id:
             response_payload["workflow_run_id"] = workflow_run_id
-        elif self.workspace is not None and self._resolve_project_dir(session_id) is None:
-            session_meta = self._get_session_manager(self.workspace).get_or_create(
-                f"ui:{session_id}"
-            ).metadata
-            if isinstance(session_meta.get("agent_profile"), str):
-                response_payload["agent_profile"] = _normalize_agent_profile(session_meta["agent_profile"])
         return web.json_response(response_payload)
 
     async def _handle_chat_context_preview(self, request: web.Request) -> web.Response:
@@ -4251,16 +4282,22 @@ class UiChannel(BaseChannel):
 
     async def _handle_list_profiles(self, _request: web.Request) -> web.Response:
         from mira_engine.profiles import (
+            BUILTIN_PROFILE_DESCRIPTIONS,
             BUILTIN_PROFILES,
             DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
             DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
+            auto_profile_descriptions,
             list_custom_profiles,
         )
 
+        custom = await asyncio.to_thread(list_custom_profiles)
         return web.json_response(
             {
                 "builtin": list(BUILTIN_PROFILES),
-                "custom": await asyncio.to_thread(list_custom_profiles),
+                "auto_profiles": list(auto_profile_descriptions(custom)),
+                "auto_profile_scope": "session",
+                "builtin_descriptions": BUILTIN_PROFILE_DESCRIPTIONS,
+                "custom": custom,
                 "templates": {
                     "zh": DEFAULT_CUSTOM_AGENTS_TEMPLATE_ZH,
                     "en": DEFAULT_CUSTOM_AGENTS_TEMPLATE_EN,
@@ -4680,7 +4717,7 @@ class UiChannel(BaseChannel):
             meta["run_mode"] = run_mode
             changed = True
         if meta.get("agent_profile") != agent_profile:
-            meta["agent_profile"] = agent_profile
+            _set_project_profile(meta, agent_profile)
             changed = True
         if contract_version is not None:
             normalized_contract = _normalize_contract_version(contract_version)
@@ -4718,6 +4755,8 @@ class UiChannel(BaseChannel):
             ),
             "has_meta": True,
         }
+        if info["agent_profile"] == "auto" and meta.get("manual_agent_profile"):
+            info["manual_agent_profile"] = meta["manual_agent_profile"]
         plan_file = project_dir / PLAN_FILENAME
         if plan_file.is_file():
             try:
@@ -4975,7 +5014,7 @@ class UiChannel(BaseChannel):
             changed = True
         agent_profile = body.get("agent_profile")
         if isinstance(agent_profile, str):
-            meta["agent_profile"] = _normalize_agent_profile(agent_profile)
+            _set_project_profile(meta, _normalize_agent_profile(agent_profile))
             changed = True
         contract_version = body.get("contract_version")
         if isinstance(contract_version, int):
@@ -5080,7 +5119,7 @@ class UiChannel(BaseChannel):
         if has_run_mode:
             meta["run_mode"] = _normalize_run_mode(run_mode)
         if has_agent_profile:
-            meta["agent_profile"] = _normalize_agent_profile(agent_profile)
+            _set_project_profile(meta, _normalize_agent_profile(agent_profile))
         if has_contract_version:
             meta["contract_version"] = _normalize_contract_version(contract_version)
         if has_automation_policy:

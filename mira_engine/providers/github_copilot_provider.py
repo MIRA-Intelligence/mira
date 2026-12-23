@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import time
 import webbrowser
 from collections.abc import Callable
@@ -118,10 +120,28 @@ def login_github_copilot(
     """Run GitHub device flow and persist the GitHub OAuth token used for Copilot."""
     del prompt_fn
     printer = print_fn or print
+
+    def show_device(url: str, code: str) -> None:
+        printer(f"Open: {url}")
+        printer(f"Code: {code}")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    token = asyncio.run(authorize_github_copilot(show_device))
+    _storage().save(token)
+    return token
+
+
+async def authorize_github_copilot(
+    on_device: Callable[[str, str], None], proxy: str | None = None,
+) -> OAuthToken:
+    """Share the device flow between the CLI and the cancellable UI session."""
     timeout = httpx.Timeout(20.0, connect=20.0)
 
-    with httpx.Client(timeout=timeout, follow_redirects=True, trust_env=True) as client:
-        response = client.post(
+    async with httpx.AsyncClient(timeout=timeout, proxy=proxy, trust_env=not proxy) as client:
+        response = await client.post(
             DEFAULT_GITHUB_DEVICE_CODE_URL,
             headers={"Accept": "application/json", "User-Agent": USER_AGENT},
             data={"client_id": GITHUB_COPILOT_CLIENT_ID, "scope": GITHUB_COPILOT_SCOPE},
@@ -136,20 +156,17 @@ def login_github_copilot(
         interval = max(1, int(payload.get("interval") or 5))
         expires_in = int(payload.get("expires_in") or 900)
 
-        printer(f"Open: {verify_url}")
-        printer(f"Code: {user_code}")
-        if verify_complete:
-            try:
-                webbrowser.open(verify_complete)
-            except Exception:
-                pass
+        on_device(verify_complete, user_code)
 
-        deadline = time.time() + expires_in
+        deadline = time.monotonic() + expires_in
         current_interval = interval
         access_token = None
         token_expires_in = _LONG_LIVED_TOKEN_SECONDS
-        while time.time() < deadline:
-            poll = client.post(
+        while time.monotonic() < deadline:
+            await asyncio.sleep(current_interval)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("GitHub device code expired")
+            poll = await client.post(
                 DEFAULT_GITHUB_ACCESS_TOKEN_URL,
                 headers={"Accept": "application/json", "User-Agent": USER_AGENT},
                 data={
@@ -168,24 +185,21 @@ def login_github_copilot(
 
             error = poll_payload.get("error")
             if error == "authorization_pending":
-                time.sleep(current_interval)
                 continue
             if error == "slow_down":
                 current_interval += 5
-                time.sleep(current_interval)
                 continue
             if error == "expired_token":
-                raise RuntimeError("GitHub device code expired. Please run login again.")
+                raise TimeoutError("GitHub device code expired. Please run login again.")
             if error == "access_denied":
-                raise RuntimeError("GitHub device flow was denied.")
+                raise PermissionError("GitHub device flow was denied.")
             if error:
                 desc = poll_payload.get("error_description") or error
                 raise RuntimeError(str(desc))
-            time.sleep(current_interval)
         else:
-            raise RuntimeError("GitHub device flow timed out.")
+            raise TimeoutError("GitHub device flow timed out.")
 
-        user = client.get(
+        user = await client.get(
             DEFAULT_GITHUB_USER_URL,
             headers={
                 "Authorization": f"Bearer {access_token}",
@@ -198,14 +212,12 @@ def login_github_copilot(
         account_id = user_payload.get("login") or str(user_payload.get("id") or "") or None
 
     expires_ms = int((time.time() + token_expires_in) * 1000)
-    token = OAuthToken(
+    return OAuthToken(
         access=str(access_token),
         refresh="",
         expires=expires_ms,
         account_id=str(account_id) if account_id else None,
     )
-    _storage().save(token)
-    return token
 
 
 class GitHubCopilotProvider(OpenAICompatProvider):
@@ -219,6 +231,7 @@ class GitHubCopilotProvider(OpenAICompatProvider):
     ):
         from mira_engine.providers.registry import find_by_name
 
+        self._github_credential: bytes | None = None
         self._copilot_access_token: str | None = None
         self._copilot_expires_at: float = 0.0
         self._configured_api_base = _normalize_copilot_api_base(api_base)
@@ -261,13 +274,15 @@ class GitHubCopilotProvider(OpenAICompatProvider):
         return request
 
     async def _get_copilot_access_token(self) -> str:
-        now = time.time()
-        if self._copilot_access_token and now < self._copilot_expires_at - _EXPIRY_SKEW_SECONDS:
-            return self._copilot_access_token
-
         github_token = _load_github_token()
         if not github_token or not github_token.access:
-            raise RuntimeError("GitHub Copilot is not logged in. Run: mira onboard and choose Github Copilot.")
+            raise RuntimeError("Sign in to GitHub Copilot under Providers or run mira onboard.")
+
+        # A browser sign-in can change accounts without restarting this provider.
+        credential = hashlib.sha256(github_token.access.encode()).digest()
+        if (self._github_credential == credential and self._copilot_access_token
+                and time.time() < self._copilot_expires_at - _EXPIRY_SKEW_SECONDS):
+            return self._copilot_access_token
 
         timeout = httpx.Timeout(20.0, connect=20.0)
         client_kwargs: dict[str, Any] = {
@@ -286,9 +301,7 @@ class GitHubCopilotProvider(OpenAICompatProvider):
             payload = response.json()
 
         if not self._configured_api_base:
-            api_base = _extract_copilot_api_base(payload)
-            if api_base:
-                self._set_copilot_api_base(api_base)
+            self._set_copilot_api_base(_extract_copilot_api_base(payload) or DEFAULT_COPILOT_BASE_URL)
 
         token = payload.get("token")
         if not token:
@@ -300,6 +313,7 @@ class GitHubCopilotProvider(OpenAICompatProvider):
         else:
             refresh_in = payload.get("refresh_in") or 1500
             self._copilot_expires_at = time.time() + int(refresh_in)
+        self._github_credential = credential
         self._copilot_access_token = str(token)
         return self._copilot_access_token
 

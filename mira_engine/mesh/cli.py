@@ -21,7 +21,7 @@ from mira_engine.mesh.auth import (
     normalize_hub_url,
     resolve_node_token,
 )
-from mira_engine.mesh.client import MeshNodeClient, pair_with_hub
+from mira_engine.mesh.client import MeshNodeClient, bypass_proxy, pair_with_hub
 from mira_engine.mesh.executor import MeshToolExecutor
 from mira_engine.mesh.hub import MeshHub
 from mira_engine.security.gateway_auth import local_gateway_tokens
@@ -62,6 +62,7 @@ def _gateway_request(
                 f"{base}{path}",
                 headers=headers,
                 json=json_body,
+                trust_env=not bypass_proxy(base),
                 timeout=timeout_s,
             )
         except httpx.HTTPError as exc:

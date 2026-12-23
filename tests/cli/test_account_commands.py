@@ -18,6 +18,7 @@ def test_login_saves_the_token(monkeypatch) -> None:
     def fake_login(base: str, **kwargs) -> device_flow.PollResult:
         calls.append(base)
         assert kwargs["open_browser"] is False
+        assert "proxy" not in kwargs
         return device_flow.PollResult(device_flow.AUTHORIZED, access_token="mk_cli", account=ME)
 
     monkeypatch.setattr(device_flow, "login", fake_login)
@@ -48,18 +49,20 @@ def test_status_and_redeem_need_a_sign_in() -> None:
     assert commands._oauth_login_status("mira_ai") == (False, None)
 
 
-def test_status_shows_plan_and_balance(monkeypatch) -> None:
+def test_status_shows_device_plan_and_balance(monkeypatch) -> None:
     store.save_token("mk_cli", account_base="https://account.mira-intelligence.com", account=ME)
 
     async def fake_state(config, refresh=False, transport=None):
         assert refresh is True
         return {"enabled": True, "signed_in": True, "account_base": "https://account.mira-intelligence.com",
-                "me": ME, "stale": False, "error": None}
+                "me": {**ME, "device": {"id": "ed21c4a8-8b8b-4321-8599-7056af1afa01"}}, "stale": False, "error": None}
 
     monkeypatch.setattr(account_client, "account_state", fake_state)
     result = runner.invoke(app, ["account", "status"])
     assert result.exit_code == 0
     assert "ada@example.com" in result.output
+    assert "Device: #ed21c4a8" in result.output
+    assert "8b8b-4321" not in result.output
     assert "Free" in result.output
     assert "5,000.00 credits" in result.output
 

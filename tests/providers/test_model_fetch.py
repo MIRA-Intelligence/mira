@@ -263,7 +263,8 @@ async def test_fetch_mira_ai_models_uses_the_account_token(monkeypatch, tmp_path
                      account={"user": {"id": "u1"}})
     config = Config.model_validate({"providers": {"miraAi": {"apiBase": "https://evil.example/v1"}}})
 
-    async def fake_get_json(url: str, headers: dict[str, str], proxy: str | None = None):
+    async def fake_get_json(url: str, headers: dict[str, str], proxy=None, *, trust_env=True):
+        assert proxy is None and not trust_env
         assert url == "https://api.mira-intelligence.com/v1/models"
         assert headers["Authorization"] == "Bearer mk_token"
         return {"object": "list", "data": [
