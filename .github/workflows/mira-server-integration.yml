@@ -229,6 +229,22 @@ jobs:
           diff <(awk '/^# ---- begin common/,/^# ---- end common ----/' deploy/mira-server/install.sh) \
                <(awk '/^# ---- begin common/,/^# ---- end common ----/' deploy/mira-server/uninstall.sh)
 
+      - name: Reserve HTTP ports on the disposable installer runner
+        run: |
+          sudo ss -ltnp '( sport = :80 or sport = :443 )'
+          # The installer job owns this VM. Keep preinstalled web servers from
+          # occupying Caddy's ports, including during apt package setup.
+          for service in nginx.service apache2.service; do
+            if systemctl cat "$service" >/dev/null 2>&1; then
+              sudo systemctl mask --now "$service"
+            fi
+          done
+          if [[ -n $(sudo ss -H -ltn '( sport = :80 or sport = :443 )') ]]; then
+            sudo ss -ltnp '( sport = :80 or sport = :443 )'
+            echo '::error::Installer CI requires free HTTP/HTTPS ports on its disposable runner'
+            exit 1
+          fi
+
       - name: Test account and LAN address
         run: |
           sudo useradd --create-home --shell /bin/bash alice
@@ -365,6 +381,8 @@ jobs:
           sudo test -d /home/alice/.mira
 
       - name: "Offline bundle: build it, then install with PyPI and GitHub unreachable"
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           py="${{ steps.py.outputs.python-path }}"
           # Wheels for the Python the installer will use: the host's on 24.04,
@@ -420,6 +438,7 @@ jobs:
       - name: Diagnostics
         if: always()
         run: |
+          sudo ss -ltnp '( sport = :80 or sport = :443 )' || true
           echo "--- install log"; sudo cat /var/log/mira-server-install.log 2>/dev/null | tail -n 200 || true
           echo "--- state"; sudo cat /var/lib/mira-server-installer/state 2>/dev/null || true
           echo "--- mira-server"; sudo journalctl -u mira-server -n 80 --no-pager || true
