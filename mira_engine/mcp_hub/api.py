@@ -184,7 +184,7 @@ class McpHttpApi:
                     await self._on_config_updated(config)
                 except Exception as exc:
                     logger.exception("Failed to apply MCP server change")
-                    return _error(f"saved, but failed to apply: {exc}", 500)
+                    return _error(f"saved, but failed to apply: {exc}", 500, persisted=True)
             return web.json_response(self._payload(config))
 
     async def overview(self, request: web.Request) -> web.Response:
@@ -417,6 +417,10 @@ class McpHttpApi:
             )
         return None
 
+    @property
+    def installing(self) -> bool:
+        return bool(self._installing)
+
     async def inspect_bundle(self, request: web.Request) -> web.Response:
         """Stage an upload, local path or verified attachment and return the install plan."""
         if (locked := self._policy_error()) is not None:
@@ -590,6 +594,15 @@ class McpHttpApi:
         if name in config.tools.mcp_servers:
             return _error(f"an MCP server named '{name}' is already installed", 400)
 
+        # Keep a manual upload staged so the user can choose another name.
+        # Never execute or replace files left by an interrupted installation.
+        if (bundle.bundles_root() / name).exists():
+            return _error(
+                f"The MCP folder '{name}' already exists, but this configuration has no server "
+                "with that name. Check the original engine configuration or choose a different name.",
+                409, code="bundle_path_conflict",
+            )
+
         job = {"id": secrets.token_hex(8), "name": name, "state": "running", "log": [],
                "error": "", "test": None, "overview": None, "started_at": time.time()}
         if stage is not None:
@@ -627,7 +640,9 @@ class McpHttpApi:
             response = await self._mutate("api_mcp_bundle_installed", {"name": name, "entry": entry}, change)
             payload = json.loads(response.text or "{}")
             if response.status != 200:
-                await asyncio.to_thread(bundle.remove_bundle, name)
+                # A failed live reload still leaves config.json pointing at this environment.
+                if not payload.get("persisted"):
+                    await asyncio.to_thread(bundle.remove_bundle, name)
                 raise bundle.BundleError(payload.get("error") or f"could not save the server ({response.status})")
             job["overview"] = payload
             log("Starting the server to list its tools (the first start can take a few minutes)")

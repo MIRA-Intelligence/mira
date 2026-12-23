@@ -400,7 +400,7 @@ async def install_bundle(
         raise BundleError("uv is required to install MCP bundles but was not found")
     dest = bundles_root() / name
     if dest.exists():
-        raise BundleError(f"{dest} already exists; uninstall the old server first")
+        raise BundleError(f"{dest} already exists. Check the current MCP list or choose a different name.")
 
     root = bundle_root(staged_dir(plan.token))
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -126,8 +126,6 @@ def _make_provider(
         )
 
     if is_custom_provider_id(provider_name):
-        from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
-
         api_base = config.get_api_base(resolved_model, provider_override)
         normalized_base = api_base.rstrip("/") if isinstance(api_base, str) else ""
         if resolved_model == _BUNDLE_SETUP_MODEL or normalized_base == _BUNDLE_SETUP_API_BASE.rstrip("/"):
@@ -142,6 +140,8 @@ def _make_provider(
                 "Please set the API base URL (e.g., 'http://localhost:8000/v1' or 'https://api.example.com/v1') "
                 "in your config.json, or run 'mira onboard --wizard' to configure it interactively."
             )
+        from mira_engine.providers.openai_compat_provider import OpenAICompatProvider
+
         return OpenAICompatProvider(
             api_key=provider_config.api_key if provider_config else "no-key",
             api_base=api_base,
