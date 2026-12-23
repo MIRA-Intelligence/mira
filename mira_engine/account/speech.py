@@ -30,7 +30,7 @@ class SpeechHttpApi:
     async def shutdown(self, _app):
         await asyncio.gather(*(ws.close() for ws in list(self.sockets)), return_exceptions=True)
 
-    def context(self, request):
+    def context(self, request, *, for_stream=False):
         config = loader.load_config()
         if store.disabled_reason(config):
             raise web.HTTPForbidden(text="account_disabled")
@@ -41,9 +41,12 @@ class SpeechHttpApi:
         project = self.resolve_project(session_id)
         if scope == "project" and project is None:
             raise web.HTTPForbidden(text="invalid_session")
-        if request.query.get("private") == "true" or is_marked(
+        private = request.query.get("private") == "true" or is_marked(
             session_key=f"ui:{session_id}", project_dir=project
-        ):
+        )
+        # An ordinary recording cannot keep uploading if the session becomes
+        # private. The UI sets this flag only after private dictation consent.
+        if for_stream and private and request.query.get("private_dictation") != "true":
             raise web.HTTPForbidden(text="private_session")
         policy = load_host_policy()
         base = store.gateway_base(config).rstrip("/")
@@ -60,10 +63,9 @@ class SpeechHttpApi:
         token = store.load_token()
         if not token:
             raise web.HTTPUnauthorized(text="not_signed_in")
-        return config, token, base
+        return private, token, base
 
-    async def remote_get(self, request, path):
-        _, token, base = self.context(request)
+    async def remote_get(self, token, base, path):
         async with http_client() as http:
             response = await http.get(
                 base + path, headers={"Authorization": f"Bearer {token.access_token}"}
@@ -76,7 +78,10 @@ class SpeechHttpApi:
 
     async def capabilities(self, request):
         try:
-            result = await self.remote_get(request, "/speech/capabilities")
+            private, token, base = self.context(request)
+            result = await self.remote_get(token, base, "/speech/capabilities")
+            # Use local privacy marks even if this client has no stored lock.
+            result = {**result, "private_session": private}
             return web.json_response(result, headers={"Cache-Control": "no-store"})
         except web.HTTPException as exc:
             return web.json_response({"available": False, "reason": exc.text})
@@ -88,12 +93,13 @@ class SpeechHttpApi:
 
         try:
             ident = str(uuid.UUID(request.match_info["id"]))
-            return web.json_response(await self.remote_get(request, f"/speech/sessions/{ident}"))
+            _, token, base = self.context(request)
+            return web.json_response(await self.remote_get(token, base, f"/speech/sessions/{ident}"))
         except (ValueError, KeyError):
             raise web.HTTPNotFound()
 
     async def stream(self, request):
-        _, token, base = self.context(request)
+        _, token, base = self.context(request, for_stream=True)
         ws = web.WebSocketResponse(max_msg_size=6400, heartbeat=15)
         url = (
             base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/speech/stream"
@@ -116,7 +122,7 @@ class SpeechHttpApi:
             async def upload():
                 async for msg in ws:
                     # Recheck policy/account for each frame, including changes made during capture.
-                    _, current, _ = self.context(request)
+                    _, current, _ = self.context(request, for_stream=True)
                     if current.access_token != token.access_token:
                         break
                     if msg.type == aiohttp.WSMsgType.BINARY:

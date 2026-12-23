@@ -488,3 +488,66 @@ async def test_install_builds_env_registers_and_uninstall_cleans_up(client, tmp_
     resp = await client.delete("/api/mcp/servers/tiny")
     assert resp.status == 200
     assert not dest.exists()
+
+
+async def test_mr_bundle_reloaded_from_windows_config_and_duplicate_reported(client, tmp_path) -> None:
+    name = "TotalSegmentatorMR"
+    root = rf"C:\Users\测试 用户\.mira\mcp\{name}"
+    cfg = config_loader.load_config()
+    cfg.tools.mcp_servers[name] = MCPServerConfig(
+        command=rf"{root}\.venv\Scripts\python.exe", args=[rf"{root}\mr_server.py"],
+        cwd=root, bundle=name, tool_timeout=3600,
+    )
+    config_loader.save_config(cfg)
+
+    # No live process or in-memory install job is needed to list a bundle.
+    servers = (await (await client.get("/api/mcp")).json())["servers"]
+    assert [server["name"] for server in servers] == [name]
+    assert servers[0]["bundle"] and servers[0]["command"] == cfg.tools.mcp_servers[name].command
+    assert servers[0]["tool_timeout"] == 3600
+    token, _ = _stage(_paper2agent_zip(), tmp_path)
+    resp = await client.post(f"{BUNDLES}/{token}/install", json={"name": name})
+    assert resp.status == 400 and "already installed" in (await resp.json())["error"]
+
+
+async def test_unregistered_folder_conflict_preserves_models_and_staged_bundle(client, tmp_path) -> None:
+    name = "TotalSegmentatorMR"
+    model = bundle.bundles_root() / name / "models" / "weights"
+    model.parent.mkdir(parents=True)
+    model.write_bytes(b"saved")
+    assert (await (await client.get("/api/mcp")).json())["servers"] == []
+    token, _ = _stage(_paper2agent_zip(), tmp_path)
+    resp = await client.post(f"{BUNDLES}/{token}/install", json={"name": name})
+    assert resp.status == 409
+    assert (await resp.json())["code"] == "bundle_path_conflict"
+    assert model.read_bytes() == b"saved"
+    assert bundle.staged_dir(token).is_dir()
+
+
+@pytest.mark.parametrize("failure", ["save", "apply"])
+async def test_bundle_cleanup_respects_persisted_registration(api, client, tmp_path, monkeypatch, failure) -> None:
+    name = "TotalSegmentatorMR"
+    dest = bundle.bundles_root() / name
+    token, _ = _stage(_paper2agent_zip(), tmp_path)
+
+    async def install(*args, **kwargs):
+        dest.mkdir()
+        (dest / "mr_server.py").write_text("# test")
+        return MCPServerConfig(command="python", args=["mr_server.py"], cwd=str(dest), bundle=name)
+
+    monkeypatch.setattr(bundle, "install_bundle", install)
+    if failure == "apply":
+        api._on_config_updated = AsyncMock(side_effect=RuntimeError("reload failed"))
+    else:
+        def fail_save(*args):
+            raise OSError("write failed")
+
+        monkeypatch.setattr(config_loader, "save_config", fail_save)
+    resp = await client.post(f"{BUNDLES}/{token}/install", json={"name": name})
+    assert resp.status == 202
+    job_id = (await resp.json())["id"]
+    await asyncio.gather(*api._tasks)
+    job = await (await client.get(f"{BUNDLES}/jobs/{job_id}")).json()
+    assert job["state"] == "failed"
+    assert (name in config_loader.load_config().tools.mcp_servers) == (failure == "apply")
+    assert (dest / "mr_server.py").is_file() == (failure == "apply")
