@@ -123,8 +123,21 @@ def _migrate_workspace_history(workspace: Path, mind: Path) -> bool:
     memory = workspace / "memory"
     history = memory / "history.jsonl"
     destination = mind / history.name
-    if not history.is_file() or history.is_symlink() or destination.exists():
+    if not history.is_file() or history.is_symlink():
         return False
+    # v0.5 created an empty log in the default workspace before a user could
+    # select a different drive. It must not claim the mind or its Dream cursor.
+    if not history.stat().st_size and not (memory / "HISTORY.md").is_file():
+        return False
+
+    def can_publish(target: Path) -> bool:
+        if target.is_symlink():
+            return False
+        if not target.exists():
+            return True
+        # A previous v0.7.1 launch may already have moved the empty placeholder.
+        return (target == destination and target.is_file() and target.stat().st_size == 0
+                and not (mind / ".dream_cursor").exists() and history.stat().st_size > 0)
 
     def version(path: Path) -> tuple[int, int, int]:
         stat = path.stat()
@@ -132,7 +145,7 @@ def _migrate_workspace_history(workspace: Path, mind: Path) -> bool:
 
     # Serialize with appends and other instances adopting an old workspace.
     with interprocess_lock(destination):
-        if destination.exists() or not history.is_file():
+        if not history.is_file() or not can_publish(destination):
             return False
         files = [
             memory / "HISTORY.md",
@@ -147,7 +160,7 @@ def _migrate_workspace_history(workspace: Path, mind: Path) -> bool:
             staged = {}
             for src in files:
                 target = mind / src.name
-                if not src.is_file() or src.is_symlink() or target.exists() or target.is_symlink():
+                if not src.is_file() or src.is_symlink() or not can_publish(target):
                     continue
                 path = Path(temp) / src.name
                 original = version(src)
@@ -161,7 +174,7 @@ def _migrate_workspace_history(workspace: Path, mind: Path) -> bool:
             for src, (path, original) in staged.items():
                 if path.stat().st_size != original[1] or version(src) != original:
                     raise OSError(f"Workspace history changed during migration: {src}")
-                if (mind / src.name).exists():
+                if not can_publish(mind / src.name):
                     return False
             for src, (path, _) in staged.items():
                 path.replace(mind / src.name)

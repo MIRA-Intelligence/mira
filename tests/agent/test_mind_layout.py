@@ -99,6 +99,35 @@ async def test_runtime_switch_to_old_workspace_on_another_drive(tmp_path, monkey
     assert len(_rows(mind / "history.jsonl")) == 2
 
 
+@pytest.mark.parametrize("already_moved", [False, True])
+def test_empty_default_log_does_not_mask_custom_workspace_history(tmp_path, already_moved):
+    mind = get_mind_dir()
+    default = mind if already_moved else get_workspace_path(None) / "memory"
+    default.mkdir(parents=True, exist_ok=True)
+    (default / "history.jsonl").touch()
+    (default / "HISTORY.md.bak").touch()
+    ws = tmp_path / "custom"
+    files = _old_history(ws)
+
+    assert migrate_to_mind_dir(ws) == ["history.jsonl"]
+    assert (mind / "history.jsonl").read_bytes() == files[ws / "memory" / "history.jsonl"]
+    assert (mind / ".dream_cursor").read_bytes() == b"3"
+    assert migrate_to_mind_dir(ws) == []
+
+
+def test_empty_history_with_existing_cursor_is_not_a_placeholder(tmp_path):
+    mind = get_mind_dir()
+    (mind / "history.jsonl").touch()
+    (mind / ".dream_cursor").write_bytes(b"19")
+    ws = tmp_path / "other"
+    files = _old_history(ws)
+
+    assert migrate_to_mind_dir(ws) == []
+    assert (mind / "history.jsonl").read_bytes() == b""
+    assert (mind / ".dream_cursor").read_bytes() == b"19"
+    assert all(src.read_bytes() == data for src, data in files.items())
+
+
 def test_existing_mind_history_preserves_both_histories_and_cursors(tmp_path):
     ws = tmp_path / "other"
     files = _old_history(ws)
