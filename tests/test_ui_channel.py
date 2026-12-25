@@ -1473,6 +1473,51 @@ async def test_handle_config_updates_runtime_fields_and_provider_secrets(
     assert saved_configs[-1].providers.custom.api_base == "https://llm.example.com/v1"
 
 
+@pytest.mark.parametrize("failure", ["migration", "reload", "save"])
+async def test_workspace_switch_failure_keeps_boot_config_and_live_root(
+    ui_channel: UiChannel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    old = ui_channel.projects_root
+    target = tmp_path / "G" / "old-workspace"
+    (target / "memory").mkdir(parents=True)
+    history = target / "memory" / "history.jsonl"
+    history.write_bytes(b'{"cursor":1,"content":"old"}\n')
+    path = ui_channel_mod.config_loader.get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = json.dumps({
+        "agents": {"defaults": {"workspace": str(old), "provider": "deepseek"}},
+        "providers": {"deepseek": {"apiKey": "test-key", "enabled": True}},
+        "extension": {"keep": True},
+    }).encode()
+    path.write_bytes(original)
+    applied = []
+
+    async def reload_runtime(config: Config, root: Path) -> None:
+        applied.append((root, config.agents.defaults.workspace))
+        if failure == "reload" and root == target:
+            raise RuntimeError("workspace rejected")
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    ui_channel._on_runtime_config_updated = reload_runtime
+    if failure == "migration":
+        monkeypatch.setattr("mira_engine.agent.memory.shutil.copyfileobj", fail)
+    elif failure == "save":
+        monkeypatch.setattr(ui_channel_mod, "save_ui_runtime_update", fail)
+
+    result, status = await ui_channel._apply_config_update({"runtime": {"workspace": str(target)}})
+    assert status == 500
+    assert result["projects_root"] == str(old)
+    assert ui_channel.projects_root == ui_channel.project_registry.projects_root == old
+    assert path.read_bytes() == original
+    if failure == "migration":
+        assert applied == []
+        assert history.is_file()
+    else:
+        assert applied == [(target, str(target)), (old, str(old))]
+
+
 async def test_handle_config_reloads_live_runtime_after_persist(
     ui_channel: UiChannel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

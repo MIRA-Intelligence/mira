@@ -1211,8 +1211,11 @@ def _sync_workspace_templates_or_exit(workspace: Path) -> None:
     try:
         sync_workspace_templates(workspace)
     except OSError as exc:
+        from mira_engine.cli import desktop_session
         from mira_engine.config.loader import get_config_path
 
+        # The desktop only accepts structured events, never raw paths or config.
+        desktop_session.report("workspace-error", winerror=getattr(exc, "winerror", None))
         console.print("[red]Error: Mira workspace is not accessible.[/red]")
         console.print(f"Workspace: {workspace}")
         console.print(f"Config: {get_config_path()}")

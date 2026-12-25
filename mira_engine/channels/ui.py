@@ -1172,6 +1172,7 @@ class UiChannel(BaseChannel):
             bind_port if bind_port is not None else (legacy_port if isinstance(legacy_port, int) else 18790)
         )
         self.restrict_to_workspace: bool = restrict_to_workspace
+        self._runtime_update_lock = asyncio.Lock()
         self._on_runtime_config_updated = on_runtime_config_updated
         if on_runtime_config_updated is not None:
             from mira_engine.security import sandbox_settings
@@ -3895,8 +3896,13 @@ class UiChannel(BaseChannel):
         Every runtime change goes through here (settings saves, switching to
         Mira AI on sign-in), so host policy and team locks always apply.
         """
+        async with self._runtime_update_lock:
+            return await self._apply_config_update_locked(body)
+
+    async def _apply_config_update_locked(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
         config_path = config_loader.get_config_path().expanduser().resolve()
-        runtime_config = config_loader.load_config(config_path)
+        previous_config = config_loader.load_config(config_path)
+        runtime_config = previous_config.model_copy(deep=True)
         previous_root = self.projects_root.expanduser().resolve()
 
         runtime_body = body.get("runtime")
@@ -3917,10 +3923,62 @@ class UiChannel(BaseChannel):
         except ValueError as exc:
             return {"error": str(exc)}, 400
 
-        if next_root != previous_root:
+        switching = next_root != previous_root
+        reload_runtime = self._on_runtime_config_updated
+        if switching:
+            # Run the same filesystem initialization as gateway startup. A busy
+            # agent can defer its own workspace swap until after this request.
+            from mira_engine.utils.helpers import sync_workspace_templates
+
+            try:
+                sync_workspace_templates(next_root, silent=True)
+            except OSError as exc:
+                return {
+                    "error": f"failed to initialize workspace: {exc}",
+                    "projects_root": str(previous_root),
+                    "config_path": str(config_path),
+                }, 500
             await self._close_active_clients()
             self._sync_project_registry()
             self.project_registry.discover_workspace_projects()
+
+        persisted = False
+        if changed:
+            # Never make a rejected workspace the bootstrap path on disk. Other
+            # settings retain their normal persist-then-reload ordering.
+            action = "apply runtime config"
+            try:
+                if switching and reload_runtime is not None:
+                    await reload_runtime(runtime_config, next_root)
+                action = "persist workspace config"
+                save_ui_runtime_update(
+                    runtime_config,
+                    body,
+                    current_projects_root=previous_root,
+                    config_path=config_path,
+                )
+                persisted = True
+                if not switching and reload_runtime is not None:
+                    action = "apply runtime config"
+                    await reload_runtime(runtime_config, next_root)
+            except (Exception, asyncio.CancelledError) as exc:
+                logger.exception("Failed to {}", action)
+                error = f"failed to {action}: {exc}"
+                if switching and reload_runtime is not None:
+                    try:
+                        await reload_runtime(previous_config, previous_root)
+                    except Exception:
+                        logger.exception("Failed to restore the previous runtime")
+                        error += ". Restart MIRA Engine to restore the saved workspace."
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return {
+                    "error": error,
+                    "projects_root": str(previous_root),
+                    "config_path": str(config_path),
+                }, 500
+
+        if switching:
             self.projects_root = next_root
             self._sync_project_registry()
             self.project_registry.discover_workspace_projects()
@@ -3930,39 +3988,6 @@ class UiChannel(BaseChannel):
                 details={"projects_root": str(next_root)},
             )
             logger.info("Projects root updated to {}", next_root)
-
-        persisted = False
-        if changed:
-            try:
-                save_ui_runtime_update(
-                    runtime_config,
-                    body,
-                    current_projects_root=previous_root,
-                    config_path=config_path,
-                )
-                persisted = True
-            except OSError as exc:
-                logger.warning(
-                    "Failed to persist runtime config {}: {}",
-                    config_path,
-                    exc,
-                )
-                return {
-                    "error": f"failed to persist workspace config: {exc}",
-                    "projects_root": str(self.projects_root),
-                    "config_path": str(config_path),
-                }, 500
-
-            if self._on_runtime_config_updated is not None:
-                try:
-                    await self._on_runtime_config_updated(runtime_config, self.projects_root)
-                except Exception as exc:
-                    logger.exception("Failed to apply runtime config update")
-                    return {
-                        "error": f"failed to apply runtime config: {exc}",
-                        "projects_root": str(self.projects_root),
-                        "config_path": str(config_path),
-                    }, 500
 
         payload = build_ui_runtime_payload(
             runtime_config,
