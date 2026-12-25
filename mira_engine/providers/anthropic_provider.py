@@ -385,7 +385,9 @@ class AnthropicProvider(LLMProvider):
         if system:
             kwargs["system"] = system
 
-        if reasoning_effort and reasoning_effort in reasoning_options("anthropic", model or self.default_model, self.api_base):
+        if reasoning_effort and reasoning_effort in reasoning_options(
+            "anthropic", model or self.default_model, self.api_base, self.reasoning_overrides,
+        ):
             kwargs["output_config"] = {"effort": reasoning_effort}
             # On 4.6-4.8, thinking is opt-in; version 5 uses it by default.
             if model_name.startswith(("claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8")):

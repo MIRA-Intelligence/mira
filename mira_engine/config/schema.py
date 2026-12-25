@@ -498,6 +498,8 @@ class ProviderConfig(Base):
     api_base: str | None = None
     extra_headers: dict[str, str] | None = None  # Custom headers (e.g. APP-Code for AiHubMix)
     models: list[str] = Field(default_factory=list)  # User-curated model ids for this provider
+    # Endpoint -> exact model ID -> manual effort levels. Omit empty maps in existing configs.
+    reasoning_levels: dict[str, dict[str, list[str]]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     # Explicit on/off toggle from the Providers UI. ``None`` (the default) means
     # "auto": the provider is treated as enabled whenever it is configured
     # (has a credential/endpoint/model list, or is local/OAuth). ``True``/``False``
@@ -508,6 +510,13 @@ class ProviderConfig(Base):
     name: str | None = None
     # Overrides Mira's built-in data terms for this provider (e.g. a zero-retention agreement).
     data_terms: DataTermsConfig | None = None
+
+    def effort_overrides(self, provider: str) -> dict[str, list[str]]:
+        if not self.reasoning_levels:
+            return {}
+        from mira_engine.providers.model_fetch import catalogue_base
+
+        return self.reasoning_levels.get(catalogue_base(provider, self.api_base), {})
 
 
 # Ids of additional custom providers under ``providers.customProviders``. The

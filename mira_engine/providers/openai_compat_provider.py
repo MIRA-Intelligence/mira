@@ -33,8 +33,8 @@ from mira_engine.providers.openai_responses import (
     convert_tools,
     parse_response_output,
 )
-from mira_engine.providers.usage import extract_usage
 from mira_engine.providers.registry import model_overrides_for
+from mira_engine.providers.usage import extract_usage
 
 if TYPE_CHECKING:
     from mira_engine.providers.registry import ProviderSpec
@@ -315,7 +315,7 @@ class OpenAICompatProvider(LLMProvider):
         if reasoning_effort and reasoning_effort.lower() != "none":
             return False
         name = model_name.lower()
-        return not any(token in name for token in ("gpt-5", "o1", "o3", "o4"))
+        return not any(token in name for token in ("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
     def _build_kwargs(
         self,
@@ -349,7 +349,7 @@ class OpenAICompatProvider(LLMProvider):
         if temperature is not None and self._supports_temperature(model_name, reasoning_effort):
             kwargs["temperature"] = temperature
 
-        prefers_max_completion_tokens = any(token in model_name.lower() for token in ("gpt-5", "o1", "o3", "o4"))
+        prefers_max_completion_tokens = any(token in model_name.lower() for token in ("gpt-5", "gpt-6", "o1", "o3", "o4"))
         if prefers_max_completion_tokens or (not spec) or getattr(spec, "supports_max_completion_tokens", False):
             kwargs["max_completion_tokens"] = max(1, max_tokens)
         else:
@@ -358,7 +358,10 @@ class OpenAICompatProvider(LLMProvider):
         self._apply_param_overrides(kwargs, model_overrides_for(model_name, spec))
 
         if reasoning_effort:
-            kwargs["reasoning_effort"] = reasoning_effort
+            if spec and spec.name == "openrouter":
+                kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "reasoning": {"effort": reasoning_effort}}
+            else:
+                kwargs["reasoning_effort"] = reasoning_effort
 
         # Provider-specific thinking parameters.
         # Only sent when reasoning_effort is explicitly configured so that
@@ -437,7 +440,7 @@ class OpenAICompatProvider(LLMProvider):
         model_name = (model or self.default_model).lower()
         if reasoning_effort and reasoning_effort.lower() != "none":
             return True
-        return any(token in model_name for token in ("gpt-5", "o1", "o3", "o4"))
+        return any(token in model_name for token in ("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
     @staticmethod
     def _should_fallback_from_responses_error(e: Exception) -> bool:

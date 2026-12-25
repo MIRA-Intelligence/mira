@@ -81,10 +81,13 @@ class LiteLLMProvider(LLMProvider):
     def _anthropic(self) -> AnthropicProvider:
         # LiteLLM drops or remaps effort using its bundled model table. For an
         # explicit Anthropic effort, send the Messages API parameter verbatim.
-        return AnthropicProvider(
+        provider = AnthropicProvider(
             api_key=self.api_key, api_base=self.api_base, default_model=self.default_model,
             extra_headers=self.extra_headers, proxy=self._proxy,
         )
+
+        provider.reasoning_overrides = self.reasoning_overrides
+        return provider
 
     def _setup_env(self, api_key: str, api_base: str | None, model: str) -> None:
         """Set fallback environment variables without clobbering existing keys."""
@@ -116,6 +119,10 @@ class LiteLLMProvider(LLMProvider):
             if prefix and not model.startswith(f"{prefix}/"):
                 model = f"{prefix}/{model}"
             return model
+
+        # New OpenAI IDs can predate LiteLLM's model registry.
+        if self._provider_name == "openai" and model.lower().startswith("gpt-6"):
+            return f"openai/{model}"
 
         # Standard mode: auto-prefix for known providers
         spec = find_by_model(model)
@@ -318,7 +325,14 @@ class LiteLLMProvider(LLMProvider):
             kwargs["extra_headers"] = self.extra_headers
 
         if reasoning_effort:
-            kwargs["reasoning_effort"] = reasoning_effort
+            # LiteLLM drops effort for IDs absent from its own model table.
+            # For compatible routes, serialize the validated field verbatim.
+            if self._gateway and self._gateway.name == "openrouter":
+                kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "reasoning": {"effort": reasoning_effort}}
+            elif self._provider_name == "openai" or model.startswith("openai/"):
+                kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "reasoning_effort": reasoning_effort}
+            else:
+                kwargs["reasoning_effort"] = reasoning_effort
             kwargs["drop_params"] = True
 
         if tools:

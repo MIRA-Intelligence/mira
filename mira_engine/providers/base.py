@@ -15,7 +15,7 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.bus.activity import report_activity
-from mira_engine.providers.reasoning import reasoning_options
+from mira_engine.providers.reasoning import reasoning_options, record_effort_rejection
 from mira_engine.utils.helpers import image_placeholder_text
 
 
@@ -158,11 +158,13 @@ class LLMProvider(ABC):
     # The configured provider name, set by the factory; shown in the send log.
     log_name: str = ""
     reasoning_api_base: str | None = None
+    reasoning_overrides: dict[str, list[str]] | None = None
 
     def effective_reasoning_effort(self, model: str | None, preference: str | None) -> str | None:
         if not preference or not self.log_name:
             return preference
-        levels = reasoning_options(self.log_name, model or self.get_default_model(), self.reasoning_api_base)
+        levels = reasoning_options(self.log_name, model or self.get_default_model(), self.reasoning_api_base,
+                                   self.reasoning_overrides)
         return preference if preference in levels else None
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
@@ -581,6 +583,13 @@ class LLMProvider(ABC):
                 await report_activity("model")
             response = await call(**kw)
             if response.finish_reason != "error":
+                return response
+            if kw.get("reasoning_effort") and record_effort_rejection(
+                self.log_name, kw.get("model") or self.get_default_model(), self.reasoning_api_base,
+                kw["reasoning_effort"], response.error_status_code, response.content or "", response.error_code,
+            ):
+                logger.warning("Provider {} rejected reasoning effort {}; suppressing it for this route for 1h",
+                               self.log_name, kw["reasoning_effort"])
                 return response
             last_response = response
             error_key = ((response.content or "").strip().lower() or None)

@@ -474,24 +474,46 @@ def _model_from_payload_item(item: Any, provider_name: str) -> ModelInfo | None:
         config_model=config_model_for_provider(model_id, provider_name),
         context_window_tokens=context,
         capabilities=[str(v) for v in capabilities],
-        reasoning_effort_options=_effort_options(payload),
+        reasoning_effort_options=_effort_options(payload, provider_name),
     )
 
 
-def _effort_options(item: dict[str, Any]) -> list[str] | None:
+def _effort_options(item: dict[str, Any], provider: str | None = None) -> list[str] | None:
     capabilities = item.get("capabilities")
     if not isinstance(capabilities, dict):
         capabilities = {}
+    # OpenRouter's /models declares effort separately from token budgets.
+    reasoning = item.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("supported") is False:
+        return []
+    if isinstance(reasoning, dict) and "supported_efforts" in reasoning:
+        values = reasoning["supported_efforts"]
+        if values is None:
+            values = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        if isinstance(values, list):
+            return list(dict.fromkeys(v for v in values if isinstance(v, str) and v
+                                      and not (v == "none" and reasoning.get("mandatory") is True)))
     # Some OpenAI-compatible catalogues expose an array of strings, Codex-style
     # catalogues an array of {effort, description}, and Claude a support map.
     for source in (item, capabilities, capabilities.get("supports")):
         if not isinstance(source, dict):
             continue
+        if source.get("reasoning_effort") is False or source.get("reasoning") is False:
+            return []
         for key in ("reasoning_effort_options", "supported_reasoning_efforts", "supported_reasoning_levels", "reasoning_effort"):
             values = source.get(key)
             if isinstance(values, list):
                 levels = (v.get("effort") if isinstance(v, dict) else v for v in values)
-                return list(dict.fromkeys(v for v in levels if isinstance(v, str)))
+                return list(dict.fromkeys(v for v in levels if isinstance(v, str) and v))
+    # LobeHub-style model cards can declare the control alongside other settings.
+    settings = item.get("settings")
+    control = settings.get("reasoningEffort") if isinstance(settings, dict) else None
+    if isinstance(control, dict) and isinstance(control.get("levels"), list):
+        return list(dict.fromkeys(v for v in control["levels"] if isinstance(v, str) and v))
+    # DeepSeek /models and relays forwarding its metadata expose top-level effort.
+    effort = item.get("effort")
+    if isinstance(effort, dict) and isinstance(effort.get("supported_levels"), list):
+        return list(dict.fromkeys(v for v in effort["supported_levels"] if isinstance(v, str) and v))
     effort = capabilities.get("effort")
     if isinstance(effort, dict):
         if effort.get("supported") is False:
@@ -500,6 +522,9 @@ def _effort_options(item: dict[str, Any]) -> list[str] | None:
                        if isinstance(v, dict) and isinstance(v.get("supported"), bool)}
         if level_flags:
             return [k for k, supported in level_flags.items() if supported]
+    if provider == "openrouter" and isinstance(reasoning, dict):
+        # Budget-only reasoning metadata does not offer an effort selector.
+        return []
     return None
 
 

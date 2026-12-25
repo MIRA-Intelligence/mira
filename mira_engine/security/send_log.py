@@ -111,6 +111,18 @@ def describe_body(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]
     """``(payload, stats)``: the content a request body sends, and its size."""
     images = [0]
     payload = {key: _strip_images(body[key], images) for key in _BODY_FIELDS if key in body}
+    # Compatible SDKs merge extra_body into the wire JSON. Only expose effort,
+    # never arbitrary gateway extensions or credentials from this dictionary.
+    output = body.get("output_config")
+    if isinstance(output, dict) and isinstance(output.get("effort"), str):
+        payload["output_config"] = {"effort": output["effort"]}
+    extra = body.get("extra_body")
+    if isinstance(extra, dict):
+        if isinstance(extra.get("reasoning_effort"), str):
+            payload["reasoning_effort"] = extra["reasoning_effort"]
+        reasoning = extra.get("reasoning")
+        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+            payload["reasoning"] = {"effort": reasoning["effort"]}
     tools = _tool_names(body.get("tools"))
     if tools:
         payload["tools"] = tools  # the schemas are Mira's own, not the user's data
