@@ -255,3 +255,73 @@ def test_register_project_dir_is_a_no_op_when_already_registered(tmp_path: Path)
 
     assert same.project_dir == ref.project_dir
     assert workspace_file.stat().st_mtime_ns == before
+
+
+def test_discovery_recovers_moved_project_by_metadata_and_respects_removal(tmp_path: Path) -> None:
+    root = tmp_path / "G" / "MIRA_data"
+    moved = root / "projects" / "renamed"
+    meta = moved / ".mira" / "project.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text(json.dumps({
+        "id": "original", "project_dir": "D:/old/original", "display_name": "原始项目",
+        "knowledge_bases": ["papers"], "agent_profile": "research",
+    }), encoding="utf-8")
+    unrelated = root / "original"
+    unrelated.mkdir()
+    workspace = tmp_path / "workspace.json"
+    index = tmp_path / "project-dirs.json"
+
+    registry = ProjectRegistry(root, workspace_path=workspace, legacy_index_path=index)
+    [ref] = registry.list_projects()
+    assert ref.project_id == "original"
+    assert ref.metadata["display_name"] == "原始项目"
+    assert ref.metadata["knowledge_bases"] == ["papers"]
+    assert registry.resolve("original").project_dir == moved.resolve()
+    assert not (unrelated / ".mira").exists()
+    assert json.loads(index.read_text(encoding="utf-8")) == {"original": str(moved.resolve())}
+    with patch.object(registry, "save", side_effect=AssertionError("unexpected reindex")):
+        assert registry.list_projects() == [ref]
+
+    registry.drop_project_dir_registration("original", hide=True)
+    # A stale legacy index must not undo the user's removal on restart.
+    index.write_text(json.dumps({"original": str(moved)}), encoding="utf-8")
+    restarted = ProjectRegistry(root, workspace_path=workspace, legacy_index_path=index)
+    assert restarted.list_projects() == []
+    assert meta.is_file()
+
+
+def test_discovery_ignores_unmarked_invalid_and_nested_directories(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    (root / "projects" / "data").mkdir(parents=True)
+    for name, data in [
+        ("broken", b"{"), ("bad-encoding", b"\xff"), ("missing", b"{}"),
+        ("invalid", b'{"id":"../escape"}'), ("wrong-type", b'{"id":123}'),
+        ("chats/chat-1", b'{"id":"chat-1"}'),
+    ]:
+        marker = root / name / ".mira" / "project.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(data)
+    registry = ProjectRegistry(root, workspace_path=tmp_path / "workspace.json",
+                               legacy_index_path=tmp_path / "index.json")
+    assert registry.list_projects() == []
+    assert not (root / "projects" / "data" / ".mira").exists()
+    assert (root / "broken" / ".mira" / "project.json").read_bytes() == b"{"
+
+
+def test_discovery_skips_links_to_external_project_metadata(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    marker = outside / ".mira" / "project.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b'{"id":"outside"}')
+    (root / "nested").mkdir(parents=True)
+    try:
+        (root / "projects").symlink_to(tmp_path, target_is_directory=True)
+        (root / "link").symlink_to(outside, target_is_directory=True)
+        (root / "nested" / ".mira").symlink_to(marker.parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    registry = ProjectRegistry(root, workspace_path=tmp_path / "workspace.json",
+                               legacy_index_path=tmp_path / "index.json")
+    assert registry.list_projects() == []
+    assert marker.read_bytes() == b'{"id":"outside"}'

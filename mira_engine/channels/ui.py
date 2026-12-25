@@ -1344,9 +1344,6 @@ class UiChannel(BaseChannel):
             hide=hide,
         )
 
-    def _register_projects_under_root(self, root: Path) -> None:
-        self.project_registry.register_projects_under_root(root)
-
     def _resolve_project_dir(
         self,
         session_id: str,
@@ -3922,11 +3919,11 @@ class UiChannel(BaseChannel):
 
         if next_root != previous_root:
             await self._close_active_clients()
-            self._register_projects_under_root(previous_root)
+            self._sync_project_registry()
+            self.project_registry.discover_workspace_projects()
             self.projects_root = next_root
-            self.project_registry.projects_root = next_root
-            self._remember_projects_root(next_root)
-            self._register_projects_under_root(next_root)
+            self._sync_project_registry()
+            self.project_registry.discover_workspace_projects()
             self._audit(
                 source="ui",
                 action="api_projects_root_updated",
@@ -4783,7 +4780,7 @@ class UiChannel(BaseChannel):
         return info
 
     async def _handle_list_projects(self, _request: web.Request) -> web.Response:
-        """List projects from the workspace registry plus legacy PRJ-* folders."""
+        """List registered projects and projects discovered in the current workspace."""
         refs = self.project_registry.list_projects()
         projects = [self._project_info(ref) for ref in refs]
         return web.json_response({"projects": projects})

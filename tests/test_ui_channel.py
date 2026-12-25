@@ -1704,6 +1704,45 @@ async def test_assign_folder_rejects_unknown_project_and_folder(ui_channel: UiCh
     assert response.status == 404
 
 
+async def test_workspace_switch_recovers_unindexed_v050_projects(
+    ui_channel: UiChannel, tmp_path: Path,
+) -> None:
+    # The old workspace's copy must not supply the new workspace's history.
+    ui_channel.project_registry.create_project(project_id="lung-ct", display_name="Previous")
+    root = tmp_path / "G" / "MIRA_data"
+    expected = {"脑影像-研究": root / "projects" / "脑影像-研究", "lung-ct": root / "lung-ct"}
+    for project_id, folder in expected.items():
+        marker = folder / ".mira" / "project.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({
+            "schema_version": 1, "id": project_id, "display_name": project_id.upper(),
+            "project_dir": str(folder), "agent_profile": "research", "run_mode": "manual",
+        }), encoding="utf-8")
+        (folder / PLAN_FILENAME).write_text(json.dumps({"title": project_id}), encoding="utf-8")
+        SessionManager(folder).append_ui_event(
+            key=f"ui:{project_id}", role="assistant", content="旧版记录", msg_type="response", metadata={},
+        )
+    # A duplicate in the older layout must not take precedence over projects/.
+    duplicate = root / "脑影像-研究" / ".mira" / "project.json"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text(json.dumps({"id": "脑影像-研究"}), encoding="utf-8")
+
+    req = MagicMock(spec=web.Request)
+    req.json = AsyncMock(return_value={"runtime": {"workspace": str(root)}})
+    assert (await ui_channel._handle_config(req)).status == 200
+    assert ui_channel.project_registry.project_dirs == expected
+    listing = await ui_channel._handle_list_projects(req)
+    projects = json.loads(listing.text)["projects"]
+    assert {p["id"]: Path(p["project_dir"]) for p in projects} == expected
+    for item in projects:
+        assert item["display_name"] == item["id"].upper()
+        assert item["title"] == item["id"]
+        assert item["run_mode"] == "manual"
+        req.match_info = {"session_id": item["id"]}
+        history = await ui_channel._handle_history(req)
+        assert [e["content"] for e in json.loads(history.text)["entries"]] == ["旧版记录"]
+
+
 async def test_handle_list_projects_only_returns_prj_with_meta(ui_channel: UiChannel) -> None:
     (ui_channel.projects_root / "PRJ-0001").mkdir(parents=True)
     (ui_channel.projects_root / "PRJ-0002").mkdir(parents=True)
