@@ -290,6 +290,35 @@ def test_discovery_recovers_moved_project_by_metadata_and_respects_removal(tmp_p
     assert meta.is_file()
 
 
+def test_v050_projects_beside_empty_projects_folder_survive_reindex(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    for directory in (".mira", "chats", "cron", "logs", "memory", "projects", "skills", "PRJ-0001"):
+        (root / directory).mkdir(parents=True)
+    (root / "helper.py").write_text("# not a project")
+    expected = {
+        "PRJ-0002": "PRJ-0002-中文研究",
+        "PRJ-0003-示例": "PRJ-0003-示例",
+        "2027测试-study": "2027测试-study",
+    }
+    for project_id, folder in expected.items():
+        marker = root / folder / ".mira" / "project.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({
+            "schema_version": 1, "id": project_id, "display_name": folder,
+            "project_dir": str(root / folder),
+        }, ensure_ascii=False), encoding="utf-8")
+    expected["PRJ-0001"] = "PRJ-0001"  # Predates project.json.
+    for _ in range(2):  # First open with a fresh profile, then restart.
+        registry = ProjectRegistry(root, workspace_path=tmp_path / "workspace.json",
+                                   legacy_index_path=tmp_path / "project-dirs.json")
+        assert {p.project_id: p.project_dir for p in registry.list_projects()} == {
+            key: (root / folder).resolve() for key, folder in expected.items()
+        }
+        for key, folder in expected.items():
+            assert registry.resolve(key).metadata["display_name"] == folder
+        assert not list((root / "projects").iterdir())
+
+
 def test_discovery_ignores_unmarked_invalid_and_nested_directories(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     (root / "projects" / "data").mkdir(parents=True)
