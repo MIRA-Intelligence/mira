@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import shutil
+import tempfile
 import weakref
 from datetime import datetime
 from pathlib import Path
@@ -115,6 +118,62 @@ def _is_unedited(name: str, text: str) -> bool:
     return not text.strip() or is_shipped_template(name, text)
 
 
+def _migrate_workspace_history(workspace: Path, mind: Path) -> bool:
+    """Publish the history last, so an interrupted transfer can be retried."""
+    memory = workspace / "memory"
+    history = memory / "history.jsonl"
+    destination = mind / history.name
+    if not history.is_file() or history.is_symlink() or destination.exists():
+        return False
+
+    def version(path: Path) -> tuple[int, int, int]:
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    # Serialize with appends and other instances adopting an old workspace.
+    with interprocess_lock(destination):
+        if destination.exists() or not history.is_file():
+            return False
+        files = [
+            memory / "HISTORY.md",
+            memory / "HISTORY.md.bak",
+            workspace / ".mira" / "memory" / ".dream_cursor",
+            history,
+        ]
+        # On Windows replace() from G: to C: fails with ERROR_NOT_SAME_DEVICE.
+        # Stage on the destination volume, in binary mode, before publishing
+        # any file. No partial JSONL can be mistaken for a completed migration.
+        with tempfile.TemporaryDirectory(dir=mind, prefix=".history-") as temp:
+            staged = {}
+            for src in files:
+                target = mind / src.name
+                if not src.is_file() or src.is_symlink() or target.exists() or target.is_symlink():
+                    continue
+                path = Path(temp) / src.name
+                original = version(src)
+                with src.open("rb") as reader, path.open("xb") as writer:
+                    shutil.copyfileobj(reader, writer)
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                staged[src] = (path, original)
+            if history not in staged:
+                return False
+            for src, (path, original) in staged.items():
+                if path.stat().st_size != original[1] or version(src) != original:
+                    raise OSError(f"Workspace history changed during migration: {src}")
+                if (mind / src.name).exists():
+                    return False
+            for src, (path, _) in staged.items():
+                path.replace(mind / src.name)
+        for src, (_, original) in staged.items():
+            try:
+                if version(src) == original:
+                    src.unlink()
+            except OSError as exc:
+                logger.warning("Migrated history, but could not remove old file {}: {}", src, exc)
+        return True
+
+
 def migrate_to_mind_dir(*workspaces: Path) -> list[str]:
     """Move the long-term memory a workspace used to hold into MIRA_HOME/mind.
 
@@ -156,18 +215,10 @@ def migrate_to_mind_dir(*workspaces: Path) -> list[str]:
             atomic_write_text(mind / "MEMORY.md", f"{current}\n\n{leftover}\n" if current else f"{leftover}\n")
             moved.append(".mira/memory/MEMORY.md")
         (hidden / "MEMORY.md").unlink(missing_ok=True)
-        history = ws / "memory" / "history.jsonl"
-        if history.is_file() and not (mind / "history.jsonl").exists():
-            history.replace(mind / "history.jsonl")
-            for name in ("HISTORY.md", "HISTORY.md.bak"):
-                if (ws / "memory" / name).is_file() and not (mind / name).exists():
-                    (ws / "memory" / name).replace(mind / name)
-            dream_cursor = hidden / ".dream_cursor"
-            if dream_cursor.is_file():
-                dream_cursor.replace(mind / ".dream_cursor")
+        if _migrate_workspace_history(ws, mind):
             moved.append("history.jsonl")
-        for name in (".cursor", ".dream_cursor"):
-            (hidden / name).unlink(missing_ok=True)
+        # A skipped workspace may still need its own Dream cursor.
+        (hidden / ".cursor").unlink(missing_ok=True)
         for empty in (hidden, ws / ".mira"):
             try:
                 empty.rmdir()

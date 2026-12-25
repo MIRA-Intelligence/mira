@@ -1,5 +1,6 @@
 """Long-term memory lives in MIRA_HOME/mind (Dream-only); project memory in <project>/memory."""
 
+import errno
 import json
 import shutil
 from pathlib import Path
@@ -52,6 +53,86 @@ def test_old_workspace_memory_moves_into_the_mind() -> None:
         assert not (ws / gone).exists(), gone
     assert (ws / ".mira" / "token-usage.sqlite3").exists()
     assert migrate_to_mind_dir(ws) == []
+
+
+def _old_history(ws: Path) -> dict[Path, bytes]:
+    memory = ws / "memory"
+    hidden = ws / ".mira" / "memory"
+    memory.mkdir(parents=True)
+    hidden.mkdir(parents=True)
+    files = {
+        memory / "history.jsonl": '{"cursor": 4, "content": "旧记录"}\r\n'.encode(),
+        memory / "HISTORY.md": b"old\r\n",
+        memory / "HISTORY.md.bak": b"backup\r\n",
+        hidden / ".dream_cursor": b"3",
+    }
+    for path, data in files.items():
+        path.write_bytes(data)
+    return files
+
+
+async def test_runtime_switch_to_old_workspace_on_another_drive(tmp_path, monkeypatch):
+    from tests.test_agent_loop_core import _make_real_loop, _reconfigure_kwargs
+
+    loop = _make_real_loop(tmp_path / "current")
+    ws = (tmp_path / "G" / "MIRA 数据").resolve()
+    files = _old_history(ws)
+    mind = get_mind_dir()
+    replace = Path.replace
+
+    def windows_replace(src, dest):
+        if src.is_relative_to(ws) and Path(dest).is_relative_to(mind):
+            exc = OSError(errno.EXDEV, "Cannot move a file to a different disk drive", str(src))
+            exc.winerror = 17
+            raise exc
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", windows_replace)
+    await loop.reconfigure_runtime(**_reconfigure_kwargs(ws, loop.provider))
+    assert loop.workspace == ws and loop.context.memory.workspace == ws
+    for src, data in files.items():
+        assert (mind / src.name).read_bytes() == data
+        assert not src.exists()
+    assert loop.context.memory.get_last_dream_cursor() == 3
+    assert loop.context.memory.append_history("next") == 5
+    assert migrate_to_mind_dir(ws) == []
+    assert len(_rows(mind / "history.jsonl")) == 2
+
+
+def test_existing_mind_history_preserves_both_histories_and_cursors(tmp_path):
+    ws = tmp_path / "other"
+    files = _old_history(ws)
+    mind = get_mind_dir()
+    (mind / "history.jsonl").write_bytes(b"current")
+    (mind / ".dream_cursor").write_bytes(b"19")
+    assert migrate_to_mind_dir(ws) == []
+    assert (mind / "history.jsonl").read_bytes() == b"current"
+    assert (mind / ".dream_cursor").read_bytes() == b"19"
+    assert all(src.read_bytes() == data for src, data in files.items())
+
+
+def test_history_copy_failure_keeps_originals_and_allows_retry(tmp_path, monkeypatch):
+    ws = tmp_path / "other-drive"
+    files = _old_history(ws)
+    mind = get_mind_dir()
+    copy = shutil.copyfileobj
+
+    def disk_full(reader, writer):
+        if Path(reader.name).name == "history.jsonl":
+            writer.write(reader.read(3))
+            raise OSError(errno.ENOSPC, "Disk full")
+        copy(reader, writer)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "copyfileobj", disk_full)
+        with pytest.raises(OSError) as error:
+            migrate_to_mind_dir(ws)
+        assert error.value.errno == errno.ENOSPC
+    assert all(src.read_bytes() == data for src, data in files.items())
+    assert not any((mind / src.name).exists() for src in files)
+    assert not list(mind.glob(".history-*"))
+    assert migrate_to_mind_dir(ws) == ["history.jsonl"]
+    assert all((mind / src.name).read_bytes() == data for src, data in files.items())
 
 
 def test_migration_never_overwrites_what_dream_wrote() -> None:
