@@ -398,6 +398,8 @@ def check_provider_change(config: "Config", provider_name: str, update: dict[str
     record = team_values(config).layer.providers.get(provider_name)
     if record is None:
         return
+    if "reasoning_levels" in update:
+        raise TeamLockedError(f"providers.{provider_name} is managed by the Team Server administrators")
     for key in (*PROVIDER_KEYS, "name"):
         if key not in update or (key == "name" and key not in record):
             continue

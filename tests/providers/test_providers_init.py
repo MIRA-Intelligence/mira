@@ -7,6 +7,8 @@ import sys
 
 
 def test_importing_providers_package_is_lazy(monkeypatch) -> None:
+    # Reimporting also replaces the parent package attribute. Restore both on teardown.
+    monkeypatch.delattr(importlib.import_module("mira_engine"), "providers", raising=False)
     monkeypatch.delitem(sys.modules, "mira_engine.providers", raising=False)
     monkeypatch.delitem(sys.modules, "mira_engine.providers.anthropic_provider", raising=False)
     monkeypatch.delitem(sys.modules, "mira_engine.providers.openai_compat_provider", raising=False)
@@ -36,6 +38,8 @@ def test_importing_providers_package_is_lazy(monkeypatch) -> None:
 
 
 def test_explicit_provider_import_still_works(monkeypatch) -> None:
+    # Reimporting also replaces the parent package attribute. Restore both on teardown.
+    monkeypatch.delattr(importlib.import_module("mira_engine"), "providers", raising=False)
     monkeypatch.delitem(sys.modules, "mira_engine.providers", raising=False)
     monkeypatch.delitem(sys.modules, "mira_engine.providers.anthropic_provider", raising=False)
 

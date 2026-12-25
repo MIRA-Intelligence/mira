@@ -18,7 +18,8 @@ from mira_engine.config.schema import (
     ProvidersConfig,
     is_custom_provider_id,
 )
-from mira_engine.providers.reasoning import EFFORT_LEVELS, reasoning_capability
+from mira_engine.providers.model_fetch import cache_matches_route, catalogue_base, read_model_cache
+from mira_engine.providers.reasoning import EFFORT_LEVELS, reasoning_capability, validate_levels
 from mira_engine.providers.registry import find_by_name
 from mira_engine.security.host_policy import RESTRICT_PATH, check_runtime_change
 
@@ -232,6 +233,8 @@ def _build_provider_payload(config: Config) -> dict[str, dict[str, Any]]:
             # The key is this engine's token for Mira Server's LLM proxy, not a team key.
             providers[provider_name]["api_key_preview"] = None
             providers[provider_name]["managed_by"] = "team"
+        elif not meta["is_account"]:
+            providers[provider_name]["reasoning_levels"] = provider_cfg.effort_overrides(provider_name)
         if meta["is_account"]:
             # Mira AI: configured means signed in (and Mira accounts allowed here).
             signed_in = _account_signed_in(config)
@@ -369,6 +372,16 @@ def runtime_setup_required(config: Config) -> bool:
     return _runtime_setup_status(config, _build_provider_payload(config))[0]
 
 
+def _runtime_reasoning(config: Config, config_path: Path | None):
+    model = config.agents.defaults.primary_model
+    provider = config.get_provider_name(model)
+    entry = config.get_provider(model)
+    return reasoning_capability(
+        provider, model, config.get_api_base(model), config_path,
+        entry.effort_overrides(provider) if entry and provider else None,
+    )
+
+
 def build_ui_runtime_payload(
     config: Config,
     *,
@@ -382,10 +395,7 @@ def build_ui_runtime_payload(
     resolved_projects_root = projects_root.expanduser().resolve(strict=False)
     raw_workspace = _workspace_payload_value(defaults.workspace, resolved_projects_root)
 
-    capability = reasoning_capability(
-        config.get_provider_name(defaults.primary_model), defaults.primary_model,
-        config.get_api_base(defaults.primary_model), config_path,
-    )
+    capability = _runtime_reasoning(config, config_path)
     runtime: dict[str, Any] = {
         "workspace": raw_workspace,
         "workspace_resolved": str(resolved_projects_root),
@@ -404,6 +414,16 @@ def build_ui_runtime_payload(
         "setup_subject": setup_subject,
         "data_terms": _data_terms(config),
     }
+    # Only the selected, configured route may trigger a background catalogue read.
+    name = config.get_provider_name(defaults.primary_model)
+    meta = providers.get(name or "")
+    if (name and meta and meta["enabled"] and not setup_required and not meta.get("managed_by")
+            and name not in {"openai_codex", "azure_openai"} and catalogue_base(name, meta["api_base"])):
+        cache = read_model_cache(name, config_path)
+        runtime["reasoning_catalogue"] = {
+            "provider": name,
+            "expires_at": cache.expires_at if cache_matches_route(cache, name, meta["api_base"]) else 0,
+        }
     # ``team`` profile per-role bindings. ``*_provider`` is the explicit
     # provider override ("auto" to inherit), ``*_model`` is the raw configured
     # model (null inherits the primary model).
@@ -505,6 +525,28 @@ def _workspace_payload_value(raw_workspace: str, projects_root: Path) -> str:
     if configured == projects_root.expanduser().resolve(strict=False):
         return raw_workspace
     return str(projects_root)
+
+
+def _update_effort_levels(records: dict, provider: str, base: str | None, patch: Any) -> bool:
+    if not isinstance(patch, dict):
+        raise ValueError("reasoning_levels must map model IDs to levels")
+    route = catalogue_base(provider, base)
+    current = records.get(route, {})
+    updated = dict(current)
+    for model, levels in patch.items():
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("reasoning_levels requires a model ID")
+        if levels is None:
+            updated.pop(model, None)
+        else:
+            updated[model] = validate_levels(levels)
+    if updated == current:
+        return False
+    if updated:
+        records[route] = updated
+    else:
+        records.pop(route, None)
+    return True
 
 
 def apply_ui_runtime_update_to_raw_data(
@@ -647,6 +689,11 @@ def apply_ui_runtime_update_to_raw_data(
                 value = None if api_base in (None, "") else str(api_base).strip()
                 _set_alias_value(provider_cfg, "api_base", value, alias="apiBase")
                 changed = True
+            if "reasoning_levels" in provider_update:
+                key = _key_for_alias(provider_cfg, "reasoning_levels")
+                records = _ensure_json_record(provider_cfg, key)
+                base = provider_cfg.get(_key_for_alias(provider_cfg, "api_base"))
+                changed |= _update_effort_levels(records, provider_name, base, provider_update["reasoning_levels"])
             if "models" in provider_update and isinstance(provider_update["models"], list):
                 cleaned = [str(m).strip() for m in provider_update["models"] if str(m).strip()]
                 _set_alias_value(provider_cfg, "models", cleaned)
@@ -809,9 +856,7 @@ def apply_ui_runtime_update(
             if reasoning_effort is None or reasoning_effort == "":
                 next_effort = None
             else:
-                model = config.agents.defaults.primary_model
-                allowed = reasoning_capability(config.get_provider_name(model), model,
-                                               config.get_api_base(model), config_path).levels
+                allowed = _runtime_reasoning(config, config_path).levels
                 if not isinstance(reasoning_effort, str) or reasoning_effort not in (*EFFORT_LEVELS, *allowed):
                     raise ValueError(f"Unknown runtime.reasoning_effort: {reasoning_effort!r}")
                 next_effort = reasoning_effort
@@ -982,6 +1027,10 @@ def apply_ui_runtime_update(
                 if provider_cfg.api_base != next_api_base:
                     provider_cfg.api_base = next_api_base
                     changed = True
+
+            if "reasoning_levels" in provider_update:
+                changed |= _update_effort_levels(provider_cfg.reasoning_levels, provider_name, provider_cfg.api_base,
+                                                 provider_update["reasoning_levels"])
 
             if "models" in provider_update:
                 models = provider_update["models"]

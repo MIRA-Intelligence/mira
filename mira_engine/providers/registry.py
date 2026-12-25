@@ -802,6 +802,7 @@ MODEL_PARAM_RULES: tuple[tuple[str, dict[str, Any]], ...] = (
     # ``temperature`` (only the default is accepted). Dropping it keeps the
     # request valid across every provider/gateway that fronts these models.
     ("*gpt-5*", {"temperature": None}),
+    ("*gpt-6*", {"temperature": None}),
     ("*o1*", {"temperature": None}),
     ("*o3*", {"temperature": None}),
     ("*o4*", {"temperature": None}),
