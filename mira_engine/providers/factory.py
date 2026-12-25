@@ -70,11 +70,13 @@ def make_provider(
     """Create the appropriate provider for the given model, named for the send log."""
     provider = _make_provider(config, model, provider_override)
     resolved_model = primary_model_candidate(model, config.agents.defaults.primary_model)
+    provider.recovery_mode = config.agents.defaults.provider_retry_mode
     provider.log_name = config.get_provider_name(resolved_model, provider_override) or ""
     provider.reasoning_api_base = config.get_api_base(resolved_model, provider_override)
     entry = config.providers.entry(provider.log_name)
     if entry:
         provider.reasoning_overrides = entry.effort_overrides(provider.log_name)
+        provider.recovery_models = tuple(entry.models)
     return provider
 
 

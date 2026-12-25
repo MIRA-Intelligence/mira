@@ -778,7 +778,7 @@ def test_deepseek_preserves_existing_reasoning_content() -> None:
 
 
 def test_resolve_timeout_returns_generous_defaults(monkeypatch) -> None:
-    """Default timeouts match LiteLLM's ballpark so reasoning-heavy providers don't 5s-out."""
+    """Limit initial response latency without limiting the duration of a live stream."""
     monkeypatch.delenv("MIRA_LLM_CONNECT_TIMEOUT_S", raising=False)
     monkeypatch.delenv("MIRA_LLM_READ_TIMEOUT_S", raising=False)
 
@@ -786,8 +786,8 @@ def test_resolve_timeout_returns_generous_defaults(monkeypatch) -> None:
 
     timeout = _resolve_timeout()
     assert timeout.connect == 30.0
-    assert timeout.read == 6000.0
-    assert timeout.write == 6000.0
+    assert timeout.read == 120.0
+    assert timeout.write == 120.0
 
 
 def test_resolve_timeout_honors_env_overrides(monkeypatch) -> None:
@@ -810,7 +810,7 @@ def test_resolve_timeout_ignores_garbage_env_values(monkeypatch) -> None:
 
     timeout = _resolve_timeout()
     assert timeout.connect == 30.0
-    assert timeout.read == 6000.0
+    assert timeout.read == 120.0
 
 
 def test_openai_compat_passes_timeout_to_async_openai(monkeypatch) -> None:

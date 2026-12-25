@@ -77,6 +77,7 @@ from mira_engine.agent.tools.web import WebFetchTool, WebSearchTool
 from mira_engine.bus.activity import Phase, live_activity, report_activity
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.bus.queue import MessageBus
+from mira_engine.bus.recovery import ModelRecovery, current_recovery
 from mira_engine.command.router import CommandContext, CommandRouter
 from mira_engine.modules.literature_search import LiteratureSearchTool
 from mira_engine.modules.tools import (
@@ -1476,6 +1477,7 @@ class BaseAgentLoop:
         tools_used: list[str] = []
         active_provider: LLMProvider | None = None
         active_route = None
+        selected_model = None
         loop_tokens_used = 0
         hook = getattr(self, "_hook", None)
         workflow = current_workflow.get()
@@ -1546,71 +1548,78 @@ class BaseAgentLoop:
                 if directive:
                     request_messages = [*request_messages, {"role": "user", "content": directive}]
             request_messages = guards.request(request_messages, step=iteration, limit=self.max_iterations)
-            await report_activity("model")
-            if not use_routed_runtime:
-                if on_stream is not None and hasattr(self.provider, "chat_stream_with_retry"):
-                    stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
-                    response = await self.provider.chat_stream_with_retry(
-                        model=self.model,
-                        messages=request_messages,
-                        tools=self.tools.get_definitions(),
-                        temperature=self.temperature,
-                        max_tokens=self.max_tokens,
-                        reasoning_effort=self.reasoning_effort,
-                        on_content_delta=_stream_delta,
-                        on_stream_reset=_stream_reset,
-                    )
-                    trailing, clean_streamed = stripper.finalize()
-                    if trailing and on_stream and not defer_stream:
-                        await on_stream(trailing)
-                    iteration_streamed = bool(clean_streamed)
-                    if response.content and clean_streamed:
-                        response.content = clean_streamed
-                    if on_stream_end and not defer_stream and not (writer and writer.instructions):
-                        await on_stream_end(resuming=False)
-                else:
-                    response = await self.provider.chat_with_retry(
-                        model=self.model,
-                        messages=request_messages,
-                        tools=self.tools.get_definitions(),
-                        temperature=self.temperature,
-                        max_tokens=self.max_tokens,
-                        reasoning_effort=self.reasoning_effort,
-                    )
-            else:
+            if use_routed_runtime and active_route is None:
                 assert model_runtime is not None
-                if active_provider is None or active_route is None:
-                    active_provider, active_route = await model_runtime.resolve(request_messages, iteration)
-                if on_stream is not None:
+                active_provider, active_route = await model_runtime.resolve(request_messages, iteration)
+            if not use_routed_runtime:
+                selected_model = selected_model or self.model
+            recovery = writer.recovery if writer else None
+            if recovery and recovery.owner is not asyncio.current_task():
+                recovery = None
+            request = dict(
+                messages=request_messages, tools=self.tools.get_definitions(),
+                temperature=self.temperature, max_tokens=self.max_tokens,
+                reasoning_effort=self.reasoning_effort,
+            )
+            # Only retry this generation. The iteration, guards, tool results and
+            # workflow state all stay in the current coroutine while paused.
+            while True:
+                await report_activity("model")
+                stream = on_stream is not None and (
+                    use_routed_runtime or hasattr(self.provider, "chat_stream_with_retry")
+                )
+                if stream:
                     stripper, _stream_delta, _stream_reset = _make_stream_callbacks()
-                    response, active_route = await model_runtime.chat_stream_with_retry(
-                        active_route,
-                        messages=request_messages,
-                        tools=self.tools.get_definitions(),
-                        temperature=self.temperature,
-                        max_tokens=self.max_tokens,
-                        reasoning_effort=self.reasoning_effort,
-                        on_content_delta=_stream_delta,
-                        on_stream_reset=_stream_reset,
-                    )
-                    trailing, clean_streamed = stripper.finalize()
-                    if trailing and on_stream and not defer_stream:
-                        await on_stream(trailing)
-                    iteration_streamed = bool(clean_streamed)
-                    if response.content and clean_streamed:
-                        response.content = clean_streamed
-                    if on_stream_end and not defer_stream and not (writer and writer.instructions):
-                        await on_stream_end(resuming=False)
-                else:
-                    response, active_route = await model_runtime.chat(
-                        active_route,
-                        messages=request_messages,
-                        tools=self.tools.get_definitions(),
-                        temperature=self.temperature,
-                        max_tokens=self.max_tokens,
-                        reasoning_effort=self.reasoning_effort,
-                    )
-            await record_token_usage(response.usage, getattr(active_route, "model", None) or self.model)
+                    request.update(on_content_delta=_stream_delta, on_stream_reset=_stream_reset)
+                token = current_recovery.set(recovery)
+                try:
+                    if use_routed_runtime:
+                        assert model_runtime is not None and active_route is not None
+                        generate = model_runtime.chat_stream_with_retry if stream else model_runtime.chat
+                        response, active_route = await generate(active_route, **request)
+                    else:
+                        generate = self.provider.chat_stream_with_retry if stream else self.provider.chat_with_retry
+                        response = await generate(model=selected_model, **request)
+                finally:
+                    current_recovery.reset(token)
+                if response.finish_reason != "error":
+                    break
+                response.tool_calls = []
+                if stream:
+                    # Never replace the error with text from the final failed attempt.
+                    _, partial = stripper.finalize()
+                    if partial:
+                        await _stream_reset()
+                if not recovery or not LLMProvider._is_transient_response(response):
+                    break
+                if use_routed_runtime:
+                    active_provider = model_runtime.provider_for_model(active_route.model)
+                provider = active_provider or self.provider
+                failed_model = active_route.model if active_route else selected_model
+                candidates = active_route.candidates if active_route else ()
+                options = list(dict.fromkeys(
+                    m for m in (*candidates, *provider.recovery_models) if m and m != failed_model
+                ))
+                choice = await recovery.wait(model=failed_model, models=options)
+                if choice:
+                    # Pin the override to this loop. Saved alternatives use the
+                    # current provider; explicit route candidates keep their own.
+                    if use_routed_runtime:
+                        if choice in candidates:
+                            active_provider = model_runtime.provider_for_model(choice)
+                        model_runtime = RoutedProviderManager(active_provider, choice)
+                        active_route = replace(active_route, model=choice, candidates=(choice,))
+                    selected_model = choice
+            if stream:
+                trailing, clean_streamed = stripper.finalize()
+                if trailing and on_stream and not defer_stream:
+                    await on_stream(trailing)
+                iteration_streamed = bool(clean_streamed)
+                if response.content and clean_streamed and response.finish_reason != "error":
+                    response.content = clean_streamed
+                if on_stream_end and not defer_stream and not (writer and writer.instructions):
+                    await on_stream_end(resuming=False)
+            await record_token_usage(response.usage, getattr(active_route, "model", None) or selected_model)
             guards.progress.usage(response.usage or {})
             if isinstance(response.usage, dict):
                 self._last_usage = {
@@ -2297,6 +2306,14 @@ class BaseAgentLoop:
                     details["_activity_tool"] = writer.tool
                 await live_frame(details)
 
+            if lifecycle and metadata.get("_supports_model_recovery"):
+                async def show_recovery(status: dict) -> None:
+                    await live_frame({"_activity_phase": "retry", "_activity_step": writer.step,
+                                      "_model_recovery": status})
+
+                writer.recovery = ModelRecovery(show_recovery)
+                self.bus.model_recoveries[msg.chat_id, turn_id] = writer.recovery
+
             set_turn_stop_reason(TURN_COMPLETED)
             stop_reason: str | None = None
             wait_token = wait_progress.set(show_wait if lifecycle else None)
@@ -2312,6 +2329,8 @@ class BaseAgentLoop:
                 emit_event("agent.dispatch.failed", level="ERROR", exception=exc)
                 raise
             finally:
+                if writer.recovery:
+                    self.bus.model_recoveries.pop((msg.chat_id, turn_id), None)
                 writer.accepting = False
                 if writer.instructions and lifecycle and stop_reason != TURN_STOPPED:
                     await self._side_reply(msg, "steer", writer, "有补充指令未执行，请重新发送。 / Unapplied instruction; please resend.")
@@ -2350,7 +2369,9 @@ class BaseAgentLoop:
             msg.session_key_override = UNIFIED_SESSION_KEY
         self._prepare_team_turn_metadata(msg)
 
-        if bool((msg.metadata or {}).get("_wants_stream")):
+        # Interactive pauses must not hold the global non-streaming lock.
+        streaming = bool((msg.metadata or {}).get("_wants_stream"))
+        if streaming or (msg.channel == "ui" and (msg.metadata or {}).get("_supports_model_recovery")):
             # A native Run stamps the attempt's speaker before the first
             # token. Copy per frame, not before resolving the attempt.
             stream_meta = msg.metadata if (msg.metadata or {}).get("workflow_run_id") else dict(msg.metadata or {})
@@ -2449,7 +2470,8 @@ class BaseAgentLoop:
             self._stream_turns_drained.clear()
             try:
                 response = await self._process_message(
-                    msg, on_stream=_on_stream, on_stream_end=_on_stream_end
+                    msg, on_stream=_on_stream if streaming else None,
+                    on_stream_end=_on_stream_end if streaming else None,
                 )
                 # Publish the final response unless its text already reached the
                 # client as deltas: the runtime may never have streamed (e.g. a

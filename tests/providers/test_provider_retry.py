@@ -42,7 +42,7 @@ async def test_chat_with_retry_retries_transient_error_then_succeeds(monkeypatch
     assert response.finish_reason == "stop"
     assert response.content == "ok"
     assert provider.calls == 2
-    assert delays == [1]
+    assert delays == [2]
 
 
 @pytest.mark.asyncio
@@ -70,6 +70,8 @@ async def test_chat_with_retry_returns_final_error_after_retries(monkeypatch) ->
         LLMResponse(content="429 rate limit a", finish_reason="error"),
         LLMResponse(content="429 rate limit b", finish_reason="error"),
         LLMResponse(content="429 rate limit c", finish_reason="error"),
+        LLMResponse(content="503 unavailable", finish_reason="error"),
+        LLMResponse(content="503 unavailable", finish_reason="error"),
         LLMResponse(content="503 final server error", finish_reason="error"),
     ])
     delays: list[int] = []
@@ -82,8 +84,8 @@ async def test_chat_with_retry_returns_final_error_after_retries(monkeypatch) ->
     response = await provider.chat_with_retry(messages=[{"role": "user", "content": "hello"}])
 
     assert response.content == "503 final server error"
-    assert provider.calls == 4
-    assert delays == [1, 2, 4]
+    assert provider.calls == 6
+    assert delays == [2, 5, 10, 20, 30]
 
 
 @pytest.mark.asyncio
@@ -348,7 +350,7 @@ async def test_chat_with_retry_retries_structured_status_code_without_keyword(mo
 
     assert response.content == "ok"
     assert provider.calls == 2
-    assert delays == [1]
+    assert delays == [2]
 
 
 @pytest.mark.asyncio
@@ -425,7 +427,7 @@ async def test_chat_with_retry_retries_structured_timeout_kind(monkeypatch) -> N
 
     assert response.content == "ok"
     assert provider.calls == 2
-    assert delays == [1]
+    assert delays == [2]
 
 
 @pytest.mark.asyncio
@@ -495,7 +497,7 @@ async def test_persistent_retry_aborts_after_ten_identical_transient_errors(monk
     assert response.finish_reason == "error"
     assert response.content == "429 rate limit"
     assert provider.calls == 10
-    assert delays == [1, 2, 4, 4, 4, 4, 4, 4, 4]
+    assert delays == [2, 5, 10, 20, 30, 30, 30, 30, 30]
 
 
 class ScriptedStreamProvider(ScriptedProvider):
