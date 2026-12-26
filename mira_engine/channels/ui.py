@@ -4757,10 +4757,12 @@ class UiChannel(BaseChannel):
             self._write_project_meta(project_dir, meta)
         return meta
 
-    def _project_info(self, ref: ProjectRef) -> dict[str, Any]:
+    @staticmethod
+    def _project_info(ref: ProjectRef) -> dict[str, Any]:
+        """Read only the saved summary. Full artifact and Git recovery belongs to /api/plan."""
         project_id = ref.project_id
         project_dir = ref.project_dir
-        meta = self._ensure_project_meta(project_dir)
+        meta = ref.metadata
         info: dict[str, Any] = {
             "id": project_id,
             "display_name": str(meta.get("display_name", project_id)),
@@ -4785,14 +4787,6 @@ class UiChannel(BaseChannel):
                 plan = json.loads(plan_file.read_text(encoding="utf-8"))
                 if not isinstance(plan, dict):
                     raise ValueError(f"Unexpected non-object JSON in {plan_file}")
-                if self._reconcile_plan_data(project_dir, plan):
-                    try:
-                        plan_file.write_text(
-                            json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8",
-                        )
-                    except OSError as exc:
-                        logger.warning("Failed to write reconciled {}: {}", plan_file, exc)
                 info["title"] = plan.get("title", "")
                 info["status"] = plan.get("status", "in_progress")
                 info["core_question"] = plan.get("core_question", "")
@@ -4807,7 +4801,9 @@ class UiChannel(BaseChannel):
     async def _handle_list_projects(self, _request: web.Request) -> web.Response:
         """List registered projects and projects discovered in the current workspace."""
         refs = self.project_registry.list_projects()
-        projects = [self._project_info(ref) for ref in refs]
+        # Discovery updates the registry. Only pass resolved references to the worker
+        # so slow plan reads cannot starve config, health checks or WebSocket frames.
+        projects = await asyncio.to_thread(lambda: [self._project_info(ref) for ref in refs])
         return web.json_response({"projects": projects})
 
     async def _organization_json_body(self, request: web.Request) -> dict[str, Any] | None:
@@ -5062,7 +5058,8 @@ class UiChannel(BaseChannel):
             },
         )
 
-        return web.json_response(self._project_info(ref), status=201)
+        created = ProjectRef(ref.project_id, ref.project_dir, meta)
+        return web.json_response(self._project_info(created), status=201)
 
     async def _handle_project_meta(self, request: web.Request) -> web.Response:
         session_id = request.match_info.get("session_id", "").strip()

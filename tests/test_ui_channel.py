@@ -1813,6 +1813,33 @@ async def test_handle_list_projects_only_returns_prj_with_meta(ui_channel: UiCha
     assert meta["contract_version"] == 1
 
 
+async def test_list_projects_reads_saved_summary_without_recovery(ui_channel: UiChannel) -> None:
+    project = ui_channel.projects_root / "PRJ-0001"
+    project.mkdir(parents=True)
+    plan = project / PLAN_FILENAME
+    original = json.dumps({
+        "title": "Legacy plan",
+        "status": "in_progress",
+        "experiments": [{"id": "Exp001"}],
+    }).encode()
+    plan.write_bytes(original)
+
+    with patch.object(ui_channel, "_reconcile_plan_data", return_value=True) as recover:
+        response = await ui_channel._handle_list_projects(MagicMock(spec=web.Request))
+        recover.assert_not_called()
+        summary, = json.loads(response.text)["projects"]
+        assert summary["has_plan"] is True
+        assert summary["title"] == "Legacy plan"
+        assert summary["status"] == "in_progress"
+        assert plan.read_bytes() == original
+
+        # The plan endpoint still owns full recovery.
+        request = MagicMock(spec=web.Request)
+        request.query = {"session_id": "PRJ-0001"}
+        assert (await ui_channel._handle_plan(request)).status == 200
+        recover.assert_called_once()
+
+
 async def test_handle_create_project_registers_custom_parent(ui_channel: UiChannel, tmp_path: Path) -> None:
     parent = tmp_path / "chosen-parent"
     req = MagicMock(spec=web.Request)
