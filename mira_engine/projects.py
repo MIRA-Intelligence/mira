@@ -17,7 +17,7 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.config.paths import get_runtime_subdir
-from mira_engine.utils.locks import locked_update_text, locked_write_text
+from mira_engine.utils.locks import backup_before_import, locked_update_text, locked_write_text
 
 PROJECT_DIR_PREFIX = "PRJ"
 # New projects live in <workspace>/projects/<id>; older ones sit directly in the workspace.
@@ -474,6 +474,42 @@ class ProjectRegistry:
         if current != meta:
             self.write_project_meta(project_dir, meta)
         return meta
+
+    @property
+    def hidden_project_ids(self) -> frozenset[str]:
+        return frozenset(self._hidden_project_ids)
+
+    def restore_missing_project(self, project_id: str, directory: Path, backup: Path) -> None:
+        """Index one verified project without normalizing other projects or editing the source."""
+        if directory.parent not in self._project_parents() or self._discover_project_id(directory) != project_id:
+            raise ValueError("Invalid recovery destination")
+        meta = self.load_project_meta(directory)
+
+        def add(previous: str) -> str:
+            data = json.loads(previous) if previous else {
+                "schema_version": 1, "default_project_parent": str(self.default_project_parent),
+                "projects": [], "hidden_projects": [],
+            }
+            if (not isinstance(data, dict) or data.get("schema_version", 1) != 1
+                    or not isinstance(data.get("projects"), list)
+                    or not isinstance(data.get("hidden_projects", []), list)):
+                raise ValueError("Unsupported project index")
+            ids = [*data.get("hidden_projects", []), *(entry["id"] for entry in data["projects"])]
+            if any(not isinstance(key, str) for key in ids):
+                raise ValueError("Unsupported project index")
+            if any(key.casefold() == project_id.casefold() for key in ids):
+                raise ValueError("Project ID already bound or hidden")
+            backup_before_import(self.workspace_path, previous, backup)
+            data["projects"].append({
+                "id": project_id, "project_dir": str(directory),
+                "display_name": meta.get("display_name") or project_id,
+                "created_at": meta.get("created_at"), "updated_at": meta.get("updated_at"),
+            })
+            return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+        locked_update_text(self.workspace_path, add, timeout=0)
+        self._project_dirs[project_id] = directory
+        self._project_display_names[project_id] = meta.get("display_name") or project_id
 
     def is_registered_project_dir(self, project_dir: Path) -> bool:
         return self.project_id_for_dir(project_dir) is not None

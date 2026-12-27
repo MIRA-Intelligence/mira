@@ -34,6 +34,8 @@ from mira_engine.agent.skill_turn import (
 )
 from mira_engine.agent.token_usage import track_token_usage
 from mira_engine.agent.tools.message import MessageTool
+from mira_engine.agent.tools.skill import skill_loaded_scope
+from mira_engine.agent.workflow_turn import WorkflowTurn
 from mira_engine.bus.events import InboundMessage, OutboundMessage
 from mira_engine.command.router import CommandContext
 from mira_engine.task_plan.guardrails import (
@@ -1619,7 +1621,16 @@ class ResearchAgentLoop(BaseAgentLoop):
             run_kwargs["on_stream_end"] = on_stream_end
         await self._emit_activity_ping(progress_cb)
         round_plan_before = self._load_task_plan(project_dir)
-        final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        # Standalone project chats bypass the quick-chat workflow binding.
+        # Limit interactive recovery to the attended request, never automatic plan rounds.
+        ui = getattr(self, "recovery_ui", None)
+        if ui and msg.channel == "ui" and run_mode != "auto" and not plan_event and not meta.get("workflow_run_id"):
+            workflow = WorkflowTurn(memory_workspace, {})
+            workflow.enable_recovery(ui, ctx.skills, turn_skills)
+            with self.tools.extra_tools(workflow.extras), skill_loaded_scope(workflow.load_recovery):
+                final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
+        else:
+            final_content, _, all_msgs = await self._run_agent_loop(initial_messages, **run_kwargs)
         total_tokens_used = self._last_loop_tokens_used
         self._accumulate_session_tokens(key, self._last_loop_tokens_used)
         round_plan_after = self._load_task_plan(project_dir)

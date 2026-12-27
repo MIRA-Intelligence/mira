@@ -1657,6 +1657,13 @@ def gateway(
         mesh_runtime=mesh_runtime,
     )
 
+    # Recovery updates the live local catalog. No credentials, self-HTTP or remote engines.
+    from mira_engine.cli.remote import LAUNCH_MODE_ENV, REMOTE_LAUNCH_MODE
+    from mira_engine.security.gateway_auth import is_loopback_host
+
+    if is_loopback_host(gateway_host) and os.environ.get(LAUNCH_MODE_ENV) != REMOTE_LAUNCH_MODE:
+        agent.recovery_ui = channels.channels.get("ui")
+
     if channels.enabled_channels:
         console.print(f"[green]✓[/green] Channels enabled: {', '.join(channels.enabled_channels)}")
     else:
