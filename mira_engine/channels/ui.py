@@ -2265,6 +2265,7 @@ class UiChannel(BaseChannel):
         data: dict[str, Any],
         *,
         plan_sig: tuple[int, int] | None = None,
+        saved_only: bool = False,
     ) -> None:
         experiments = data.get("experiments")
         if not isinstance(experiments, list):
@@ -2282,14 +2283,15 @@ class UiChannel(BaseChannel):
             if snapshot is None:
                 if _is_snapshot_candidate(item):
                     snapshot = _snapshot_from_experiment(item, source="task_plan")
-                    self._save_experiment_snapshot(project_dir, exp_id, snapshot)
+                    if not saved_only:
+                        self._save_experiment_snapshot(project_dir, exp_id, snapshot)
                 elif item.get("status") == "completed":
                     missing_items.append((exp_id, item))
                     continue
             if snapshot is not None:
                 item["snapshot"] = snapshot
 
-        if not missing_items or not (project_dir / ".git").is_dir():
+        if saved_only or not missing_items or not (project_dir / ".git").is_dir():
             return
 
         head_marker = self._read_git_head_marker(project_dir)
@@ -3270,11 +3272,9 @@ class UiChannel(BaseChannel):
             bool(metadata.get("_user", False)),
         )
 
-    def _load_audit_history_entries(self, session_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _load_audit_history_entries(session_id: str, project_dir: Path) -> list[dict[str, Any]]:
         """Best-effort fallback for older sessions missing persisted chat messages."""
-        project_dir = self._resolve_project_dir(session_id)
-        if project_dir is None:
-            return []
         audit_file = project_dir / _PROJECT_AUDIT_REL_PATH
         if not audit_file.is_file():
             return []
@@ -3319,11 +3319,19 @@ class UiChannel(BaseChannel):
         profile_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         project_dir = self._resolve_project_dir(session_id)
+        return self._read_history(
+            session_id, project_dir, self.workspace, workflow_run_id=workflow_run_id, profile_info=profile_info,
+        )
+
+    def _read_history(
+        self, session_id: str, project_dir: Path | None, workspace: Path | None, *,
+        workflow_run_id: str | None = None, profile_info: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         if project_dir is not None and project_dir.is_dir():
             manager = SessionManager(project_dir)
-        elif self.workspace is not None:
+        elif workspace is not None:
             # Quick-chat (no project): read from the workspace-level session log.
-            manager = SessionManager(self.workspace)
+            manager = SessionManager(workspace)
         else:
             return []
         session_key = (
@@ -3422,8 +3430,8 @@ class UiChannel(BaseChannel):
                 merged.append(entry)
 
         # Audit preview fallback is strictly for very old/sparse sessions.
-        if not merged:
-            for entry in self._load_audit_history_entries(session_id):
+        if not merged and project_dir is not None and not workflow_run_id:
+            for entry in self._load_audit_history_entries(session_id, project_dir):
                 exact_key = self._history_entry_key(entry)
                 soft_key = self._history_entry_soft_key(entry)
                 if exact_key in seen_exact or soft_key in seen_soft:
@@ -3823,8 +3831,11 @@ class UiChannel(BaseChannel):
             if run.project_id != session_id:
                 return web.json_response({"error": "Run belongs to another Project"}, status=409)
         response_payload: dict[str, Any] = {"session_id": session_id}
-        response_payload["entries"] = self._load_history_entries(
-            session_id, workflow_run_id=workflow_run_id, profile_info=response_payload,
+        # Resolve against the current registry before yielding. Large project logs
+        # must not block health checks or change roots during a workspace switch.
+        response_payload["entries"] = await asyncio.to_thread(
+            self._read_history, session_id, self._resolve_project_dir(session_id), self.workspace,
+            workflow_run_id=workflow_run_id, profile_info=response_payload,
         )
         if workflow_run_id:
             response_payload["workflow_run_id"] = workflow_run_id
@@ -3980,6 +3991,9 @@ class UiChannel(BaseChannel):
 
         if switching:
             self.projects_root = next_root
+            # Quick chats and their history use workspace, not the project registry.
+            # Publish both only after the runtime swap and config save have succeeded.
+            self.workspace = next_root
             self._sync_project_registry()
             self.project_registry.discover_workspace_projects()
             self._audit(
@@ -4614,12 +4628,28 @@ class UiChannel(BaseChannel):
         if not session_id:
             return web.json_response(None)
 
-        try:
-            data = await asyncio.to_thread(self._load_plan_data, session_id)
-        except ValueError as exc:
-            logger.warning(str(exc))
-            return web.json_response({"error": str(exc)}, status=500)
         project_dir = self._resolve_project_dir(session_id)
+        if request.query.get("view") == "saved":
+            # Opening and polling projects must not perform a full-disk/Git repair,
+            # nor rewrite the user's old plan. Capture the directory before awaiting.
+            if project_dir is None:
+                return web.json_response(None)
+
+            def _read_saved() -> dict[str, Any] | None:
+                from mira_engine.workflows.legacy import read_saved_plan
+
+                plan = read_saved_plan(project_dir)
+                if plan is not None:
+                    self._attach_experiment_snapshots(project_dir, plan, saved_only=True)
+                return plan
+
+            data = await asyncio.to_thread(_read_saved)
+        else:
+            try:
+                data = await asyncio.to_thread(self._load_plan_data, session_id)
+            except ValueError as exc:
+                logger.warning(str(exc))
+                return web.json_response({"error": str(exc)}, status=500)
         if project_dir is not None:
             def _load_workflow_records() -> list[dict[str, Any]]:
                 from mira_engine.workflows import JsonWorkflowRepository

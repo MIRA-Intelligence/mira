@@ -542,6 +542,7 @@ def _iter_experiment_json_candidates(
     exp_id: str,
     *,
     project_json_paths: list[tuple[Path, str]] | None = None,
+    direct_only: bool = False,
 ) -> list[Path]:
     exp_dirname = _experiment_dirname(exp_id)
     ordered: list[Path] = []
@@ -550,12 +551,22 @@ def _iter_experiment_json_candidates(
     def _add(path: Path) -> None:
         if path in seen or not path.is_file() or path.suffix.lower() != ".json":
             return
+        if direct_only:
+            try:
+                if path.stat().st_size > 2 * 1024 * 1024 or path.resolve() != path:
+                    return
+            except (OSError, RuntimeError):
+                return
         seen.add(path)
         ordered.append(path)
 
+    if direct_only and not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,99}", exp_dirname):
+        return []
     _add(project_dir / "outputs" / exp_dirname / "results.json")
     _add(project_dir / "experiments" / exp_dirname / "results.json")
     _add(project_dir / "experiments" / exp_dirname / "metrics.json")
+    if direct_only:
+        return ordered
 
     for base in (project_dir / "experiments" / exp_dirname, project_dir / "outputs" / exp_dirname):
         if not base.is_dir():
@@ -664,6 +675,7 @@ def _recover_results(
     exp_id: str,
     *,
     project_json_paths: list[tuple[Path, str]] | None = None,
+    direct_only: bool = False,
 ) -> dict[str, Any]:
     recovered: dict[str, Any] = {}
     exp_dirname = _experiment_dirname(exp_id)
@@ -673,6 +685,7 @@ def _recover_results(
         project_dir,
         exp_id,
         project_json_paths=project_json_paths,
+        direct_only=direct_only,
     ):
         payload = _load_json(json_path)
         if not _looks_like_experiment_metrics(payload):
@@ -691,6 +704,11 @@ def _recover_results(
 
         if "metrics" not in recovered and payload is not None:
             recovered["metrics"] = payload
+
+    if direct_only:
+        if inferred_artifacts:
+            recovered["artifacts"] = sorted(inferred_artifacts)
+        return recovered
 
     commit_findings, commit_artifacts = _recover_from_git_commit(project_dir, exp_id)
     if "findings" not in recovered and isinstance(commit_findings, str) and commit_findings.strip():
@@ -959,8 +977,10 @@ def lint_task_plan_data(
     return issues
 
 
-def reconcile_task_plan_data(data: dict[str, Any], project_dir: Path) -> tuple[dict[str, Any], bool]:
-    """Normalize and enrich plan data using workspace artifacts."""
+def reconcile_task_plan_data(
+    data: dict[str, Any], project_dir: Path, *, direct_only: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Normalize a plan. Automatic display/import only probes known result files."""
     normalized = json.loads(json.dumps(data, ensure_ascii=False))
 
     experiments = normalized.get("experiments")
@@ -983,7 +1003,7 @@ def reconcile_task_plan_data(data: dict[str, Any], project_dir: Path) -> tuple[d
     updated_experiments: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     max_numeric_id = 0
-    project_json_paths = _iter_project_json_paths(project_dir) if experiments else []
+    project_json_paths = _iter_project_json_paths(project_dir) if experiments and not direct_only else []
     for idx, exp in enumerate(experiments, start=1):
         item = dict(exp) if _is_mapping(exp) else {}
         if not _is_mapping(exp):
@@ -1024,6 +1044,7 @@ def reconcile_task_plan_data(data: dict[str, Any], project_dir: Path) -> tuple[d
             project_dir,
             exp_id,
             project_json_paths=project_json_paths,
+            direct_only=direct_only,
         )
         has_recoverable_evidence = recovered.get("metrics") is not None or bool(
             recovered.get("artifacts")

@@ -277,6 +277,11 @@ def test_discovery_recovers_moved_project_by_metadata_and_respects_removal(tmp_p
     assert ref.metadata["display_name"] == "原始项目"
     assert ref.metadata["knowledge_bases"] == ["papers"]
     assert registry.resolve("original").project_dir == moved.resolve()
+    with pytest.raises(FileNotFoundError):
+        registry.resolve("renamed")
+    with pytest.raises(ValueError):
+        registry.resolve("renamed", create=True)
+    assert json.loads(meta.read_text(encoding="utf-8"))["id"] == "original"
     assert not (unrelated / ".mira").exists()
     assert json.loads(index.read_text(encoding="utf-8")) == {"original": str(moved.resolve())}
     with patch.object(registry, "save", side_effect=AssertionError("unexpected reindex")):

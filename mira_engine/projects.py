@@ -300,6 +300,11 @@ class ProjectRegistry:
                     existing is not None
                     and existing.resolve(strict=False) != project_dir_resolved
                     and project_dir_resolved not in current_root_candidates
+                    and not (
+                        existing.parent not in self._project_parents()
+                        and project_dir_resolved.parent in self._project_parents()
+                        and self._discover_project_id(project_dir_resolved) == project_id
+                    )
                 ):
                     raise ValueError(
                         f"project_id {project_id!r} is already bound to {existing}"
@@ -588,11 +593,12 @@ class ProjectRegistry:
                 continue
             existing = self._project_dirs.get(project_id)
             if existing is not None and existing.is_dir():
-                # Match resolve(): a canonical folder in the selected workspace
-                # takes precedence over the same id from a previous workspace.
+                # A marker in the selected workspace identifies the project even
+                # when the user appended a title to its folder after creation.
                 parents = self._project_parents()
-                if existing.parent in parents or parent not in parents or candidate.name != project_id:
+                if existing.parent in parents or parent not in parents:
                     continue
+                self._project_display_names.pop(project_id, None)
             self._project_dirs[project_id] = candidate
             self._dirty_project_ids.add(project_id)
             changed = True
@@ -632,6 +638,10 @@ class ProjectRegistry:
             current_candidate = (parent / normalized_id).expanduser().resolve()
             if not current_candidate.is_dir():
                 continue
+            # A folder title is not an alias for its project. A stale selection
+            # must never change the ID recorded in the project's own marker.
+            if self._discover_project_id(current_candidate) not in (None, normalized_id):
+                continue
             if cached is not None and cached != current_candidate:
                 self._project_dirs.pop(normalized_id, None)
             return self.register_project_dir(
@@ -655,6 +665,8 @@ class ProjectRegistry:
                 continue
             candidate = (root / normalized_id).expanduser().resolve()
             if candidate.is_dir():
+                if self._discover_project_id(candidate) not in (None, normalized_id):
+                    continue
                 return self.register_project_dir(
                     normalized_id,
                     candidate,
@@ -663,6 +675,8 @@ class ProjectRegistry:
 
         if create:
             new_dir = (self.default_project_parent / normalized_id).expanduser().resolve()
+            if new_dir.is_dir() and self._discover_project_id(new_dir) not in (None, normalized_id):
+                raise ValueError(f"directory belongs to another project: {new_dir}")
             new_dir.mkdir(parents=True, exist_ok=True)
             return self.register_project_dir(
                 normalized_id,

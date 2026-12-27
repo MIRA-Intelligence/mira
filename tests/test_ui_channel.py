@@ -1755,7 +1755,11 @@ async def test_workspace_switch_recovers_unindexed_v050_projects(
     # The old workspace's copy must not supply the new workspace's history.
     ui_channel.project_registry.create_project(project_id="lung-ct", display_name="Previous")
     root = tmp_path / "G" / "MIRA_data"
-    expected = {"脑影像-研究": root / "projects" / "脑影像-研究", "lung-ct": root / "lung-ct"}
+    expected = {"脑影像-研究": root / "projects" / "脑影像-研究", "lung-ct": root / "lung-ct-旧研究"}
+    for directory, message in ((ui_channel.projects_root, "C drive"), (root, "G drive")):
+        SessionManager(directory).append_ui_event(
+            key="ui:chat-existing", role="user", content=message, msg_type="response", metadata={},
+        )
     for project_id, folder in expected.items():
         marker = folder / ".mira" / "project.json"
         marker.parent.mkdir(parents=True)
@@ -1776,6 +1780,9 @@ async def test_workspace_switch_recovers_unindexed_v050_projects(
     req.json = AsyncMock(return_value={"runtime": {"workspace": str(root)}})
     assert (await ui_channel._handle_config(req)).status == 200
     assert ui_channel.project_registry.project_dirs == expected
+    assert ui_channel.workspace == root
+    req.match_info = {"session_id": "chat-existing"}
+    assert [e["content"] for e in json.loads((await ui_channel._handle_history(req)).text)["entries"]] == ["G drive"]
     listing = await ui_channel._handle_list_projects(req)
     projects = json.loads(listing.text)["projects"]
     assert {p["id"]: Path(p["project_dir"]) for p in projects} == expected
@@ -1786,6 +1793,46 @@ async def test_workspace_switch_recovers_unindexed_v050_projects(
         req.match_info = {"session_id": item["id"]}
         history = await ui_channel._handle_history(req)
         assert [e["content"] for e in json.loads(history.text)["entries"]] == ["旧版记录"]
+
+
+async def test_open_saved_project_never_crawls_the_workspace_or_changes_the_plan(ui_channel, monkeypatch):
+    from mira_engine.task_plan import guardrails
+
+    project_id = "PRJ-5010"
+    project = ui_channel.projects_root / project_id
+    (project / "outputs/exp001").mkdir(parents=True)
+    (project / ".git").mkdir()
+    (project / "outputs/exp001/results.json").write_text('{"metrics":{"mae":7}}', encoding="utf-8")
+    plan = project / PLAN_FILENAME
+    original = json.dumps({
+        "title": "Legacy", "research": {"survey": "Old survey"},
+        "experiments": [
+            {"id": "exp1", "title": "first", "status": "pending"},
+            {"id": "exp2", "title": "second", "status": "completed", "results": {"metrics": {"a": float("nan")}}},
+        ],
+    }).encode("utf-8-sig")
+    plan.write_bytes(original)
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("Opening the workspace must not run a repair")
+
+    for attr in ("_iter_project_json_paths", "_recover_from_git_commit", "_collect_artifacts"):
+        monkeypatch.setattr(guardrails, attr, forbidden)
+    monkeypatch.setattr(ui_channel, "_recover_snapshots_from_git_history", forbidden)
+    request = SimpleNamespace(query={"session_id": project_id, "view": "saved"})
+    for _ in range(2):
+        response = await ui_channel._handle_plan(request)
+        assert response.status == 200
+        assert "NaN" not in response.text
+        body = json.loads(response.text)
+        assert body["research"]["survey"] == "Old survey"
+        first, second = body["experiments"]
+        assert first["id"] == "Exp001" and first["results"]["metrics"]["mae"] == 7
+        assert first["workflow_run_id"] == second["workflow_run_id"]
+        assert second["results"]["metrics"]["a"] is None
+        assert not calls and plan.read_bytes() == original
 
 
 async def test_handle_list_projects_only_returns_prj_with_meta(ui_channel: UiChannel) -> None:
