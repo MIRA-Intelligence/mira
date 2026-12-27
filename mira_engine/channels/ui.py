@@ -1549,6 +1549,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/private-memory", self._handle_private_memory)
         self._app.router.add_post("/api/private-memory/promote", self._handle_promote_private_memory)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
+        self._app.router.add_get("/api/sessions/{session_id}/command-output", self._handle_command_output)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
             self._handle_chat_context_preview,
@@ -3488,6 +3489,14 @@ class UiChannel(BaseChannel):
                 })
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Turn event delivery deferred to /turns: {}", exc)
+
+    async def _handle_command_output(self, request: web.Request) -> web.Response:
+        owner = (request.match_info["session_id"], request.query.get("workflow_run_id", ""),
+                 request.query.get("turn_id", ""))
+        streams = await self.bus.command_outputs.read(request.query.get("output_id", ""), owner)
+        if streams is None:
+            raise web.HTTPNotFound()
+        return web.json_response(streams, headers={"Cache-Control": "no-store"})
 
     async def _handle_active_turns(self, request: web.Request) -> web.Response:
         """List the session's running turns so a reconnecting client can resync."""

@@ -52,7 +52,8 @@ from mira_engine.agent.skill_turn import (
 )
 from mira_engine.agent.skills import SKILL_RESULT_MAX_CHARS, SKILL_TOOL_NAME
 from mira_engine.agent.subagent import SubagentManager, wait_progress
-from mira_engine.agent.tools.bg import BackgroundJobRegistry, BgTool
+from mira_engine.agent.tools.bg import BackgroundJob, BackgroundJobRegistry, BgTool
+from mira_engine.agent.tools.job_activity import ForegroundJob, SnapshotSender, watch_job
 from mira_engine.agent.tools.consult import ConsultRoleTool
 from mira_engine.agent.tools.cron import CronTool
 from mira_engine.agent.tools.hub import HubInstallTool, HubSearchTool
@@ -2286,6 +2287,34 @@ class BaseAgentLoop:
             async def show_wait(snapshot: dict[str, Any] | None) -> None:
                 await live_frame({"_subagent_wait": snapshot})
 
+            owner = asyncio.current_task()
+
+            def observe_job(job: BackgroundJob | ForegroundJob) -> SnapshotSender | None:
+                # Delegates inherit context variables but never own this window's activity line.
+                scope = outbound.get_turn()
+                if (
+                    asyncio.current_task() is not owner or not scope.attended
+                    or not scope.session_key or job.owner_session_id != scope.session_key
+                    or job.owner_turn_id != turn_id
+                ):
+                    return None
+
+                async def send(snapshot: dict[str, Any], output: dict[str, str] | None) -> None:
+                    # Only the details view requests text. Never put it in the activity frame.
+                    identity = (msg.chat_id, metadata.get("workflow_run_id") or "", turn_id)
+                    if output is not None and await self.bus.command_outputs.update(job.output_id, identity, output):
+                        snapshot["output_id"] = job.output_id
+                    else:
+                        self.bus.command_outputs.discard(job.output_id)
+                        snapshot.pop("events", None)
+                    await live_frame({
+                        "_activity_phase": "tool",
+                        "_activity_tool": "exec" if isinstance(job, ForegroundJob) else "bg",
+                        "_activity_step": writer.step, "_activity_job": snapshot,
+                    })
+
+                return send
+
             async def show_phase(phase: Phase, fragments: int) -> None:
                 details: dict[str, Any] = {"_activity_phase": phase, "_activity_step": writer.step}
                 if fragments:
@@ -2300,6 +2329,7 @@ class BaseAgentLoop:
             set_turn_stop_reason(TURN_COMPLETED)
             stop_reason: str | None = None
             wait_token = wait_progress.set(show_wait if lifecycle else None)
+            job_token = watch_job.set(observe_job if lifecycle else None)
             try:
                 with live_activity(show_phase if lifecycle else None):
                     await self._dispatch_with_context(msg)
@@ -2312,6 +2342,7 @@ class BaseAgentLoop:
                 emit_event("agent.dispatch.failed", level="ERROR", exception=exc)
                 raise
             finally:
+                watch_job.reset(job_token)
                 writer.accepting = False
                 if writer.instructions and lifecycle and stop_reason != TURN_STOPPED:
                     await self._side_reply(msg, "steer", writer, "有补充指令未执行，请重新发送。 / Unapplied instruction; please resend.")
