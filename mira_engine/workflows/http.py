@@ -14,6 +14,7 @@ from aiohttp import WSMsgType, web
 from loguru import logger
 
 from mira_engine.projects import ProjectRegistry
+from mira_engine.utils.helpers import safe_filename
 from mira_engine.utils.slide_decks import deck_response, is_deck_file
 
 from .journals import PROFILE_VERSION, journal_catalog
@@ -176,16 +177,27 @@ class WorkflowHttpApi:
     async def project_snapshot(self, request: web.Request) -> web.Response:
         try:
             service = self._service(request.match_info["project_id"])
-            workflow, runs = service.snapshot()
-            return web.json_response(
-                {
+
+            def read_snapshot() -> web.Response:
+                # Legacy import can wait for a file lock, read results and fsync.
+                # Never do this on the loop that also handles chat and /api/config.
+                workflow, runs = service.snapshot()
+                sessions = service.repository.meta_dir / "sessions"
+                project_id = service.repository.project_id
+                return web.json_response({
                     "workflow_contract_version": 1,
-                    "project_id": service.repository.project_id,
+                    "project_id": project_id,
+                    "has_saved_plan": (service.repository.project_dir / "task_plan.json").is_file(),
+                    "has_project_history": any(
+                        (sessions / (safe_filename(f"{prefix}_{project_id}") + ".jsonl")).is_file()
+                        for prefix in ("ui", "web")
+                    ),
                     "workflow": workflow.model_dump(mode="json"),
                     "runs": [run.model_dump(mode="json", by_alias=True) for run in runs],
                     "project_sequence": workflow.last_project_sequence,
-                }
-            )
+                })
+
+            return await asyncio.to_thread(read_snapshot)
         except Exception as exc:
             return self._error(exc)
 
@@ -404,21 +416,10 @@ class WorkflowHttpApi:
         try:
             after = int(data.get("after_project_sequence") or 0)
             service = self._service(project_id)
-            workflow, _runs = service.snapshot()
         except Exception as exc:
             status, payload = error_payload(exc)
             payload["status"] = status
             await ws.send_json({"message_type": "protocol_error", **payload})
-            return
-        if after < 0 or after > workflow.last_project_sequence:
-            await ws.send_json(
-                {
-                    "message_type": "snapshot_required",
-                    "project_id": project_id,
-                    "reason": "invalid_cursor",
-                    "watermark": workflow.last_project_sequence,
-                }
-            )
             return
         subscription_id = str(data.get("subscription_id") or uuid4())
         existing = self._subscribers[project_id].pop(subscription_id, None)
@@ -433,11 +434,33 @@ class WorkflowHttpApi:
         )
         self._subscribers[project_id][subscription_id] = subscriber
         self._socket_subscriptions[ws].add((project_id, subscription_id))
+        # Begin buffering *before* yielding. Events committed between the snapshot
+        # and replay are then deduplicated by _send_event instead of being lost.
+        try:
+            workflow = await asyncio.to_thread(service.ensure_project)
+        except Exception as exc:
+            if self._subscribers.get(project_id, {}).get(subscription_id) is subscriber:
+                self._remove_subscription(project_id, subscription_id)
+            status, payload = error_payload(exc)
+            payload["status"] = status
+            await ws.send_json({"message_type": "protocol_error", **payload})
+            return
+        if self._subscribers.get(project_id, {}).get(subscription_id) is not subscriber:
+            return
         watermark = workflow.last_project_sequence
+        if after < 0 or after > watermark:
+            self._remove_subscription(project_id, subscription_id)
+            await ws.send_json({
+                "message_type": "snapshot_required", "project_id": project_id,
+                "reason": "invalid_cursor", "watermark": watermark,
+            })
+            return
         replay_cursor = after
         while replay_cursor < watermark:
-            replay = service.list_events(after=replay_cursor, limit=500)
-            if not replay:
+            replay = await asyncio.to_thread(service.list_events, after=replay_cursor, limit=500)
+            if self._subscribers.get(project_id, {}).get(subscription_id) is not subscriber:
+                return
+            if not replay or replay[0].project_sequence != replay_cursor + 1:
                 await ws.send_json(
                     {
                         "message_type": "snapshot_required",

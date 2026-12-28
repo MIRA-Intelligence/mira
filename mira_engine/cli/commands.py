@@ -1211,8 +1211,11 @@ def _sync_workspace_templates_or_exit(workspace: Path) -> None:
     try:
         sync_workspace_templates(workspace)
     except OSError as exc:
+        from mira_engine.cli import desktop_session
         from mira_engine.config.loader import get_config_path
 
+        # The desktop only accepts structured events, never raw paths or config.
+        desktop_session.report("workspace-error", winerror=getattr(exc, "winerror", None))
         console.print("[red]Error: Mira workspace is not accessible.[/red]")
         console.print(f"Workspace: {workspace}")
         console.print(f"Config: {get_config_path()}")
@@ -1653,6 +1656,13 @@ def gateway(
         on_ui_runtime_config_updated=on_ui_runtime_config_updated,
         mesh_runtime=mesh_runtime,
     )
+
+    # Recovery updates the live local catalog. No credentials, self-HTTP or remote engines.
+    from mira_engine.cli.remote import LAUNCH_MODE_ENV, REMOTE_LAUNCH_MODE
+    from mira_engine.security.gateway_auth import is_loopback_host
+
+    if is_loopback_host(gateway_host) and os.environ.get(LAUNCH_MODE_ENV) != REMOTE_LAUNCH_MODE:
+        agent.recovery_ui = channels.channels.get("ui")
 
     if channels.enabled_channels:
         console.print(f"[green]✓[/green] Channels enabled: {', '.join(channels.enabled_channels)}")

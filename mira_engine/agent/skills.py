@@ -9,7 +9,16 @@ import time
 from pathlib import Path
 from typing import Any
 
-from mira_engine.agent.skill_plugins import BUILTIN_SKILLS_DIR, SkillPluginError, SkillPluginManager
+from mira_engine.agent.skill_plugins import (
+    BUILTIN_SKILLS_DIR,
+    ENGINE_SKILLS_DIR,
+    SkillPluginError,
+    SkillPluginManager,
+)
+
+# This name activates native catalog writes. A draft in an old workspace must
+# neither supply its instructions nor undo the built-in skill's disabled state.
+RECOVERY_SKILL_DIR = ENGINE_SKILLS_DIR / "tools" / "recover-workspace"
 
 # ── scan caches ────────────────────────────────────────────────────────
 # Building the system prompt, routing skills and resolving always-on skills
@@ -204,6 +213,9 @@ class SkillsLoader:
         by_name: dict[str, tuple[str, str]] = {}
 
         def add(name: str, path: str, source: str) -> None:
+            if (self.plugin_manager and name == RECOVERY_SKILL_DIR.name
+                    and Path(path) != RECOVERY_SKILL_DIR / "SKILL.md"):
+                return
             if name in by_name:
                 return
             by_name[name] = (path, source)
@@ -286,6 +298,9 @@ class SkillsLoader:
         return skills
 
     def _skill_path(self, name: str) -> Path | None:
+        if self.plugin_manager and name == RECOVERY_SKILL_DIR.name:
+            entry = self._index()["by_name"].get(name)
+            return Path(entry[0]) if entry else None
         # Direct workspace layout wins even when the index is a few seconds old.
         for root in self.workspace_skills_roots:
             workspace_skill = root / name / "SKILL.md"

@@ -94,3 +94,17 @@ def locked_update_text(
         updated = update(current)
         atomic_write_text(path, updated)
         return updated
+
+
+def backup_before_import(path: Path, previous: str, backup: Path) -> None:
+    """Keep the pre-import index once per batch, inside the local Engine runtime."""
+    snapshot = backup / path.name
+    absent = snapshot.with_suffix(".absent")
+    if snapshot.exists() or absent.exists():
+        return
+    backup.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not previous and not path.exists():
+        absent.touch(exist_ok=False)
+    else:
+        with snapshot.open("xb") as stream:
+            stream.write(path.read_bytes())

@@ -111,7 +111,7 @@ UNIFIED_SESSION_KEY = "unified:default"
 
 # Tools that block on a user response. A single assistant batch may invoke at
 # most one of them: the next question must be decided after seeing the answer.
-_INTERACTIVE_TOOL_NAMES = frozenset({"ask_user", "present_mcp_form"})
+_INTERACTIVE_TOOL_NAMES = frozenset({"ask_user", "present_mcp_form", "recover_workspace", "restore_workspace_item"})
 
 # Whether the last _run_agent_loop in this task ended on text the model streamed.
 # Synthesized endings (iteration limit, stop guards, errors) are never streamed,
@@ -2928,6 +2928,8 @@ class BaseAgentLoop:
         if meta.get("busy_action") == "interrupt" and session.metadata:
             session.metadata.pop("_active_harness", None)
         workflow = WorkflowTurn(harness_workspace, session.metadata or {})
+        if msg.channel == "ui" and not meta.get("workflow_run_id"):
+            workflow.enable_recovery(getattr(self, "recovery_ui", None), ctx.skills, turn_skills)
         if not workflow.active and selected_skills:
             skills = {s["name"]: s for s in ctx.skills.list_skills(filter_unavailable=False)}
             for sk_name in selected_skills:

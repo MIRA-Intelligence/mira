@@ -13,7 +13,6 @@ makes later opens a no-op.
 
 from __future__ import annotations
 
-import copy
 import json
 import math
 import mimetypes
@@ -158,12 +157,13 @@ def _read_marker(repository: JsonWorkflowRepository) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _load_legacy_plan(project_dir: Path) -> dict[str, Any] | None:
+def read_saved_plan(project_dir: Path) -> dict[str, Any] | None:
+    """Read the existing plan without repairing the source file or crawling the project."""
     path = project_dir / LEGACY_PLAN_FILENAME
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -171,10 +171,10 @@ def _load_legacy_plan(project_dir: Path) -> dict[str, Any] | None:
     try:
         # Same normalization the legacy reader applies (unique Exp### ids, metrics from
         # result files), so imported ids match what /api/plan serves for the same file.
-        normalized, _ = reconcile_task_plan_data(copy.deepcopy(data), project_dir)
-        return normalized
+        normalized, _ = reconcile_task_plan_data(data, project_dir, direct_only=True)
+        return _finite(normalized)
     except Exception:  # noqa: BLE001 - fall back to the file as written
-        return data
+        return _finite(data)
 
 
 def _reference(raw: Any, index: int) -> ResearchReference | None:
@@ -403,7 +403,7 @@ class LegacyProjectImporter:
         with repo.transaction():
             if legacy_import_done(repo):
                 return False
-            plan = _load_legacy_plan(repo.project_dir)
+            plan = read_saved_plan(repo.project_dir)
             if plan is None:
                 return False
             self._discard_partial_import()

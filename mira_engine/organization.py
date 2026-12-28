@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from mira_engine.utils.locks import locked_write_text
+from mira_engine.utils.locks import backup_before_import, locked_update_text, locked_write_text
 
 ORGANIZATION_FILENAME = "organization.json"
 ORGANIZATION_SCHEMA_VERSION = 1
@@ -278,6 +278,23 @@ class OrganizationStore:
                     existing["updated_at"] = max(existing["updated_at"], incoming_updated)
         self._save()
         return [dict(item) for item in self._data["chats"]]
+
+    def restore_missing_chat(self, chat_id: str, backup: Path) -> None:
+        """Append only, and publish in memory only after an intact index was saved."""
+        chat_id = _valid_item_id(chat_id)
+        now = _now()
+        chat = {"id": chat_id, "title": chat_id[:60], "created_at": now, "updated_at": now}
+
+        def add(previous: str) -> str:
+            data = json.loads(previous) if previous else self._empty()
+            if data != self._data or any(c["id"].casefold() == chat_id.casefold() for c in data["chats"]):
+                raise ValueError("Chat index changed or ID already exists")
+            backup_before_import(self.path, previous, backup)
+            data["chats"].append(chat)
+            return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+        locked_update_text(self.path, add, timeout=0)
+        self._data["chats"].append(chat)
 
     def update_chat(self, chat_id: str, *, title: Any = None, touch: bool = False) -> dict[str, Any]:
         chat_id = _valid_item_id(chat_id)

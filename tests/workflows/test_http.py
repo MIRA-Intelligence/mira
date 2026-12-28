@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -9,6 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from mira_engine.projects import ProjectRegistry
 from mira_engine.workflows.http import WorkflowHttpApi
+from mira_engine.workflows.legacy import LegacyProjectImporter
+from mira_engine.workflows.service import WorkflowService
 
 
 @pytest.fixture
@@ -31,6 +35,39 @@ async def workflow_client(tmp_path: Path) -> AsyncIterator[TestClient]:
     finally:
         await api.close()
         await client.close()
+
+
+@pytest.mark.parametrize("transport", ["http", "ws"])
+async def test_snapshot_import_does_not_hold_gateway_loop(workflow_client, monkeypatch, transport):
+    started = threading.Event()
+    release = threading.Event()
+    original = LegacyProjectImporter.import_if_needed
+
+    def slow_import(importer):
+        started.set()
+        assert release.wait(timeout=3)
+        return original(importer)
+
+    monkeypatch.setattr(LegacyProjectImporter, "import_if_needed", slow_import)
+    client = workflow_client
+    if transport == "ws":
+        ws = await client.ws_connect("/ws/workflow/v1")
+        await ws.send_json({"message_type": "subscribe", "project_id": "PRJ-api"})
+        job = asyncio.create_task(ws.receive_json())
+    else:
+        job = asyncio.ensure_future(client.get("/api/workflow/v1/projects/PRJ-api"))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        assert not job.done()
+        resp = await asyncio.wait_for(client.get("/api/workflow/v1/contract"), 1)
+        assert resp.status == 200
+    finally:
+        release.set()
+    if transport == "ws":
+        assert (await job)["message_type"] == "subscribed"
+        await ws.close()
+    else:
+        assert (await job).status == 200
 
 
 async def test_contract_and_direct_run_creation(workflow_client: TestClient) -> None:
@@ -83,6 +120,36 @@ async def test_journal_catalog_and_selection_round_trip(workflow_client: TestCli
         "module_data": {"delivery_format": "paper_article", "target_journal": "unknown"},
     })
     assert invalid.status == 422
+
+
+async def test_subscribe_buffers_an_event_committed_during_snapshot(workflow_client, monkeypatch):
+    ready = threading.Event()
+    release = threading.Event()
+    original = WorkflowService.ensure_project
+
+    def slow_snapshot(service):
+        snapshot = original(service)
+        ready.set()
+        assert release.wait(timeout=5)
+        return snapshot
+
+    monkeypatch.setattr(WorkflowService, "ensure_project", slow_snapshot)
+    ws = await workflow_client.ws_connect("/ws/workflow/v1")
+    await ws.send_json({"message_type": "subscribe", "project_id": "PRJ-api"})
+    try:
+        assert await asyncio.to_thread(ready.wait, 2)
+        created = await workflow_client.post(
+            "/api/workflow/v1/projects/PRJ-api/runs",
+            json={"command_id": "during-subscribe", "module_type": "initiation"},
+        )
+        assert created.status == 201
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    messages = [await ws.receive_json(timeout=2) for _ in range(2)]
+    assert [msg["message_type"] for msg in messages] == ["workflow_event", "subscribed"]
+    assert messages[0]["project_sequence"] == 1
+    await ws.close()
 
 
 async def test_websocket_replays_and_then_follows_live_events(

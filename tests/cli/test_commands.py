@@ -1142,9 +1142,12 @@ def test_gateway_reports_workspace_bootstrap_failure(monkeypatch, tmp_path: Path
         sync_templates=_fail_workspace_sync,
     )
 
+    events = []
+    monkeypatch.setattr("mira_engine.cli.desktop_session.report", lambda event, **data: events.append((event, data)))
     result = runner.invoke(app, ["gateway", "--config", str(config_file)])
 
     assert result.exit_code == 1
+    assert events == [("workspace-error", {"winerror": None})]
     stripped_output = _strip_ansi(result.stdout)
     assert "Mira workspace is not accessible" in stripped_output
     assert expected_workspace in stripped_output

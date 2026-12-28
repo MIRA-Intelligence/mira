@@ -1172,6 +1172,7 @@ class UiChannel(BaseChannel):
             bind_port if bind_port is not None else (legacy_port if isinstance(legacy_port, int) else 18790)
         )
         self.restrict_to_workspace: bool = restrict_to_workspace
+        self._runtime_update_lock = asyncio.Lock()
         self._on_runtime_config_updated = on_runtime_config_updated
         if on_runtime_config_updated is not None:
             from mira_engine.security import sandbox_settings
@@ -1343,9 +1344,6 @@ class UiChannel(BaseChannel):
             persist=persist,
             hide=hide,
         )
-
-    def _register_projects_under_root(self, root: Path) -> None:
-        self.project_registry.register_projects_under_root(root)
 
     def _resolve_project_dir(
         self,
@@ -2268,6 +2266,7 @@ class UiChannel(BaseChannel):
         data: dict[str, Any],
         *,
         plan_sig: tuple[int, int] | None = None,
+        saved_only: bool = False,
     ) -> None:
         experiments = data.get("experiments")
         if not isinstance(experiments, list):
@@ -2285,14 +2284,15 @@ class UiChannel(BaseChannel):
             if snapshot is None:
                 if _is_snapshot_candidate(item):
                     snapshot = _snapshot_from_experiment(item, source="task_plan")
-                    self._save_experiment_snapshot(project_dir, exp_id, snapshot)
+                    if not saved_only:
+                        self._save_experiment_snapshot(project_dir, exp_id, snapshot)
                 elif item.get("status") == "completed":
                     missing_items.append((exp_id, item))
                     continue
             if snapshot is not None:
                 item["snapshot"] = snapshot
 
-        if not missing_items or not (project_dir / ".git").is_dir():
+        if saved_only or not missing_items or not (project_dir / ".git").is_dir():
             return
 
         head_marker = self._read_git_head_marker(project_dir)
@@ -3291,11 +3291,9 @@ class UiChannel(BaseChannel):
             bool(metadata.get("_user", False)),
         )
 
-    def _load_audit_history_entries(self, session_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _load_audit_history_entries(session_id: str, project_dir: Path) -> list[dict[str, Any]]:
         """Best-effort fallback for older sessions missing persisted chat messages."""
-        project_dir = self._resolve_project_dir(session_id)
-        if project_dir is None:
-            return []
         audit_file = project_dir / _PROJECT_AUDIT_REL_PATH
         if not audit_file.is_file():
             return []
@@ -3340,11 +3338,19 @@ class UiChannel(BaseChannel):
         profile_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         project_dir = self._resolve_project_dir(session_id)
+        return self._read_history(
+            session_id, project_dir, self.workspace, workflow_run_id=workflow_run_id, profile_info=profile_info,
+        )
+
+    def _read_history(
+        self, session_id: str, project_dir: Path | None, workspace: Path | None, *,
+        workflow_run_id: str | None = None, profile_info: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         if project_dir is not None and project_dir.is_dir():
             manager = SessionManager(project_dir)
-        elif self.workspace is not None:
+        elif workspace is not None:
             # Quick-chat (no project): read from the workspace-level session log.
-            manager = SessionManager(self.workspace)
+            manager = SessionManager(workspace)
         else:
             return []
         session_key = (
@@ -3443,8 +3449,8 @@ class UiChannel(BaseChannel):
                 merged.append(entry)
 
         # Audit preview fallback is strictly for very old/sparse sessions.
-        if not merged:
-            for entry in self._load_audit_history_entries(session_id):
+        if not merged and project_dir is not None and not workflow_run_id:
+            for entry in self._load_audit_history_entries(session_id, project_dir):
                 exact_key = self._history_entry_key(entry)
                 soft_key = self._history_entry_soft_key(entry)
                 if exact_key in seen_exact or soft_key in seen_soft:
@@ -3857,8 +3863,11 @@ class UiChannel(BaseChannel):
             if run.project_id != session_id:
                 return web.json_response({"error": "Run belongs to another Project"}, status=409)
         response_payload: dict[str, Any] = {"session_id": session_id}
-        response_payload["entries"] = self._load_history_entries(
-            session_id, workflow_run_id=workflow_run_id, profile_info=response_payload,
+        # Resolve against the current registry before yielding. Large project logs
+        # must not block health checks or change roots during a workspace switch.
+        response_payload["entries"] = await asyncio.to_thread(
+            self._read_history, session_id, self._resolve_project_dir(session_id), self.workspace,
+            workflow_run_id=workflow_run_id, profile_info=response_payload,
         )
         if workflow_run_id:
             response_payload["workflow_run_id"] = workflow_run_id
@@ -3930,8 +3939,13 @@ class UiChannel(BaseChannel):
         Every runtime change goes through here (settings saves, switching to
         Mira AI on sign-in), so host policy and team locks always apply.
         """
+        async with self._runtime_update_lock:
+            return await self._apply_config_update_locked(body)
+
+    async def _apply_config_update_locked(self, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
         config_path = config_loader.get_config_path().expanduser().resolve()
-        runtime_config = config_loader.load_config(config_path)
+        previous_config = config_loader.load_config(config_path)
+        runtime_config = previous_config.model_copy(deep=True)
         previous_root = self.projects_root.expanduser().resolve()
 
         runtime_body = body.get("runtime")
@@ -3952,23 +3966,34 @@ class UiChannel(BaseChannel):
         except ValueError as exc:
             return {"error": str(exc)}, 400
 
-        if next_root != previous_root:
+        switching = next_root != previous_root
+        reload_runtime = self._on_runtime_config_updated
+        if switching:
+            # Run the same filesystem initialization as gateway startup. A busy
+            # agent can defer its own workspace swap until after this request.
+            from mira_engine.utils.helpers import sync_workspace_templates
+
+            try:
+                sync_workspace_templates(next_root, silent=True)
+            except OSError as exc:
+                return {
+                    "error": f"failed to initialize workspace: {exc}",
+                    "projects_root": str(previous_root),
+                    "config_path": str(config_path),
+                }, 500
             await self._close_active_clients()
-            self._register_projects_under_root(previous_root)
-            self.projects_root = next_root
-            self.project_registry.projects_root = next_root
-            self._remember_projects_root(next_root)
-            self._register_projects_under_root(next_root)
-            self._audit(
-                source="ui",
-                action="api_projects_root_updated",
-                details={"projects_root": str(next_root)},
-            )
-            logger.info("Projects root updated to {}", next_root)
+            self._sync_project_registry()
+            self.project_registry.discover_workspace_projects()
 
         persisted = False
         if changed:
+            # Never make a rejected workspace the bootstrap path on disk. Other
+            # settings retain their normal persist-then-reload ordering.
+            action = "apply runtime config"
             try:
+                if switching and reload_runtime is not None:
+                    await reload_runtime(runtime_config, next_root)
+                action = "persist workspace config"
                 save_ui_runtime_update(
                     runtime_config,
                     body,
@@ -3976,28 +4001,39 @@ class UiChannel(BaseChannel):
                     config_path=config_path,
                 )
                 persisted = True
-            except OSError as exc:
-                logger.warning(
-                    "Failed to persist runtime config {}: {}",
-                    config_path,
-                    exc,
-                )
+                if not switching and reload_runtime is not None:
+                    action = "apply runtime config"
+                    await reload_runtime(runtime_config, next_root)
+            except (Exception, asyncio.CancelledError) as exc:
+                logger.exception("Failed to {}", action)
+                error = f"failed to {action}: {exc}"
+                if switching and reload_runtime is not None:
+                    try:
+                        await reload_runtime(previous_config, previous_root)
+                    except Exception:
+                        logger.exception("Failed to restore the previous runtime")
+                        error += ". Restart MIRA Engine to restore the saved workspace."
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 return {
-                    "error": f"failed to persist workspace config: {exc}",
-                    "projects_root": str(self.projects_root),
+                    "error": error,
+                    "projects_root": str(previous_root),
                     "config_path": str(config_path),
                 }, 500
 
-            if self._on_runtime_config_updated is not None:
-                try:
-                    await self._on_runtime_config_updated(runtime_config, self.projects_root)
-                except Exception as exc:
-                    logger.exception("Failed to apply runtime config update")
-                    return {
-                        "error": f"failed to apply runtime config: {exc}",
-                        "projects_root": str(self.projects_root),
-                        "config_path": str(config_path),
-                    }, 500
+        if switching:
+            self.projects_root = next_root
+            # Quick chats and their history use workspace, not the project registry.
+            # Publish both only after the runtime swap and config save have succeeded.
+            self.workspace = next_root
+            self._sync_project_registry()
+            self.project_registry.discover_workspace_projects()
+            self._audit(
+                source="ui",
+                action="api_projects_root_updated",
+                details={"projects_root": str(next_root)},
+            )
+            logger.info("Projects root updated to {}", next_root)
 
         payload = build_ui_runtime_payload(
             runtime_config,
@@ -4624,12 +4660,28 @@ class UiChannel(BaseChannel):
         if not session_id:
             return web.json_response(None)
 
-        try:
-            data = await asyncio.to_thread(self._load_plan_data, session_id)
-        except ValueError as exc:
-            logger.warning(str(exc))
-            return web.json_response({"error": str(exc)}, status=500)
         project_dir = self._resolve_project_dir(session_id)
+        if request.query.get("view") == "saved":
+            # Opening and polling projects must not perform a full-disk/Git repair,
+            # nor rewrite the user's old plan. Capture the directory before awaiting.
+            if project_dir is None:
+                return web.json_response(None)
+
+            def _read_saved() -> dict[str, Any] | None:
+                from mira_engine.workflows.legacy import read_saved_plan
+
+                plan = read_saved_plan(project_dir)
+                if plan is not None:
+                    self._attach_experiment_snapshots(project_dir, plan, saved_only=True)
+                return plan
+
+            data = await asyncio.to_thread(_read_saved)
+        else:
+            try:
+                data = await asyncio.to_thread(self._load_plan_data, session_id)
+            except ValueError as exc:
+                logger.warning(str(exc))
+                return web.json_response({"error": str(exc)}, status=500)
         if project_dir is not None:
             def _load_workflow_records() -> list[dict[str, Any]]:
                 from mira_engine.workflows import JsonWorkflowRepository
@@ -4767,10 +4819,12 @@ class UiChannel(BaseChannel):
             self._write_project_meta(project_dir, meta)
         return meta
 
-    def _project_info(self, ref: ProjectRef) -> dict[str, Any]:
+    @staticmethod
+    def _project_info(ref: ProjectRef) -> dict[str, Any]:
+        """Read only the saved summary. Full artifact and Git recovery belongs to /api/plan."""
         project_id = ref.project_id
         project_dir = ref.project_dir
-        meta = self._ensure_project_meta(project_dir)
+        meta = ref.metadata
         info: dict[str, Any] = {
             "id": project_id,
             "display_name": str(meta.get("display_name", project_id)),
@@ -4795,14 +4849,6 @@ class UiChannel(BaseChannel):
                 plan = json.loads(plan_file.read_text(encoding="utf-8"))
                 if not isinstance(plan, dict):
                     raise ValueError(f"Unexpected non-object JSON in {plan_file}")
-                if self._reconcile_plan_data(project_dir, plan):
-                    try:
-                        plan_file.write_text(
-                            json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8",
-                        )
-                    except OSError as exc:
-                        logger.warning("Failed to write reconciled {}: {}", plan_file, exc)
                 info["title"] = plan.get("title", "")
                 info["status"] = plan.get("status", "in_progress")
                 info["core_question"] = plan.get("core_question", "")
@@ -4815,9 +4861,11 @@ class UiChannel(BaseChannel):
         return info
 
     async def _handle_list_projects(self, _request: web.Request) -> web.Response:
-        """List projects from the workspace registry plus legacy PRJ-* folders."""
+        """List registered projects and projects discovered in the current workspace."""
         refs = self.project_registry.list_projects()
-        projects = [self._project_info(ref) for ref in refs]
+        # Discovery updates the registry. Only pass resolved references to the worker
+        # so slow plan reads cannot starve config, health checks or WebSocket frames.
+        projects = await asyncio.to_thread(lambda: [self._project_info(ref) for ref in refs])
         return web.json_response({"projects": projects})
 
     async def _organization_json_body(self, request: web.Request) -> dict[str, Any] | None:
@@ -5072,7 +5120,8 @@ class UiChannel(BaseChannel):
             },
         )
 
-        return web.json_response(self._project_info(ref), status=201)
+        created = ProjectRef(ref.project_id, ref.project_dir, meta)
+        return web.json_response(self._project_info(created), status=201)
 
     async def _handle_project_meta(self, request: web.Request) -> web.Response:
         session_id = request.match_info.get("session_id", "").strip()

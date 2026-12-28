@@ -74,6 +74,12 @@ def test_mira_completer_prunes_ignored_directories(tmp_path: Path) -> None:
     assert files == ["visible.py"]
 
 
+def test_empty_plan_never_scans_the_workspace(tmp_path: Path) -> None:
+    with patch.object(guardrails, "_iter_project_json_paths") as scan:
+        guardrails.reconcile_task_plan_data({"experiments": []}, tmp_path)
+    scan.assert_not_called()
+
+
 def test_guardrails_walks_project_json_once_and_writes_once(tmp_path: Path) -> None:
     plan_path = tmp_path / "task_plan.json"
     plan_path.write_text(
