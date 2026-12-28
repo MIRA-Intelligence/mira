@@ -15,12 +15,12 @@ from oauth_cli_kit import get_token as get_codex_token
 from mira_engine.providers import subscription_quota
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.oauth_state import ensure_oauth_state_dirs_for_runtime
+from mira_engine.providers.transport import request_timeout, seconds
 from mira_engine.providers.usage import extract_usage
 from mira_engine.security import send_log
 
 DEFAULT_CODEX_URL = "https://chatgpt.com/backend-api/codex/responses"
 DEFAULT_ORIGINATOR = "mira"
-CODEX_TIMEOUT = httpx.Timeout(300.0, connect=30.0)
 
 
 class CodexAPIError(RuntimeError):
@@ -177,14 +177,14 @@ async def _request_codex_once(
     force_ipv4: bool = False,
 ) -> tuple[str, list[ToolCallRequest], str, dict[str, int]]:
     client_kwargs: dict[str, Any] = {
-        "timeout": CODEX_TIMEOUT,
+        "timeout": request_timeout(),
         "verify": verify,
         "proxy": proxy,
         "trust_env": True,
     }
     if force_ipv4:
         client_kwargs = {
-            "timeout": CODEX_TIMEOUT,
+            "timeout": request_timeout(),
             "transport": httpx.AsyncHTTPTransport(
                 verify=verify,
                 local_address="0.0.0.0",
@@ -344,7 +344,7 @@ async def _iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], 
     async for line in response.aiter_lines():
         if line == "":
             if buffer:
-                data_lines = [l[5:].strip() for l in buffer if l.startswith("data:")]
+                data_lines = [row[5:].strip() for row in buffer if row.startswith("data:")]
                 buffer = []
                 if not data_lines:
                     continue
@@ -363,10 +363,24 @@ async def _consume_sse(response: httpx.Response) -> tuple[str, list[ToolCallRequ
     content = ""
     tool_calls: list[ToolCallRequest] = []
     tool_call_buffers: dict[str, dict[str, Any]] = {}
-    finish_reason = "stop"
+    finish_reason = None
     usage: dict[str, int] = {}
 
-    async for event in _iter_sse(response):
+    events = _iter_sse(response)
+    idle = seconds("MIRA_STREAM_IDLE_TIMEOUT_S", 90)
+    while True:
+        try:
+            event = await asyncio.wait_for(anext(events), timeout=idle)
+        except StopAsyncIteration:
+            break
+        except (httpx.ReadError, httpx.ReadTimeout) as exc:
+            if tool_calls or tool_call_buffers:
+                raise _CodexStreamProtocolError("Codex disconnected during tool output") from exc
+            raise
+        except TimeoutError as exc:
+            if tool_calls or tool_call_buffers:
+                raise _CodexStreamProtocolError("Codex stalled during tool output") from exc
+            raise httpx.ReadTimeout("Codex stream stalled") from exc
         event_type = event.get("type")
         if event_type == "response.output_item.added":
             item = event.get("item") or {}
@@ -415,6 +429,10 @@ async def _consume_sse(response: httpx.Response) -> tuple[str, list[ToolCallRequ
         elif event_type in {"error", "response.failed"}:
             raise RuntimeError(_event_error_message(event) or "Codex response failed")
 
+    if finish_reason is None:
+        if tool_calls or tool_call_buffers:
+            raise _CodexStreamProtocolError("Codex disconnected during tool output")
+        raise httpx.ReadError("Codex connection closed before completion")
     return content, tool_calls, finish_reason, usage
 
 

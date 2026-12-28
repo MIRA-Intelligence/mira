@@ -2,7 +2,9 @@
 
 import asyncio
 
+from mira_engine.bus.command_output import CommandOutputs
 from mira_engine.bus.events import InboundMessage, OutboundMessage
+from mira_engine.bus.recovery import ModelRecovery
 from mira_engine.security import outbound
 
 
@@ -15,6 +17,8 @@ class MessageBus:
     """
 
     def __init__(self):
+        self.command_outputs = CommandOutputs()
+        self.model_recoveries: dict[tuple[str, str], ModelRecovery] = {}
         self.inbound: asyncio.Queue[InboundMessage] = asyncio.Queue()
         self.outbound: asyncio.Queue[OutboundMessage] = asyncio.Queue()
 

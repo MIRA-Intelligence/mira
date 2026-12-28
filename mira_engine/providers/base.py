@@ -15,6 +15,7 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.bus.activity import report_activity
+from mira_engine.bus.recovery import foreground_recovery
 from mira_engine.providers.reasoning import reasoning_options, record_effort_rejection
 from mira_engine.utils.helpers import image_placeholder_text
 
@@ -86,7 +87,7 @@ class GenerationSettings:
 class LLMProvider(ABC):
     """Abstract base class for LLM providers."""
 
-    _CHAT_RETRY_DELAYS = (1, 2, 4)
+    _CHAT_RETRY_DELAYS = (2, 5, 10, 20, 30)
     _PERSISTENT_MAX_DELAY = 60
     _PERSISTENT_IDENTICAL_ERROR_LIMIT = 10
     _RETRY_HEARTBEAT_CHUNK = 30
@@ -157,6 +158,8 @@ class LLMProvider(ABC):
     _SENTINEL = object()
     # The configured provider name, set by the factory; shown in the send log.
     log_name: str = ""
+    recovery_mode: str = "standard"
+    recovery_models: tuple[str, ...] = ()
     reasoning_api_base: str | None = None
     reasoning_overrides: dict[str, list[str]] | None = None
 
@@ -573,7 +576,8 @@ class LLMProvider(ABC):
     ) -> LLMResponse:
         attempt = 0
         delays = list(self._CHAT_RETRY_DELAYS)
-        persistent = retry_mode == "persistent"
+        recovery = foreground_recovery()
+        persistent = retry_mode == "persistent" or (recovery is not None and self.recovery_mode == "persistent")
         last_response: LLMResponse | None = None
         last_error_key: str | None = None
         identical_error_count = 0
@@ -581,7 +585,18 @@ class LLMProvider(ABC):
             attempt += 1
             if attempt > 1:
                 await report_activity("model")
-            response = await call(**kw)
+            try:
+                response = await call(**kw)
+            except (TimeoutError, ConnectionError) as exc:
+                kind = "timeout" if isinstance(exc, TimeoutError) else "connection"
+                response = LLMResponse(content=f"Model request failed ({kind})", finish_reason="error",
+                                       error_kind=kind)
+            if (recovery and response.finish_reason == "stop" and not response.has_tool_calls
+                    and not (response.content or "").strip() and response.error_should_retry is not False):
+                # A successful HTTP response with no answer must not consume
+                # the entire agent iteration budget in a tight loop.
+                response = LLMResponse(content="Model returned an empty response", finish_reason="error",
+                                       error_should_retry=True, usage=response.usage)
             if response.finish_reason != "error":
                 return response
             if kw.get("reasoning_effort") and record_effort_rejection(
@@ -637,6 +652,10 @@ class LLMProvider(ABC):
                 int(round(delay)),
                 (response.content or "")[:120].lower(),
             )
+            if recovery:
+                await recovery.wait(delay=delay, attempt=attempt, limit=None if persistent else len(delays),
+                                    model=kw.get("model") or self.get_default_model())
+                continue
             await report_activity("retry")
             await self._sleep_with_heartbeat(
                 delay,

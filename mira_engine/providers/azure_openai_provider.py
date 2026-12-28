@@ -15,6 +15,7 @@ from mira_engine.providers.openai_responses import (
     convert_tools,
     parse_response_output,
 )
+from mira_engine.providers.transport import model_events, request_timeout, transport_error
 
 _AZURE_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name"})
 _DEFAULT_ACCEPT_ENCODING = "identity"
@@ -50,6 +51,7 @@ class AzureOpenAIProvider(LLMProvider):
                 "Accept-Encoding": _DEFAULT_ACCEPT_ENCODING,
             },
             max_retries=0,
+            timeout=request_timeout(),
         )
 
     @staticmethod
@@ -146,6 +148,7 @@ class AzureOpenAIProvider(LLMProvider):
         return LLMResponse(
             content=msg,
             finish_reason="error",
+            error_kind=transport_error(e),
             error_status_code=status_code if isinstance(status_code, int) else None,
             retry_after=retry_after,
             error_retry_after_s=retry_after,
@@ -175,7 +178,7 @@ class AzureOpenAIProvider(LLMProvider):
             )
             body["stream"] = True
             self._record_send(body)
-            stream = await self._client.responses.create(**body)
+            stream = model_events(self._client.responses.create(**body))
             content, tool_calls, finish_reason, usage, reasoning_content = await consume_sdk_stream(
                 stream,
                 on_content_delta,

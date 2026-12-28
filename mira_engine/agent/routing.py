@@ -12,11 +12,12 @@ models on retryable errors (rate limits, 5xx, timeouts).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
+from mira_engine.bus.recovery import foreground_recovery
 from mira_engine.providers.base import LLMProvider, LLMResponse
 
 
@@ -89,9 +90,10 @@ class RoutedProviderManager:
         last_error: Exception | None = None
 
         for index, model in enumerate(candidates):
-            provider = self._provider_for_model(model)
+            provider = self.provider_for_model(model)
             try:
-                response = await provider.chat(
+                call = provider.chat_with_retry if foreground_recovery() else provider.chat
+                response = await call(
                     messages=messages,
                     tools=tools,
                     model=model,
@@ -112,10 +114,7 @@ class RoutedProviderManager:
                     continue
                 raise
 
-            if response.finish_reason != "error" or not self._should_retry_with_fallback(
-                response.content,
-                status_code=response.error_status_code,
-            ):
+            if response.finish_reason != "error" or not self._can_fallback(response):
                 if response.finish_reason == "error":
                     self._mark_model_failed(model)
                 else:
@@ -140,15 +139,13 @@ class RoutedProviderManager:
                 )
 
         if last_response is not None:
-            return LLMResponse(
+            return replace(
+                last_response,
                 content=(
                     f"All candidate models failed for this turn. "
                     f"Last error from '{candidates[-1]}': {last_response.content or 'unknown error'}"
                 ),
-                finish_reason="error",
-                usage=last_response.usage,
-                reasoning_content=last_response.reasoning_content,
-                thinking_blocks=last_response.thinking_blocks,
+                tool_calls=[],
             ), RoutedModel(
                 route.tier,
                 candidates[-1],
@@ -188,7 +185,7 @@ class RoutedProviderManager:
                 await on_content_delta(text)
 
         for index, model in enumerate(candidates):
-            provider = self._provider_for_model(model)
+            provider = self.provider_for_model(model)
             if emitted:
                 emitted = False
                 if on_stream_reset is not None:
@@ -217,10 +214,7 @@ class RoutedProviderManager:
                     continue
                 raise
 
-            if response.finish_reason != "error" or not self._should_retry_with_fallback(
-                response.content,
-                status_code=response.error_status_code,
-            ):
+            if response.finish_reason != "error" or not self._can_fallback(response):
                 if response.finish_reason == "error":
                     self._mark_model_failed(model)
                 else:
@@ -245,15 +239,13 @@ class RoutedProviderManager:
                 )
 
         if last_response is not None:
-            return LLMResponse(
+            return replace(
+                last_response,
                 content=(
                     f"All candidate models failed for this turn. "
                     f"Last error from '{candidates[-1]}': {last_response.content or 'unknown error'}"
                 ),
-                finish_reason="error",
-                usage=last_response.usage,
-                reasoning_content=last_response.reasoning_content,
-                thinking_blocks=last_response.thinking_blocks,
+                tool_calls=[],
             ), RoutedModel(
                 route.tier,
                 candidates[-1],
@@ -266,7 +258,15 @@ class RoutedProviderManager:
             raise last_error
         raise RuntimeError("No candidate models available for chat completion")
 
-    def _provider_for_model(self, model: str) -> LLMProvider:
+    @classmethod
+    def _can_fallback(cls, response: LLMResponse) -> bool:
+        if response.error_should_retry is False:
+            return False
+        if response.error_status_code == 429 or response.error_kind in {"timeout", "connection"}:
+            return LLMProvider._is_transient_response(response)
+        return cls._should_retry_with_fallback(response.content, status_code=response.error_status_code)
+
+    def provider_for_model(self, model: str) -> LLMProvider:
         if model == self._default_model or not self._provider_factory:
             return self._default_provider
         provider = self._providers.get(model)

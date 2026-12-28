@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,9 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.agent.tools.base import Tool
+from mira_engine.agent.tools.job_activity import monitor
+from mira_engine.observability import redact
+from mira_engine.security import outbound
 from mira_engine.security.command_leases import CommandLease
 
 _IS_WINDOWS = sys.platform == "win32"
@@ -86,9 +91,9 @@ def _tail_file(path: Path, lines: int) -> str:
     Returns an empty string if the file does not exist yet (e.g. the process
     hasn't written any output).
     """
-    if not path.exists():
-        return ""
     try:
+        if path.is_symlink() or not path.is_file():
+            return ""
         with path.open("rb") as fh:
             try:
                 fh.seek(0, os.SEEK_END)
@@ -140,6 +145,8 @@ class BackgroundJob:
     egress_tokens: list[str] = field(default_factory=list)
     reaped: asyncio.Event = field(default_factory=asyncio.Event)
     command_lease: CommandLease | None = None
+    log_observations: dict[str, tuple[int, float]] = field(default_factory=dict, repr=False)
+    output_id: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
 
     def release_egress(self) -> None:
         if not self.egress_tokens:
@@ -525,15 +532,18 @@ class BgTool(Tool):
         if action not in _ACTIONS:
             return f"Error: unknown action '{action}'. Choose one of: {', '.join(_ACTIONS)}."
 
+        # UI chats and workflow runs share one registry, not one set of logs.
+        scope = outbound.get_turn()
+        session = scope.session_key if scope.channel == "ui" else None
         if action == "list":
-            return self._render_list()
+            return self._render_list(session)
 
         job_id = (kwargs.get("job_id") or "").strip()
         if not job_id:
             return f"Error: action '{action}' requires job_id."
 
         job = self.registry.get(job_id)
-        if job is None:
+        if job is None or (session and job.owner_session_id != session):
             return f"Error: no background job with id '{job_id}'. Use action='list' to see active jobs."
 
         if action == "status":
@@ -546,7 +556,8 @@ class BgTool(Tool):
         if action == "wait":
             timeout = self._coerce_int(kwargs.get("timeout"), 30, 1, _MAX_WAIT_TIMEOUT)
             tail_lines = self._coerce_int(kwargs.get("tail_lines"), _DEFAULT_TAIL_LINES, 1, _MAX_TAIL_LINES)
-            return await self._do_wait(job, timeout, tail_lines)
+            async with monitor(job, timeout):
+                return await self._do_wait(job, timeout, tail_lines)
 
         return f"Error: action '{action}' is not implemented."
 
@@ -558,8 +569,10 @@ class BgTool(Tool):
             n = default
         return max(lo, min(hi, n))
 
-    def _render_list(self) -> str:
+    def _render_list(self, session: str | None = None) -> str:
         jobs = self.registry.list()
+        if session:
+            jobs = [job for job in jobs if job.owner_session_id == session]
         if not jobs:
             return "No background jobs."
         lines = [f"Background jobs ({len(jobs)}):"]
@@ -615,25 +628,26 @@ class BgTool(Tool):
         await job.kill()
         return f"job {job.job_id} terminated (exit={job.exit_code})."
 
+    @staticmethod
+    def _wait_tail(job: BackgroundJob, lines: int) -> str:
+        # uv reports progress and failures on stderr even when stdout is empty.
+        stdout = _tail_file(job.stdout_path, lines)
+        result = f"\n--- stdout tail ---\n{stdout}" if stdout else ""
+        if stderr := _tail_file(job.stderr_path, lines):
+            # A package index URL may embed a password or a signed query.
+            text = re.sub(r"(?i)https?://\S+", "[url]", stderr)
+            result += f"\n--- stderr tail ---\n{redact(text[-4096:])}"
+        return result
+
     async def _do_wait(self, job: BackgroundJob, timeout: int, tail_lines: int) -> str:
-        if not job.running:
-            tail = _tail_file(job.stdout_path, tail_lines)
-            tail_block = f"\n--- stdout tail ---\n{tail}" if tail else ""
-            runtime = (
-                (job.exited_at - job.started_at)
-                if job.exited_at is not None
-                else max(0.0, time.time() - job.started_at)
-            )
-            code = job.exit_code if job.exit_code is not None else job.process.returncode
-            return (
-                f"job {job.job_id} already exited (code={code}, "
-                f"runtime={runtime:.1f}s).{tail_block}"
-            )
-        try:
-            await asyncio.wait_for(job.process.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            tail = _tail_file(job.stdout_path, tail_lines)
-            tail_block = f"\n--- stdout tail ---\n{tail}" if tail else ""
+        already = not job.running
+        if not already:
+            try:
+                await asyncio.wait_for(job.process.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+        tail_block = await asyncio.to_thread(self._wait_tail, job, tail_lines)
+        if job.running:
             elapsed = time.time() - job.started_at
             return (
                 f"job {job.job_id} still running after {timeout}s "
@@ -641,12 +655,8 @@ class BgTool(Tool):
                 f"bg(action='kill') to terminate.{tail_block}"
             )
         # Wait briefly for the reaper task to stamp exit metadata.
-        try:
+        with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(job.reaped.wait(), timeout=0.5)
-        except asyncio.TimeoutError:
-            pass
-        tail = _tail_file(job.stdout_path, tail_lines)
-        tail_block = f"\n--- stdout tail ---\n{tail}" if tail else ""
         runtime = (
             (job.exited_at - job.started_at)
             if job.exited_at is not None
@@ -654,7 +664,7 @@ class BgTool(Tool):
         )
         code = job.exit_code if job.exit_code is not None else job.process.returncode
         return (
-            f"job {job.job_id} exited (code={code}, "
+            f"job {job.job_id} {'already ' if already else ''}exited (code={code}, "
             f"runtime={runtime:.1f}s).{tail_block}"
         )
 

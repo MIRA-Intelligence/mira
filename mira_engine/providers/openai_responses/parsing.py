@@ -212,7 +212,7 @@ async def consume_sdk_stream(
     content = ""
     tool_calls: list[ToolCallRequest] = []
     tool_call_buffers: dict[str, dict[str, Any]] = {}
-    finish_reason = "stop"
+    finish_reason = None
     usage: dict[str, int] = {}
     reasoning_content: str | None = None
 
@@ -290,4 +290,6 @@ async def consume_sdk_stream(
             detail = getattr(event, "error", None) or getattr(event, "message", None) or event
             raise RuntimeError(f"Response failed: {str(detail)[:500]}")
 
+    if finish_reason is None:
+        raise ConnectionError("Model connection closed before response completion")
     return content, tool_calls, finish_reason, usage, reasoning_content
