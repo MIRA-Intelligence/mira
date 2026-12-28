@@ -233,7 +233,7 @@ async def test_codex_sse_retains_usage(cached):
 async def test_openai_codex_chat_never_downgrades_tls_verification(monkeypatch) -> None:
     calls: list[bool] = []
 
-    async def fake_request_codex(url, headers, body, verify=True, proxy=None):
+    async def fake_request_codex(url, headers, body, verify=True, proxy=None, limits=None):
         calls.append(verify)
         raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
 
@@ -270,7 +270,7 @@ async def test_openai_codex_chat_with_retry_does_not_retry_tls_cert_error(monkey
 
     calls = 0
 
-    async def fake_request_codex(url, headers, body, verify=True, proxy=None):
+    async def fake_request_codex(url, headers, body, verify=True, proxy=None, limits=None):
         nonlocal calls
         calls += 1
         assert verify is True

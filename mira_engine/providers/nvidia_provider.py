@@ -23,32 +23,16 @@ from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.nvidia_gateway import normalize_api_base
 from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.providers.registry import find_by_name, model_overrides_for
+from mira_engine.providers.transport import Timeouts, has_progress, model_progress, seconds
 from mira_engine.providers.usage import extract_usage
 
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name"})
-_DEFAULT_TIMEOUT_S = 120.0
-_DEFAULT_STREAM_IDLE_TIMEOUT_S = 90
-_DEFAULT_CONNECT_TIMEOUT_S = 30.0
 _DEFAULT_RATE_LIMIT_RETRIES = 2
 _DEFAULT_RATE_LIMIT_BACKOFF_S = 15.0
 
 
 def _chat_completions_url(api_base: str) -> str:
     return urllib.parse.urljoin(api_base.rstrip("/") + "/", "chat/completions")
-
-
-def _timeout_seconds() -> float:
-    try:
-        return float(os.environ.get("MIRA_NVIDIA_TIMEOUT_S", _DEFAULT_TIMEOUT_S))
-    except (TypeError, ValueError):
-        return _DEFAULT_TIMEOUT_S
-
-
-def _stream_idle_timeout_seconds() -> float:
-    try:
-        return float(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", _DEFAULT_STREAM_IDLE_TIMEOUT_S))
-    except (TypeError, ValueError):
-        return float(_DEFAULT_STREAM_IDLE_TIMEOUT_S)
 
 
 def _rate_limit_retries() -> int:
@@ -200,11 +184,17 @@ class NvidiaProvider(LLMProvider):
     def get_default_model(self) -> str:
         return self.default_model
 
+    @property
+    def timeouts(self) -> Timeouts:
+        limits = super().timeouts
+        if not self.timeout_settings or self.timeout_settings.first_response_hard is None:
+            limits.first = seconds("MIRA_NVIDIA_TIMEOUT_S", limits.first)
+        return limits
+
     def _http_client(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
-            total = _timeout_seconds()
             self._http = httpx.AsyncClient(
-                timeout=httpx.Timeout(total, connect=_DEFAULT_CONNECT_TIMEOUT_S, read=total),
+                timeout=self.timeouts.http(stream=True),
                 limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
             )
         return self._http
@@ -298,7 +288,7 @@ class NvidiaProvider(LLMProvider):
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, str], Any]:
         headers = self._request_headers()
-        timeout = _timeout_seconds()
+        timeout = self.timeouts.first
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -577,7 +567,7 @@ class NvidiaProvider(LLMProvider):
         payload["stream_options"] = {"include_usage": True}
         headers = self._request_headers()
         headers["Accept"] = "text/event-stream"
-        idle_timeout = _stream_idle_timeout_seconds()
+        idle_timeout = self.timeouts.http(stream=True).read
         chunks: list[dict[str, Any]] = []
         done = False
         try:
@@ -605,6 +595,8 @@ class NvidiaProvider(LLMProvider):
                             headers=dict(response.headers.items()),
                             body=parsed,
                         )
+                    if has_progress(parsed):
+                        await model_progress()
                     chunks.append(parsed)
                     if on_content_delta:
                         choices = parsed.get("choices") or []

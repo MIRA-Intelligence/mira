@@ -15,7 +15,7 @@ from oauth_cli_kit import get_token as get_codex_token
 from mira_engine.providers import subscription_quota
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.oauth_state import ensure_oauth_state_dirs_for_runtime
-from mira_engine.providers.transport import request_timeout, seconds
+from mira_engine.providers.transport import Timeouts, current_request, stream_events
 from mira_engine.providers.usage import extract_usage
 from mira_engine.security import send_log
 
@@ -100,7 +100,7 @@ class OpenAICodexProvider(LLMProvider):
 
             url = DEFAULT_CODEX_URL
             content, tool_calls, finish_reason, usage = await _request_codex(
-                url, headers, body, verify=True, proxy=self.proxy
+                url, headers, body, verify=True, proxy=self.proxy, limits=self.timeouts
             )
             return LLMResponse(
                 content=content,
@@ -151,9 +151,10 @@ async def _request_codex(
     body: dict[str, Any],
     verify: bool,
     proxy: str | None = None,
+    limits: Timeouts | None = None,
 ) -> tuple[str, list[ToolCallRequest], str, dict[str, int]]:
     try:
-        return await _request_codex_once(url, headers, body, verify=verify, proxy=proxy)
+        return await _request_codex_once(url, headers, body, verify=verify, proxy=proxy, limits=limits)
     except httpx.ConnectTimeout:
         if proxy:
             raise
@@ -165,6 +166,7 @@ async def _request_codex(
             verify=verify,
             proxy=None,
             force_ipv4=True,
+            limits=limits,
         )
 
 
@@ -175,16 +177,18 @@ async def _request_codex_once(
     verify: bool,
     proxy: str | None = None,
     force_ipv4: bool = False,
+    limits: Timeouts | None = None,
 ) -> tuple[str, list[ToolCallRequest], str, dict[str, int]]:
+    limits = limits or Timeouts()
     client_kwargs: dict[str, Any] = {
-        "timeout": request_timeout(),
+        "timeout": limits.http(stream=True),
         "verify": verify,
         "proxy": proxy,
         "trust_env": True,
     }
     if force_ipv4:
         client_kwargs = {
-            "timeout": request_timeout(),
+            "timeout": limits.http(stream=True),
             "transport": httpx.AsyncHTTPTransport(
                 verify=verify,
                 local_address="0.0.0.0",
@@ -200,7 +204,7 @@ async def _request_codex_once(
             subscription_quota.record(subscription_quota.CODEX, plan)
             try:
                 if response.status_code == 200:
-                    return await _consume_sse(response)
+                    return await _consume_sse(response, limits)
                 text = await response.aread()
             except httpx.RemoteProtocolError as exc:
                 # Headers arrived: this isn't a pre-response disconnect, even if
@@ -359,28 +363,27 @@ async def _iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], 
         buffer.append(line)
 
 
-async def _consume_sse(response: httpx.Response) -> tuple[str, list[ToolCallRequest], str, dict[str, int]]:
+async def _consume_sse(response: httpx.Response, limits: Timeouts | None = None) -> tuple[str, list[ToolCallRequest], str, dict[str, int]]:
     content = ""
     tool_calls: list[ToolCallRequest] = []
     tool_call_buffers: dict[str, dict[str, Any]] = {}
     finish_reason = None
     usage: dict[str, int] = {}
 
-    events = _iter_sse(response)
-    idle = seconds("MIRA_STREAM_IDLE_TIMEOUT_S", 90)
+    events = stream_events(_iter_sse(response), limits or Timeouts())
     while True:
         try:
-            event = await asyncio.wait_for(anext(events), timeout=idle)
+            event = await anext(events)
         except StopAsyncIteration:
             break
+        except asyncio.CancelledError:
+            if (tool_calls or tool_call_buffers) and (clock := current_request()):
+                clock.replay_safe = False
+            raise
         except (httpx.ReadError, httpx.ReadTimeout) as exc:
             if tool_calls or tool_call_buffers:
                 raise _CodexStreamProtocolError("Codex disconnected during tool output") from exc
             raise
-        except TimeoutError as exc:
-            if tool_calls or tool_call_buffers:
-                raise _CodexStreamProtocolError("Codex stalled during tool output") from exc
-            raise httpx.ReadTimeout("Codex stream stalled") from exc
         event_type = event.get("type")
         if event_type == "response.output_item.added":
             item = event.get("item") or {}

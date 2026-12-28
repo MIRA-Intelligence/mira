@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import secrets
 import string
@@ -15,7 +14,7 @@ from mira_engine.bus.activity import report_activity
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.providers.registry import model_overrides_for
-from mira_engine.providers.transport import request_timeout, seconds, transport_error
+from mira_engine.providers.transport import request_timeout, stream_events, transport_error
 
 _ALNUM = string.ascii_letters + string.digits
 
@@ -498,7 +497,7 @@ class AnthropicProvider(LLMProvider):
         )
         try:
             self._record_send(kwargs)
-            response = await self._client.messages.create(**kwargs)
+            response = await self._client.messages.create(**kwargs, timeout=self.timeouts.http())
             return self._parse_response(response)
         except Exception as e:
             return self._handle_error(e)
@@ -518,17 +517,11 @@ class AnthropicProvider(LLMProvider):
             messages, tools, model, max_tokens, temperature,
             reasoning_effort, tool_choice,
         )
-        idle_timeout_s = seconds("MIRA_STREAM_IDLE_TIMEOUT_S", 90)
+        limits = self.timeouts
         try:
             self._record_send(kwargs)
-            async with self._client.messages.stream(**kwargs) as stream:
-                # Thinking and tool events are progress even when no text is visible.
-                events = stream.__aiter__()
-                while True:
-                    try:
-                        event = await asyncio.wait_for(anext(events), timeout=idle_timeout_s)
-                    except StopAsyncIteration:
-                        break
+            async with self._client.messages.stream(**kwargs, timeout=limits.http(stream=True)) as stream:
+                async for event in stream_events(stream, limits):
                     if event.type == "text" and on_content_delta:
                         await on_content_delta(event.text)
                     elif event.type == "content_block_delta" and getattr(event.delta, "type", "") in {
@@ -539,15 +532,6 @@ class AnthropicProvider(LLMProvider):
                 if not response.stop_reason:
                     raise ConnectionError("Model connection closed before stop_reason")
             return self._parse_response(response)
-        except asyncio.TimeoutError:
-            return LLMResponse(
-                content=(
-                    f"Error calling LLM: stream stalled for more than "
-                    f"{idle_timeout_s} seconds"
-                ),
-                finish_reason="error",
-                error_kind="timeout",
-            )
         except Exception as e:
             return self._handle_error(e)
 

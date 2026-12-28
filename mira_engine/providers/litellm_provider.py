@@ -18,7 +18,7 @@ from mira_engine.bus.activity import report_activity
 from mira_engine.providers.anthropic_provider import AnthropicProvider
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.registry import find_by_model, find_gateway, model_overrides_for
-from mira_engine.providers.transport import model_events, request_timeout, transport_error
+from mira_engine.providers.transport import model_events, transport_error
 from mira_engine.providers.usage import extract_usage
 
 # Standard chat-completion message keys.
@@ -81,6 +81,7 @@ class LiteLLMProvider(LLMProvider):
         )
 
         provider.reasoning_overrides = self.reasoning_overrides
+        provider.timeout_settings = self.timeout_settings
         return provider
 
     def _setup_env(self, api_key: str, api_base: str | None, model: str) -> None:
@@ -385,8 +386,9 @@ class LiteLLMProvider(LLMProvider):
         )
         try:
             self._record_send(kwargs)
-            async with asyncio.timeout(request_timeout().read):
-                response = await acompletion(**kwargs)
+            limits = self.timeouts
+            async with asyncio.timeout(limits.first):
+                response = await acompletion(**kwargs, timeout=limits.http())
             return self._parse_response(response)
         except Exception as e:
             return self._error_response(e)
@@ -422,7 +424,8 @@ class LiteLLMProvider(LLMProvider):
         chunks: list[Any] = []
         try:
             self._record_send(kwargs)
-            async for chunk in model_events(acompletion(**kwargs)):
+            limits = self.timeouts
+            async for chunk in model_events(acompletion(**kwargs, timeout=limits.http(stream=True)), limits):
                 chunks.append(chunk)
                 if on_content_delta and getattr(chunk, "choices", None):
                     delta = getattr(chunk.choices[0], "delta", None)
