@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mira_engine.bus.events import InboundMessage
+from mira_engine.bus.recovery import ModelRecovery
 from mira_engine.security import outbound
 
 
@@ -27,6 +28,7 @@ class Writer:
     step: int = 0
     accepting: bool = True
     instructions: list[str] = field(default_factory=list)
+    recovery: ModelRecovery | None = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
 
     def steer(self, text: str) -> None:

@@ -579,6 +579,7 @@ class NvidiaProvider(LLMProvider):
         headers["Accept"] = "text/event-stream"
         idle_timeout = _stream_idle_timeout_seconds()
         chunks: list[dict[str, Any]] = []
+        done = False
         try:
             self._record_send(payload, endpoint)
             async with self._http_client().stream("POST", endpoint, json=payload, headers=headers) as response:
@@ -593,6 +594,7 @@ class NvidiaProvider(LLMProvider):
                     return self._parse_error(status_code=response.status_code, headers=response_headers, body=body)
                 async for data in self._iter_sse_data(response, idle_timeout):
                     if data.strip() == "[DONE]":
+                        done = True
                         break
                     parsed = _try_parse_json(data)
                     if not isinstance(parsed, dict):
@@ -632,6 +634,9 @@ class NvidiaProvider(LLMProvider):
                 finish_reason="error",
                 error_kind="timeout" if "timeout" in error_name else "connection",
             )
-        if not chunks:
-            return LLMResponse(content="Error: NVIDIA API returned an empty stream.", finish_reason="error")
+        if not chunks or (not done and not any(
+            c.get("finish_reason") for chunk in chunks for c in (chunk.get("choices") or [])[:1]
+        )):
+            return LLMResponse(content="NVIDIA connection closed before completion",
+                               finish_reason="error", error_kind="connection")
         return self._parse_stream_chunks(chunks)

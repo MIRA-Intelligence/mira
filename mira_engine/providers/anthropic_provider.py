@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import secrets
 import string
@@ -16,6 +15,7 @@ from mira_engine.bus.activity import report_activity
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.reasoning import reasoning_options
 from mira_engine.providers.registry import model_overrides_for
+from mira_engine.providers.transport import request_timeout, seconds, transport_error
 
 _ALNUM = string.ascii_letters + string.digits
 
@@ -56,6 +56,7 @@ class AnthropicProvider(LLMProvider):
             client_kw["default_headers"] = extra_headers
         # Keep retries centralized in LLMProvider._run_with_retry to avoid retry amplification.
         client_kw["max_retries"] = 0
+        client_kw["timeout"] = request_timeout()
         self._client = AsyncAnthropic(**client_kw)
 
     @classmethod
@@ -94,12 +95,7 @@ class AnthropicProvider(LLMProvider):
                 elif lowered == "false":
                     should_retry = False
 
-        error_kind: str | None = None
-        error_name = e.__class__.__name__.lower()
-        if "timeout" in error_name:
-            error_kind = "timeout"
-        elif "connection" in error_name:
-            error_kind = "connection"
+        error_kind = transport_error(e)
         error_type, error_code = LLMProvider._extract_error_type_code(payload)
 
         return LLMResponse(
@@ -522,10 +518,7 @@ class AnthropicProvider(LLMProvider):
             messages, tools, model, max_tokens, temperature,
             reasoning_effort, tool_choice,
         )
-        try:
-            idle_timeout_s = float(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", "90"))
-        except ValueError:
-            idle_timeout_s = 90.0
+        idle_timeout_s = seconds("MIRA_STREAM_IDLE_TIMEOUT_S", 90)
         try:
             self._record_send(kwargs)
             async with self._client.messages.stream(**kwargs) as stream:
@@ -543,6 +536,8 @@ class AnthropicProvider(LLMProvider):
                     }:
                         await report_activity("receiving")
                 response = await stream.get_final_message()
+                if not response.stop_reason:
+                    raise ConnectionError("Model connection closed before stop_reason")
             return self._parse_response(response)
         except asyncio.TimeoutError:
             return LLMResponse(
