@@ -210,6 +210,7 @@ class MiraAIProvider(OpenAICompatProvider):
                 async with DefaultAsyncHttpxClient(trust_env=False, follow_redirects=False) as http:
                     direct = OpenAICompatProvider(api_key=info["api_key"], api_base=base, default_model=info["model"],
                                                   spec=spec, http_client=http)
+                    direct.timeout_settings = self.timeout_settings
                     yield direct, info["model"], min(max_tokens, info["max_output_tokens"])
                 return
             if state != "gateway":

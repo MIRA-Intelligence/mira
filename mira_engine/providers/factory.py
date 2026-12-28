@@ -77,6 +77,7 @@ def make_provider(
     if entry:
         provider.reasoning_overrides = entry.effort_overrides(provider.log_name)
         provider.recovery_models = tuple(entry.models)
+        provider.timeout_settings = entry.timeouts
     return provider
 
 

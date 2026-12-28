@@ -21,7 +21,10 @@ class ModelRecovery:
         """A timed backoff or a pause. Cancellation propagates to the owning turn."""
         self._answer = asyncio.get_running_loop().create_future()
         deadline = time.monotonic() + delay if delay is not None else None
-        self.snapshot = {"id": uuid4().hex, "paused": delay is None, "deadline": deadline, **details}
+        self.snapshot = {
+            "id": uuid4().hex, "paused": delay is None and not details.get("waiting"),
+            "deadline": deadline, **details,
+        }
         try:
             await self.publish(self.status())
             try:

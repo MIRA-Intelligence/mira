@@ -579,8 +579,13 @@ def test_openai_compat_preserves_message_level_reasoning_fields() -> None:
 
 @pytest.mark.asyncio
 async def test_openai_compat_stream_watchdog_returns_error_on_stall(monkeypatch) -> None:
-    monkeypatch.setenv("MIRA_STREAM_IDLE_TIMEOUT_S", "0")
-    mock_create = AsyncMock(return_value=_StalledStream())
+    monkeypatch.setenv("MIRA_STREAM_IDLE_TIMEOUT_S", "0.05")
+
+    async def stream():
+        yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hi"))])
+        await asyncio.Event().wait()
+
+    mock_create = AsyncMock(return_value=stream())
     spec = find_by_name("openai")
 
     with patch("mira_engine.providers.openai_compat_provider.AsyncOpenAI") as MockClient:
@@ -786,8 +791,8 @@ def test_resolve_timeout_returns_generous_defaults(monkeypatch) -> None:
 
     timeout = _resolve_timeout()
     assert timeout.connect == 30.0
-    assert timeout.read == 120.0
-    assert timeout.write == 120.0
+    assert timeout.read == 600.0
+    assert timeout.write == 600.0
 
 
 def test_resolve_timeout_honors_env_overrides(monkeypatch) -> None:
@@ -810,7 +815,7 @@ def test_resolve_timeout_ignores_garbage_env_values(monkeypatch) -> None:
 
     timeout = _resolve_timeout()
     assert timeout.connect == 30.0
-    assert timeout.read == 120.0
+    assert timeout.read == 600.0
 
 
 def test_openai_compat_passes_timeout_to_async_openai(monkeypatch) -> None:

@@ -2337,7 +2337,8 @@ class BaseAgentLoop:
 
             if lifecycle and metadata.get("_supports_model_recovery"):
                 async def show_recovery(status: dict) -> None:
-                    await live_frame({"_activity_phase": "retry", "_activity_step": writer.step,
+                    phase = "model" if status.get("waiting") else "retry"
+                    await live_frame({"_activity_phase": phase, "_activity_step": writer.step,
                                       "_model_recovery": status})
 
                 writer.recovery = ModelRecovery(show_recovery)

@@ -853,7 +853,7 @@ class OpenAICompatProvider(LLMProvider):
                         reasoning_effort, tool_choice,
                     )
                     self._record_send(body)
-                    return parse_response_output(await self._client.responses.create(**body))
+                    return parse_response_output(await self._client.responses.create(**body, timeout=self.timeouts.http()))
                 except Exception as responses_error:
                     if not self._should_fallback_from_responses_error(responses_error):
                         raise
@@ -863,7 +863,7 @@ class OpenAICompatProvider(LLMProvider):
                 reasoning_effort, tool_choice,
             )
             self._record_send(kwargs)
-            return self._parse(await self._client.chat.completions.create(**kwargs))
+            return self._parse(await self._client.chat.completions.create(**kwargs, timeout=self.timeouts.http()))
         except Exception as e:
             return self._handle_error(e)
 
@@ -887,8 +887,9 @@ class OpenAICompatProvider(LLMProvider):
                     )
                     body["stream"] = True
                     self._record_send(body)
+                    limits = self.timeouts
                     content, tool_calls, finish_reason, usage, reasoning_content = await consume_sdk_stream(
-                        model_events(self._client.responses.create(**body)),
+                        model_events(self._client.responses.create(**body, timeout=limits.http(stream=True)), limits),
                         on_content_delta,
                     )
                     return LLMResponse(
@@ -910,7 +911,10 @@ class OpenAICompatProvider(LLMProvider):
             kwargs["stream_options"] = {"include_usage": True}
             self._record_send(kwargs)
             chunks: list[Any] = []
-            async for chunk in model_events(self._client.chat.completions.create(**kwargs)):
+            limits = self.timeouts
+            async for chunk in model_events(
+                self._client.chat.completions.create(**kwargs, timeout=limits.http(stream=True)), limits,
+            ):
                 chunks.append(chunk)
                 if on_content_delta and chunk.choices:
                     delta = chunk.choices[0].delta

@@ -10,14 +10,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
 from mira_engine.bus.activity import report_activity
 from mira_engine.bus.recovery import foreground_recovery
 from mira_engine.providers.reasoning import reasoning_options, record_effort_rejection
+from mira_engine.providers.transport import ModelRequest, Timeouts
 from mira_engine.utils.helpers import image_placeholder_text
+
+if TYPE_CHECKING:
+    from mira_engine.config.schema import ProviderTimeouts
 
 
 @dataclass
@@ -158,10 +162,15 @@ class LLMProvider(ABC):
     _SENTINEL = object()
     # The configured provider name, set by the factory; shown in the send log.
     log_name: str = ""
+    timeout_settings: ProviderTimeouts | None = None
     recovery_mode: str = "standard"
     recovery_models: tuple[str, ...] = ()
     reasoning_api_base: str | None = None
     reasoning_overrides: dict[str, list[str]] | None = None
+
+    @property
+    def timeouts(self) -> Timeouts:
+        return Timeouts(self.timeout_settings)
 
     def effective_reasoning_effort(self, model: str | None, preference: str | None) -> str | None:
         if not preference or not self.log_name:
@@ -581,16 +590,29 @@ class LLMProvider(ABC):
         last_response: LLMResponse | None = None
         last_error_key: str | None = None
         identical_error_count = 0
+        model = kw.get("model") or self.get_default_model()
+
+        async def generate(params: dict[str, Any]) -> LLMResponse:
+            # A user can replace a slow attempt without spending an automatic retry.
+            while True:
+                request = ModelRequest(model, self.timeouts)
+                try:
+                    return await request.run(call, **params)
+                except (TimeoutError, ConnectionError) as exc:
+                    if not request.replay_safe:
+                        return LLMResponse(content="Model interrupted during tool output", finish_reason="error",
+                                           error_should_retry=False)
+                    if request.retry_now:
+                        continue
+                    kind = "timeout" if isinstance(exc, TimeoutError) else "connection"
+                    return LLMResponse(content=f"Model request failed ({kind})", finish_reason="error",
+                                       error_kind=kind)
+
         while True:
             attempt += 1
             if attempt > 1:
                 await report_activity("model")
-            try:
-                response = await call(**kw)
-            except (TimeoutError, ConnectionError) as exc:
-                kind = "timeout" if isinstance(exc, TimeoutError) else "connection"
-                response = LLMResponse(content=f"Model request failed ({kind})", finish_reason="error",
-                                       error_kind=kind)
+            response = await generate(kw)
             if (recovery and response.finish_reason == "stop" and not response.has_tool_calls
                     and not (response.content or "").strip() and response.error_should_retry is not False):
                 # A successful HTTP response with no answer must not consume
@@ -626,7 +648,7 @@ class LLMProvider(ABC):
                     )
                     retry_kw = dict(kw)
                     retry_kw["messages"] = stripped
-                    return await call(**retry_kw)
+                    return await generate(retry_kw)
                 return response
 
             if persistent and identical_error_count >= self._PERSISTENT_IDENTICAL_ERROR_LIMIT:
@@ -664,7 +686,7 @@ class LLMProvider(ABC):
                 on_retry_wait=on_retry_wait,
             )
 
-        return last_response if last_response is not None else await call(**kw)
+        return last_response if last_response is not None else await generate(kw)
 
     async def chat_with_retry(
         self,

@@ -491,8 +491,29 @@ class DataTermsConfig(Base):
     source: str = ""  # link to the terms
 
 
+class ProviderTimeouts(Base):
+    """Optional per-provider limits in seconds. Missing values inherit environment defaults."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    connect: float | None = Field(default=None, gt=0)
+    first_response_soft: float | None = Field(default=None, gt=0)
+    first_response_hard: float | None = Field(default=None, gt=0)
+    stream_idle_soft: float | None = Field(default=None, gt=0)
+    stream_idle_hard: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_intervals(self) -> "ProviderTimeouts":
+        for soft, hard in ((self.first_response_soft, self.first_response_hard),
+                           (self.stream_idle_soft, self.stream_idle_hard)):
+            if soft is not None and hard is not None and soft >= hard:
+                raise ValueError("Soft timeout must be shorter than hard timeout")
+        return self
+
+
 class ProviderConfig(Base):
     """LLM provider configuration."""
+
+    timeouts: ProviderTimeouts | None = Field(default=None, exclude_if=lambda value: value is None)
 
     api_key: str = ""
     api_base: str | None = None

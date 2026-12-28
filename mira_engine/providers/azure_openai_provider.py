@@ -124,7 +124,7 @@ class AzureOpenAIProvider(LLMProvider):
                 tool_choice=tool_choice,
             )
             self._record_send(body)
-            return parse_response_output(await self._client.responses.create(**body))
+            return parse_response_output(await self._client.responses.create(**body, timeout=self.timeouts.http()))
         except Exception as e:
             return self._handle_error(e)
 
@@ -178,7 +178,8 @@ class AzureOpenAIProvider(LLMProvider):
             )
             body["stream"] = True
             self._record_send(body)
-            stream = model_events(self._client.responses.create(**body))
+            limits = self.timeouts
+            stream = model_events(self._client.responses.create(**body, timeout=limits.http(stream=True)), limits)
             content, tool_calls, finish_reason, usage, reasoning_content = await consume_sdk_stream(
                 stream,
                 on_content_delta,
