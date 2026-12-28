@@ -1474,6 +1474,51 @@ async def test_handle_config_updates_runtime_fields_and_provider_secrets(
     assert saved_configs[-1].providers.custom.api_base == "https://llm.example.com/v1"
 
 
+@pytest.mark.parametrize("failure", ["migration", "reload", "save"])
+async def test_workspace_switch_failure_keeps_boot_config_and_live_root(
+    ui_channel: UiChannel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    old = ui_channel.projects_root
+    target = tmp_path / "G" / "old-workspace"
+    (target / "memory").mkdir(parents=True)
+    history = target / "memory" / "history.jsonl"
+    history.write_bytes(b'{"cursor":1,"content":"old"}\n')
+    path = ui_channel_mod.config_loader.get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = json.dumps({
+        "agents": {"defaults": {"workspace": str(old), "provider": "deepseek"}},
+        "providers": {"deepseek": {"apiKey": "test-key", "enabled": True}},
+        "extension": {"keep": True},
+    }).encode()
+    path.write_bytes(original)
+    applied = []
+
+    async def reload_runtime(config: Config, root: Path) -> None:
+        applied.append((root, config.agents.defaults.workspace))
+        if failure == "reload" and root == target:
+            raise RuntimeError("workspace rejected")
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    ui_channel._on_runtime_config_updated = reload_runtime
+    if failure == "migration":
+        monkeypatch.setattr("mira_engine.agent.memory.shutil.copyfileobj", fail)
+    elif failure == "save":
+        monkeypatch.setattr(ui_channel_mod, "save_ui_runtime_update", fail)
+
+    result, status = await ui_channel._apply_config_update({"runtime": {"workspace": str(target)}})
+    assert status == 500
+    assert result["projects_root"] == str(old)
+    assert ui_channel.projects_root == ui_channel.project_registry.projects_root == old
+    assert path.read_bytes() == original
+    if failure == "migration":
+        assert applied == []
+        assert history.is_file()
+    else:
+        assert applied == [(target, str(target)), (old, str(old))]
+
+
 async def test_handle_config_reloads_live_runtime_after_persist(
     ui_channel: UiChannel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1705,6 +1750,92 @@ async def test_assign_folder_rejects_unknown_project_and_folder(ui_channel: UiCh
     assert response.status == 404
 
 
+async def test_workspace_switch_recovers_unindexed_v050_projects(
+    ui_channel: UiChannel, tmp_path: Path,
+) -> None:
+    # The old workspace's copy must not supply the new workspace's history.
+    ui_channel.project_registry.create_project(project_id="lung-ct", display_name="Previous")
+    root = tmp_path / "G" / "MIRA_data"
+    expected = {"脑影像-研究": root / "projects" / "脑影像-研究", "lung-ct": root / "lung-ct-旧研究"}
+    for directory, message in ((ui_channel.projects_root, "C drive"), (root, "G drive")):
+        SessionManager(directory).append_ui_event(
+            key="ui:chat-existing", role="user", content=message, msg_type="response", metadata={},
+        )
+    for project_id, folder in expected.items():
+        marker = folder / ".mira" / "project.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({
+            "schema_version": 1, "id": project_id, "display_name": project_id.upper(),
+            "project_dir": str(folder), "agent_profile": "research", "run_mode": "manual",
+        }), encoding="utf-8")
+        (folder / PLAN_FILENAME).write_text(json.dumps({"title": project_id}), encoding="utf-8")
+        SessionManager(folder).append_ui_event(
+            key=f"ui:{project_id}", role="assistant", content="旧版记录", msg_type="response", metadata={},
+        )
+    # A duplicate in the older layout must not take precedence over projects/.
+    duplicate = root / "脑影像-研究" / ".mira" / "project.json"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text(json.dumps({"id": "脑影像-研究"}), encoding="utf-8")
+
+    req = MagicMock(spec=web.Request)
+    req.json = AsyncMock(return_value={"runtime": {"workspace": str(root)}})
+    assert (await ui_channel._handle_config(req)).status == 200
+    assert ui_channel.project_registry.project_dirs == expected
+    assert ui_channel.workspace == root
+    req.match_info = {"session_id": "chat-existing"}
+    assert [e["content"] for e in json.loads((await ui_channel._handle_history(req)).text)["entries"]] == ["G drive"]
+    listing = await ui_channel._handle_list_projects(req)
+    projects = json.loads(listing.text)["projects"]
+    assert {p["id"]: Path(p["project_dir"]) for p in projects} == expected
+    for item in projects:
+        assert item["display_name"] == item["id"].upper()
+        assert item["title"] == item["id"]
+        assert item["run_mode"] == "manual"
+        req.match_info = {"session_id": item["id"]}
+        history = await ui_channel._handle_history(req)
+        assert [e["content"] for e in json.loads(history.text)["entries"]] == ["旧版记录"]
+
+
+async def test_open_saved_project_never_crawls_the_workspace_or_changes_the_plan(ui_channel, monkeypatch):
+    from mira_engine.task_plan import guardrails
+
+    project_id = "PRJ-5010"
+    project = ui_channel.projects_root / project_id
+    (project / "outputs/exp001").mkdir(parents=True)
+    (project / ".git").mkdir()
+    (project / "outputs/exp001/results.json").write_text('{"metrics":{"mae":7}}', encoding="utf-8")
+    plan = project / PLAN_FILENAME
+    original = json.dumps({
+        "title": "Legacy", "research": {"survey": "Old survey"},
+        "experiments": [
+            {"id": "exp1", "title": "first", "status": "pending"},
+            {"id": "exp2", "title": "second", "status": "completed", "results": {"metrics": {"a": float("nan")}}},
+        ],
+    }).encode("utf-8-sig")
+    plan.write_bytes(original)
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("Opening the workspace must not run a repair")
+
+    for attr in ("_iter_project_json_paths", "_recover_from_git_commit", "_collect_artifacts"):
+        monkeypatch.setattr(guardrails, attr, forbidden)
+    monkeypatch.setattr(ui_channel, "_recover_snapshots_from_git_history", forbidden)
+    request = SimpleNamespace(query={"session_id": project_id, "view": "saved"})
+    for _ in range(2):
+        response = await ui_channel._handle_plan(request)
+        assert response.status == 200
+        assert "NaN" not in response.text
+        body = json.loads(response.text)
+        assert body["research"]["survey"] == "Old survey"
+        first, second = body["experiments"]
+        assert first["id"] == "Exp001" and first["results"]["metrics"]["mae"] == 7
+        assert first["workflow_run_id"] == second["workflow_run_id"]
+        assert second["results"]["metrics"]["a"] is None
+        assert not calls and plan.read_bytes() == original
+
+
 async def test_handle_list_projects_only_returns_prj_with_meta(ui_channel: UiChannel) -> None:
     (ui_channel.projects_root / "PRJ-0001").mkdir(parents=True)
     (ui_channel.projects_root / "PRJ-0002").mkdir(parents=True)
@@ -1728,6 +1859,33 @@ async def test_handle_list_projects_only_returns_prj_with_meta(ui_channel: UiCha
     assert meta["id"] == "PRJ-0001"
     assert meta["display_name"] == "PRJ-0001"
     assert meta["contract_version"] == 1
+
+
+async def test_list_projects_reads_saved_summary_without_recovery(ui_channel: UiChannel) -> None:
+    project = ui_channel.projects_root / "PRJ-0001"
+    project.mkdir(parents=True)
+    plan = project / PLAN_FILENAME
+    original = json.dumps({
+        "title": "Legacy plan",
+        "status": "in_progress",
+        "experiments": [{"id": "Exp001"}],
+    }).encode()
+    plan.write_bytes(original)
+
+    with patch.object(ui_channel, "_reconcile_plan_data", return_value=True) as recover:
+        response = await ui_channel._handle_list_projects(MagicMock(spec=web.Request))
+        recover.assert_not_called()
+        summary, = json.loads(response.text)["projects"]
+        assert summary["has_plan"] is True
+        assert summary["title"] == "Legacy plan"
+        assert summary["status"] == "in_progress"
+        assert plan.read_bytes() == original
+
+        # The plan endpoint still owns full recovery.
+        request = MagicMock(spec=web.Request)
+        request.query = {"session_id": "PRJ-0001"}
+        assert (await ui_channel._handle_plan(request)).status == 200
+        recover.assert_called_once()
 
 
 async def test_handle_create_project_registers_custom_parent(ui_channel: UiChannel, tmp_path: Path) -> None:

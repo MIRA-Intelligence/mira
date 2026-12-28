@@ -17,7 +17,7 @@ from typing import Any
 from loguru import logger
 
 from mira_engine.config.paths import get_runtime_subdir
-from mira_engine.utils.locks import locked_update_text, locked_write_text
+from mira_engine.utils.locks import backup_before_import, locked_update_text, locked_write_text
 
 PROJECT_DIR_PREFIX = "PRJ"
 # New projects live in <workspace>/projects/<id>; older ones sit directly in the workspace.
@@ -162,8 +162,7 @@ class ProjectRegistry:
         self._known_project_roots: set[Path] = {self.projects_root, self.default_project_parent}
         self._load_workspace_file()
         self._load_legacy_project_dir_index()
-        for root in self._project_parents():
-            self.register_projects_under_root(root, persist=False)
+        self.discover_workspace_projects(persist=False)
 
     @property
     def project_dirs(self) -> dict[str, Path]:
@@ -218,6 +217,8 @@ class ProjectRegistry:
                 project_id = validate_project_id(raw_id)
             except ValueError:
                 continue
+            if project_id in self._hidden_project_ids:
+                continue
             project_dir = Path(raw_dir).expanduser().resolve()
             if not project_dir.is_dir():
                 continue
@@ -245,7 +246,7 @@ class ProjectRegistry:
                 project_id = validate_project_id(raw_id)
             except ValueError:
                 continue
-            if project_id in self._project_dirs:
+            if project_id in self._project_dirs or project_id in self._hidden_project_ids:
                 continue
             project_dir = Path(raw_path).expanduser().resolve()
             if not project_dir.is_dir():
@@ -299,6 +300,11 @@ class ProjectRegistry:
                     existing is not None
                     and existing.resolve(strict=False) != project_dir_resolved
                     and project_dir_resolved not in current_root_candidates
+                    and not (
+                        existing.parent not in self._project_parents()
+                        and project_dir_resolved.parent in self._project_parents()
+                        and self._discover_project_id(project_dir_resolved) == project_id
+                    )
                 ):
                     raise ValueError(
                         f"project_id {project_id!r} is already bound to {existing}"
@@ -313,6 +319,8 @@ class ProjectRegistry:
                 merged_hidden.update(item for item in current_hidden if isinstance(item, str))
             merged_hidden.update(self._hidden_project_ids)
             merged_hidden.difference_update(self._unhidden_project_ids)
+            for project_id in merged_hidden:
+                merged_dirs.pop(project_id, None)
 
             projects: list[dict[str, Any]] = []
             for project_id, project_dir in sorted(merged_dirs.items()):
@@ -335,7 +343,9 @@ class ProjectRegistry:
         try:
             self.workspace_path.parent.mkdir(parents=True, exist_ok=True)
             locked_update_text(self.workspace_path, merge_workspace)
-            self._project_dirs = merged_dirs
+            # UiChannel holds a reference to this mapping across workspace switches.
+            self._project_dirs.clear()
+            self._project_dirs.update(merged_dirs)
             self._hidden_project_ids = merged_hidden
         except OSError as exc:
             logger.warning("Failed to persist project workspace {}: {}", self.workspace_path, exc)
@@ -465,6 +475,42 @@ class ProjectRegistry:
             self.write_project_meta(project_dir, meta)
         return meta
 
+    @property
+    def hidden_project_ids(self) -> frozenset[str]:
+        return frozenset(self._hidden_project_ids)
+
+    def restore_missing_project(self, project_id: str, directory: Path, backup: Path) -> None:
+        """Index one verified project without normalizing other projects or editing the source."""
+        if directory.parent not in self._project_parents() or self._discover_project_id(directory) != project_id:
+            raise ValueError("Invalid recovery destination")
+        meta = self.load_project_meta(directory)
+
+        def add(previous: str) -> str:
+            data = json.loads(previous) if previous else {
+                "schema_version": 1, "default_project_parent": str(self.default_project_parent),
+                "projects": [], "hidden_projects": [],
+            }
+            if (not isinstance(data, dict) or data.get("schema_version", 1) != 1
+                    or not isinstance(data.get("projects"), list)
+                    or not isinstance(data.get("hidden_projects", []), list)):
+                raise ValueError("Unsupported project index")
+            ids = [*data.get("hidden_projects", []), *(entry["id"] for entry in data["projects"])]
+            if any(not isinstance(key, str) for key in ids):
+                raise ValueError("Unsupported project index")
+            if any(key.casefold() == project_id.casefold() for key in ids):
+                raise ValueError("Project ID already bound or hidden")
+            backup_before_import(self.workspace_path, previous, backup)
+            data["projects"].append({
+                "id": project_id, "project_dir": str(directory),
+                "display_name": meta.get("display_name") or project_id,
+                "created_at": meta.get("created_at"), "updated_at": meta.get("updated_at"),
+            })
+            return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+        locked_update_text(self.workspace_path, add, timeout=0)
+        self._project_dirs[project_id] = directory
+        self._project_display_names[project_id] = meta.get("display_name") or project_id
+
     def is_registered_project_dir(self, project_dir: Path) -> bool:
         return self.project_id_for_dir(project_dir) is not None
 
@@ -536,20 +582,60 @@ class ProjectRegistry:
             self.save()
             self.save_legacy_index()
 
+    def _discover_project_id(self, candidate: Path) -> str | None:
+        """Use the on-disk identity, never the possibly stale path stored in metadata."""
+        try:
+            meta_path = self.project_meta_path(candidate)
+            if not meta_path.exists():
+                # Only pre-metadata PRJ folders can be identified by name alone.
+                if not self.is_legacy_project_dir(candidate) or meta_path.resolve() != meta_path:
+                    return None
+                return validate_project_id(candidate.name)
+            if meta_path.resolve(strict=True) != meta_path:
+                return None
+            raw_id = self.load_project_meta(candidate).get("id")
+            return validate_project_id(raw_id) if isinstance(raw_id, str) else None
+        except (OSError, RuntimeError, ValueError):
+            # An unreadable folder, link loop or invalid id must not hide its siblings.
+            return None
+
+    def discover_workspace_projects(self, *, persist: bool = True) -> None:
+        """Scan both supported layouts, preferring projects/ over the workspace root."""
+        for root in self._project_parents():
+            self.register_projects_under_root(root, persist=False)
+        if persist and self._dirty_project_ids:
+            self.save()
+            self.save_legacy_index()
+
     def register_projects_under_root(self, root: Path, *, persist: bool = True) -> None:
-        normalized_root = self.remember_projects_root(root)
-        if not normalized_root.is_dir():
+        try:
+            # The optional projects/ subfolder must not redirect discovery elsewhere.
+            if root == self.default_project_parent and root.resolve() != root:
+                return
+            parent = self.remember_projects_root(root)
+            if not parent.is_dir():
+                return
+            candidates = sorted(parent.iterdir())
+        except (OSError, RuntimeError) as exc:
+            logger.warning("Cannot scan projects under {}: {}", root, exc)
             return
+        registered = set(self._project_dirs.values())
         changed = False
-        for candidate in normalized_root.iterdir():
-            if not self.is_legacy_project_dir(candidate):
+        for candidate in candidates:
+            if candidate in registered:
                 continue
-            project_id = candidate.name
-            if project_id in self._hidden_project_ids:
+            project_id = self._discover_project_id(candidate)
+            if project_id is None or project_id in self._hidden_project_ids:
                 continue
-            if project_id in self._project_dirs:
-                continue
-            self._project_dirs[project_id] = candidate.expanduser().resolve()
+            existing = self._project_dirs.get(project_id)
+            if existing is not None and existing.is_dir():
+                # A marker in the selected workspace identifies the project even
+                # when the user appended a title to its folder after creation.
+                parents = self._project_parents()
+                if existing.parent in parents or parent not in parents:
+                    continue
+                self._project_display_names.pop(project_id, None)
+            self._project_dirs[project_id] = candidate
             self._dirty_project_ids.add(project_id)
             changed = True
         if changed and persist:
@@ -578,12 +664,21 @@ class ProjectRegistry:
                 display_name=display_name,
             )
 
+        # A renamed project may still use its original id. Prefer its registered
+        # directory in this workspace over an unrelated folder matching that id.
+        cached = self._project_dirs.get(normalized_id)
+        if cached is not None and cached.parent in self._project_parents() and cached.is_dir():
+            return self.register_project_dir(normalized_id, cached, display_name=display_name)
+
         for parent in self._project_parents():
             current_candidate = (parent / normalized_id).expanduser().resolve()
             if not current_candidate.is_dir():
                 continue
-            existing = self._project_dirs.get(normalized_id)
-            if existing is not None and existing.resolve(strict=False) != current_candidate:
+            # A folder title is not an alias for its project. A stale selection
+            # must never change the ID recorded in the project's own marker.
+            if self._discover_project_id(current_candidate) not in (None, normalized_id):
+                continue
+            if cached is not None and cached != current_candidate:
                 self._project_dirs.pop(normalized_id, None)
             return self.register_project_dir(
                 normalized_id,
@@ -591,7 +686,6 @@ class ProjectRegistry:
                 display_name=display_name,
             )
 
-        cached = self._project_dirs.get(normalized_id)
         if cached is not None:
             if cached.is_dir():
                 return self.register_project_dir(
@@ -607,6 +701,8 @@ class ProjectRegistry:
                 continue
             candidate = (root / normalized_id).expanduser().resolve()
             if candidate.is_dir():
+                if self._discover_project_id(candidate) not in (None, normalized_id):
+                    continue
                 return self.register_project_dir(
                     normalized_id,
                     candidate,
@@ -615,6 +711,8 @@ class ProjectRegistry:
 
         if create:
             new_dir = (self.default_project_parent / normalized_id).expanduser().resolve()
+            if new_dir.is_dir() and self._discover_project_id(new_dir) not in (None, normalized_id):
+                raise ValueError(f"directory belongs to another project: {new_dir}")
             new_dir.mkdir(parents=True, exist_ok=True)
             return self.register_project_dir(
                 normalized_id,
@@ -670,8 +768,7 @@ class ProjectRegistry:
         )
 
     def list_projects(self) -> list[ProjectRef]:
-        for root in self._project_parents():
-            self.register_projects_under_root(root)
+        self.discover_workspace_projects()
         refs: list[ProjectRef] = []
         stale: list[str] = []
         for project_id, project_dir in sorted(self._project_dirs.items()):
