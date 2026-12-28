@@ -20,6 +20,7 @@ async def test_writer_activity_is_throttled_and_isolated(monkeypatch):
     async def events():
         for _ in range(3):
             yield SimpleNamespace(type="response.reasoning_text.delta", delta="private")
+        yield SimpleNamespace(type="response.completed")
 
     clock = SimpleNamespace(monotonic=lambda: 1.0)
     monkeypatch.setattr("mira_engine.bus.activity.time", clock)

@@ -1549,6 +1549,7 @@ class UiChannel(BaseChannel):
         self._app.router.add_get("/api/private-memory", self._handle_private_memory)
         self._app.router.add_post("/api/private-memory/promote", self._handle_promote_private_memory)
         self._app.router.add_get("/api/sessions/{session_id}/turns", self._handle_active_turns)
+        self._app.router.add_get("/api/sessions/{session_id}/command-output", self._handle_command_output)
         self._app.router.add_get(
             "/api/sessions/{session_id}/context-preview",
             self._handle_chat_context_preview,
@@ -2474,6 +2475,8 @@ class UiChannel(BaseChannel):
         if request.query.get("turn_events") == "1":
             self._turn_event_sockets.add(ws)
 
+        # Older clients must receive a final error instead of an invisible pause.
+        recovery_enabled = ws in self._turn_event_sockets and request.query.get("model_recovery") == "1"
         session_id: str | None = None
 
         try:
@@ -2497,6 +2500,17 @@ class UiChannel(BaseChannel):
                                "stop", "skill_fallback_response", "message", "user_input", "chat", "bind", "plan_decision", "plan_answer",
                                "set_mode", "outbound_confirm_response",
                            } else "unknown")
+
+                if msg_type == "model_recovery":
+                    if not recovery_enabled:
+                        continue
+                    # Never queue a control behind the turn it is meant to wake.
+                    chat, turn = data.get("session_id"), data.get("turn_id")
+                    if isinstance(chat, str) and isinstance(turn, str) and self._clients.get(chat) is ws:
+                        recovery = self.bus.model_recoveries.get((chat, turn))
+                        if recovery:
+                            recovery.resolve(data.get("recovery_id"), data.get("model"))
+                    continue
 
                 if msg_type == "outbound_confirm_response":
                     # Answered here, not as a turn: the turn that asked is still
@@ -2607,6 +2621,7 @@ class UiChannel(BaseChannel):
                         "selected_skill_ids": selected_skill_ids,
                         "_skill_fallback_approved": True,
                         "_wants_stream": True,
+                        **({"_supports_model_recovery": True} if recovery_enabled else {}),
                     }
                     if project_dir_path is not None:
                         metadata.update({
@@ -2879,6 +2894,8 @@ class UiChannel(BaseChannel):
                         metadata["team_group_chat"] = True
                     if wants_stream:
                         metadata["_wants_stream"] = True
+                    if recovery_enabled:
+                        metadata["_supports_model_recovery"] = True
                     if isinstance(data.get("selected_kb_ids"), list):
                         # An explicit choice (even empty) overrides the project's bases.
                         metadata["selected_kb_ids"] = clean_kb_ids(data["selected_kb_ids"])
@@ -3043,6 +3060,7 @@ class UiChannel(BaseChannel):
                         ),
                         "project_dir": project_dir,
                         "_wants_stream": True,
+                        **({"_supports_model_recovery": True} if recovery_enabled else {}),
                         "_plan_event": "answer",
                     }
                     if effective_policy:
@@ -3112,6 +3130,7 @@ class UiChannel(BaseChannel):
                         ),
                         "project_dir": project_dir,
                         "_wants_stream": True,
+                        **({"_supports_model_recovery": True} if recovery_enabled else {}),
                         "_plan_event": "decision",
                         "_plan_decision": decision,
                     }
@@ -3489,12 +3508,25 @@ class UiChannel(BaseChannel):
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Turn event delivery deferred to /turns: {}", exc)
 
+    async def _handle_command_output(self, request: web.Request) -> web.Response:
+        owner = (request.match_info["session_id"], request.query.get("workflow_run_id", ""),
+                 request.query.get("turn_id", ""))
+        streams = await self.bus.command_outputs.read(request.query.get("output_id", ""), owner)
+        if streams is None:
+            raise web.HTTPNotFound()
+        return web.json_response(streams, headers={"Cache-Control": "no-store"})
+
     async def _handle_active_turns(self, request: web.Request) -> web.Response:
         """List the session's running turns so a reconnecting client can resync."""
         session_id = request.match_info.get("session_id", "").strip()
         if not session_id:
             return web.json_response({"error": "session_id required"}, status=400)
-        turns = list(self._active_turns.get(session_id, {}).values())
+        turns = []
+        for turn_id, turn in self._active_turns.get(session_id, {}).items():
+            recovery = self.bus.model_recoveries.get((session_id, turn_id))
+            if recovery and recovery.snapshot:
+                turn = {**turn, "recovery": recovery.status()}
+            turns.append(turn)
         return web.json_response({"session_id": session_id, "active": turns})
 
     async def _handle_token_usage(self, request: web.Request) -> web.Response:

@@ -127,7 +127,7 @@ async def test_codex_retries_disconnect_before_response_then_returns_one_tool_ca
     response = await OpenAICodexProvider().chat_with_retry([{"role": "user", "content": "hi"}])
 
     assert handler.call_count == 2
-    assert delays == [1]
+    assert delays == [2]
     assert response.finish_reason == "stop"
     assert [call.id for call in response.tool_calls] == ["call_1|fc_0"]
 
@@ -139,8 +139,8 @@ async def test_codex_disconnect_exhausts_only_standard_retries(codex_http) -> No
 
     response = await OpenAICodexProvider().chat_with_retry([{"role": "user", "content": "hi"}])
 
-    assert handler.call_count == 4
-    assert delays == [1, 2, 4]
+    assert handler.call_count == 6
+    assert delays == [2, 5, 10, 20, 30]
     assert response.finish_reason == "error"
     assert response.error_kind == "connection"
     assert _NO_RESPONSE in (response.content or "")

@@ -20,6 +20,7 @@ from mira_engine.agent.tools.bg import (
     cleanup_old_job_dirs,
     spawn_background_job,
 )
+from mira_engine.agent.tools.job_activity import ForegroundJob, monitor
 from mira_engine.agent.tools.registry import ToolTimeout
 from mira_engine.agent.tools.sandbox import (
     BWRAP,
@@ -682,14 +683,24 @@ class ExecTool(Tool):
             else:
                 process = await self._spawn(spawn_command, cwd, env)
 
+            job = ForegroundJob(
+                process, spawn_command, self._runtime_session_id.get(), self._runtime_turn_id.get(),
+            )
             try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=timeout
-                )
-            except asyncio.TimeoutError:
-                await self._terminate_process_tree(process)
-                return ToolTimeout(f"Error: Command timed out after {timeout} seconds")
+                async with monitor(job, timeout) as observed:
+                    try:
+                        if observed:
+                            stdout, stderr = await asyncio.wait_for(job.communicate(self._MAX_OUTPUT), timeout=timeout)
+                        else:
+                            out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
+                            stdout = out.decode("utf-8", errors="replace") if out else ""
+                            stderr = err.decode("utf-8", errors="replace") if err else ""
+                            if not stderr.strip():
+                                stderr = ""
+                    except asyncio.TimeoutError:
+                        job.timed_out = True
+                        await self._terminate_process_tree(process)
+                        return ToolTimeout(f"Error: Command timed out after {timeout} seconds")
             except asyncio.CancelledError:
                 # Cancelling the agent task must not leave its shell or any
                 # scientific worker processes running after the UI says stop.
@@ -699,12 +710,10 @@ class ExecTool(Tool):
             output_parts = []
 
             if stdout:
-                output_parts.append(stdout.decode("utf-8", errors="replace"))
+                output_parts.append(stdout)
 
             if stderr:
-                stderr_text = stderr.decode("utf-8", errors="replace")
-                if stderr_text.strip():
-                    output_parts.append(f"STDERR:\n{stderr_text}")
+                output_parts.append(f"STDERR:\n{stderr}")
 
             output_parts.append(f"\nExit code: {process.returncode}")
 
@@ -725,7 +734,7 @@ class ExecTool(Tool):
             if len(result) > max_len:
                 head = result[: max_len // 2]
                 tail = result[-(max_len // 2) :]
-                removed = len(result) - len(head) - len(tail)
+                removed = len(result) + job.omitted - len(head) - len(tail)
                 result = (
                     f"{head}\n... ({removed} chars truncated) ...\n{tail}"
                 )

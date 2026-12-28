@@ -86,6 +86,7 @@ def _create_plugin_source(base: Path, plugin_id: str = "plugin-pack") -> Path:
 def ui_channel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UiChannel:
     config = MagicMock(spec=UiChannelConfig)
     bus = MagicMock(spec=MessageBus)
+    bus.model_recoveries = {}
     global_workspace = tmp_path / "global-workspace"
     global_workspace.mkdir(parents=True)
     runtime_root = tmp_path / "runtime"

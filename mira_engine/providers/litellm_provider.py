@@ -18,20 +18,14 @@ from mira_engine.bus.activity import report_activity
 from mira_engine.providers.anthropic_provider import AnthropicProvider
 from mira_engine.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from mira_engine.providers.registry import find_by_model, find_gateway, model_overrides_for
+from mira_engine.providers.transport import model_events, request_timeout, transport_error
 from mira_engine.providers.usage import extract_usage
 
 # Standard chat-completion message keys.
 _ALLOWED_MSG_KEYS = frozenset({"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"})
 _ANTHROPIC_EXTRA_KEYS = frozenset({"thinking_blocks"})
 _ALNUM = string.ascii_letters + string.digits
-_DEFAULT_STREAM_IDLE_TIMEOUT_S = 90
 
-
-def _stream_idle_timeout_seconds() -> float:
-    try:
-        return float(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", _DEFAULT_STREAM_IDLE_TIMEOUT_S))
-    except (TypeError, ValueError):
-        return float(_DEFAULT_STREAM_IDLE_TIMEOUT_S)
 
 def _short_tool_id() -> str:
     """Generate a 9-char alphanumeric ID compatible with all providers (incl. Mistral)."""
@@ -356,6 +350,7 @@ class LiteLLMProvider(LLMProvider):
             content=msg,
             finish_reason="error",
             error_status_code=status_code if isinstance(status_code, int) else None,
+            error_kind=transport_error(exc),
             error_retry_after_s=retry_after,
             retry_after=retry_after,
         )
@@ -390,7 +385,8 @@ class LiteLLMProvider(LLMProvider):
         )
         try:
             self._record_send(kwargs)
-            response = await acompletion(**kwargs)
+            async with asyncio.timeout(request_timeout().read):
+                response = await acompletion(**kwargs)
             return self._parse_response(response)
         except Exception as e:
             return self._error_response(e)
@@ -423,17 +419,10 @@ class LiteLLMProvider(LLMProvider):
         kwargs["stream"] = True
         if self._supports_stream_usage(kwargs["model"]):
             kwargs["stream_options"] = {"include_usage": True}
-        idle_timeout = _stream_idle_timeout_seconds()
         chunks: list[Any] = []
         try:
             self._record_send(kwargs)
-            stream = await acompletion(**kwargs)
-            stream_iter = stream.__aiter__()
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=idle_timeout)
-                except StopAsyncIteration:
-                    break
+            async for chunk in model_events(acompletion(**kwargs)):
                 chunks.append(chunk)
                 if on_content_delta and getattr(chunk, "choices", None):
                     delta = getattr(chunk.choices[0], "delta", None)
@@ -442,22 +431,18 @@ class LiteLLMProvider(LLMProvider):
                         await on_content_delta(text)
                     elif any(getattr(delta, k, None) for k in ("reasoning_content", "reasoning", "tool_calls")):
                         await report_activity("receiving")
-        except asyncio.TimeoutError:
-            return LLMResponse(
-                content=f"Error calling LLM: stream stalled for more than {int(idle_timeout)} seconds",
-                finish_reason="error",
-                error_kind="timeout",
-            )
         except Exception as e:
-            if not chunks:
+            if not chunks and not transport_error(e):
                 logger.debug("LiteLLM streaming unavailable ({}); using blocking request", e)
                 return await self.chat(
                     messages, tools=tools, tool_choice=tool_choice, model=model,
                     max_tokens=max_tokens, temperature=temperature, reasoning_effort=reasoning_effort,
                 )
             return self._error_response(e)
-        if not chunks:
-            return LLMResponse(content="Error calling LLM: empty stream", finish_reason="error")
+        if not any(getattr(choice, "finish_reason", None) for chunk in chunks
+                   for choice in (getattr(chunk, "choices", None) or [])[:1]):
+            return LLMResponse(content="Model connection closed before finish_reason",
+                               finish_reason="error", error_kind="connection")
         try:
             response = litellm.stream_chunk_builder(chunks, messages=kwargs["messages"])
             return self._parse_response(response)

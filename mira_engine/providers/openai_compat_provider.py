@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import importlib.util
 import os
@@ -34,6 +33,8 @@ from mira_engine.providers.openai_responses import (
     parse_response_output,
 )
 from mira_engine.providers.registry import model_overrides_for
+from mira_engine.providers.transport import model_events, transport_error
+from mira_engine.providers.transport import request_timeout as _resolve_timeout
 from mira_engine.providers.usage import extract_usage
 
 if TYPE_CHECKING:
@@ -53,34 +54,6 @@ _DEFAULT_OPENROUTER_HEADERS = {
     "X-OpenRouter-Categories": "cli-agent,personal-agent",
 }
 _DEFAULT_ACCEPT_ENCODING = "identity"
-
-# Generous default HTTP timeouts. The OpenAI SDK defaults to
-# Timeout(connect=5s, read=600s), which is tight for reasoning-heavy or
-# China-region providers (DeepSeek V4-Pro thinking mode, etc.) and trips
-# `APITimeoutError("Request timed out.")` on slow networks. LiteLLM's own
-# default sits at 6000s, so we match that ballpark and let users tune via env.
-_DEFAULT_CONNECT_TIMEOUT_S = 30.0
-_DEFAULT_READ_TIMEOUT_S = 6000.0
-
-
-def _resolve_timeout() -> "Any":
-    """Build an httpx.Timeout from env overrides, falling back to generous defaults."""
-    import httpx
-
-    try:
-        connect_s = float(
-            os.environ.get("MIRA_LLM_CONNECT_TIMEOUT_S", _DEFAULT_CONNECT_TIMEOUT_S)
-        )
-    except (TypeError, ValueError):
-        connect_s = _DEFAULT_CONNECT_TIMEOUT_S
-    try:
-        read_s = float(
-            os.environ.get("MIRA_LLM_READ_TIMEOUT_S", _DEFAULT_READ_TIMEOUT_S)
-        )
-    except (TypeError, ValueError):
-        read_s = _DEFAULT_READ_TIMEOUT_S
-    return httpx.Timeout(connect=connect_s, read=read_s, write=read_s, pool=connect_s)
-
 
 def _short_tool_id() -> str:
     """9-char alphanumeric ID compatible with all providers (incl. Mistral)."""
@@ -827,12 +800,7 @@ class OpenAICompatProvider(LLMProvider):
                 elif lowered == "false":
                     should_retry = False
 
-        error_kind: str | None = None
-        error_name = e.__class__.__name__.lower()
-        if "timeout" in error_name:
-            error_kind = "timeout"
-        elif "connection" in error_name:
-            error_kind = "connection"
+        error_kind = transport_error(e)
 
         return {
             "error_status_code": int(status_code) if status_code is not None else None,
@@ -910,7 +878,6 @@ class OpenAICompatProvider(LLMProvider):
         tool_choice: str | dict[str, Any] | None = None,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
-        idle_timeout_s = int(os.environ.get("MIRA_STREAM_IDLE_TIMEOUT_S", "90"))
         try:
             if self._should_use_responses_api(model, reasoning_effort):
                 try:
@@ -920,21 +887,8 @@ class OpenAICompatProvider(LLMProvider):
                     )
                     body["stream"] = True
                     self._record_send(body)
-                    stream = await self._client.responses.create(**body)
-
-                    async def _timed_stream():
-                        stream_iter = stream.__aiter__()
-                        while True:
-                            try:
-                                yield await asyncio.wait_for(
-                                    stream_iter.__anext__(),
-                                    timeout=idle_timeout_s,
-                                )
-                            except StopAsyncIteration:
-                                break
-
                     content, tool_calls, finish_reason, usage, reasoning_content = await consume_sdk_stream(
-                        _timed_stream(),
+                        model_events(self._client.responses.create(**body)),
                         on_content_delta,
                     )
                     return LLMResponse(
@@ -955,17 +909,8 @@ class OpenAICompatProvider(LLMProvider):
             kwargs["stream"] = True
             kwargs["stream_options"] = {"include_usage": True}
             self._record_send(kwargs)
-            stream = await self._client.chat.completions.create(**kwargs)
             chunks: list[Any] = []
-            stream_iter = stream.__aiter__()
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        stream_iter.__anext__(),
-                        timeout=idle_timeout_s,
-                    )
-                except StopAsyncIteration:
-                    break
+            async for chunk in model_events(self._client.chat.completions.create(**kwargs)):
                 chunks.append(chunk)
                 if on_content_delta and chunk.choices:
                     delta = chunk.choices[0].delta
@@ -974,16 +919,12 @@ class OpenAICompatProvider(LLMProvider):
                         await on_content_delta(text)
                     elif any(getattr(delta, k, None) for k in ("reasoning_content", "reasoning", "tool_calls")):
                         await report_activity("receiving")
+            # Never repair or execute a tool call from a truncated SSE response.
+            if not any(_get(choice, "finish_reason") for chunk in chunks
+                       for choice in (_get(chunk, "choices") or [])[:1]):
+                return LLMResponse(content="Model connection closed before finish_reason",
+                                   finish_reason="error", error_kind="connection")
             return self._parse_chunks(chunks)
-        except asyncio.TimeoutError:
-            return LLMResponse(
-                content=(
-                    f"Error calling LLM: stream stalled for more than "
-                    f"{idle_timeout_s} seconds"
-                ),
-                finish_reason="error",
-                error_kind="timeout",
-            )
         except Exception as e:
             return self._handle_error(e)
 
