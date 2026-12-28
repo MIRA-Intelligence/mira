@@ -60,6 +60,37 @@ def _is_additional_custom_id(name: str) -> bool:
     return bool(CUSTOM_PROVIDER_ID_PATTERN.match(name))
 
 
+def provider_test_config(config: Config, name: str, body: dict[str, Any]) -> tuple[Config, str]:
+    """Resolve a single editor request without modifying a live or shared provider."""
+    spec = find_by_name(name)
+    if spec:
+        name = spec.name
+    elif not _is_additional_custom_id(name):
+        raise ValueError(f"unknown provider: {name}")
+
+    team_layer.check_provider_change(config, name, body)
+    draft = config.model_copy(deep=True)
+    provider = draft.providers.entry(name)
+    if provider is None:
+        if not _is_additional_custom_id(name) or "api_base" not in body:
+            raise ValueError(f"unknown provider: {name}")
+        # A new custom connection must never inherit the default custom provider's key.
+        provider = ProviderConfig()
+        draft.providers.custom_providers[name] = provider
+
+    api_key = body.get("api_key")
+    if api_key is not None and not isinstance(api_key, str):
+        raise ValueError("api_key must be a string")
+    if api_key and api_key.strip():
+        provider.api_key = api_key.strip()
+    if "api_base" in body:
+        api_base = body["api_base"]
+        if api_base is not None and not isinstance(api_base, str):
+            raise ValueError("api_base must be a string or null")
+        provider.api_base = (api_base or "").strip() or None
+    return draft, name
+
+
 def _clean_provider_display_name(value: Any, provider_name: str) -> str | None:
     if value is None:
         return None

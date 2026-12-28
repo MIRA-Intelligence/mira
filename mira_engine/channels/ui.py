@@ -58,6 +58,7 @@ from mira_engine.utils.slide_decks import deck_response, is_deck_file
 from mira_engine.config.ui_runtime import (
     apply_ui_runtime_update,
     build_ui_runtime_payload,
+    provider_test_config,
     save_ui_runtime_update,
 )
 from mira_engine.modules import module_system_instructions
@@ -4160,19 +4161,14 @@ class UiChannel(BaseChannel):
             return web.json_response({"error": "request body must be an object"}, status=400)
 
         config_path = config_loader.get_config_path().expanduser().resolve()
-        runtime_config = config_loader.load_config(config_path)
-        provider_name = _resolve_ui_provider_name(runtime_config, raw_provider_name)
-        provider_cfg = runtime_config.providers.entry(provider_name) if provider_name else None
-        if provider_name is None or provider_cfg is None:
-            return web.json_response({"error": f"unknown provider: {raw_provider_name}"}, status=400)
-
-        # Apply transient overrides to the in-memory config only (never persisted).
-        api_key = body.get("api_key")
-        if isinstance(api_key, str) and api_key.strip():
-            provider_cfg.api_key = api_key.strip()
-        if "api_base" in body:
-            api_base = body["api_base"]
-            provider_cfg.api_base = None if api_base in (None, "") else str(api_base).strip()
+        try:
+            runtime_config, provider_name = provider_test_config(
+                config_loader.load_config(config_path), raw_provider_name, body,
+            )
+        except PolicyLockedError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
 
         try:
             cache = await fetch_provider_models(runtime_config, provider_name)
@@ -4181,13 +4177,10 @@ class UiChannel(BaseChannel):
         except Exception as exc:  # noqa: BLE001 - report failure to the UI
             return web.json_response({"ok": False, "message": f"connection failed: {exc}"})
 
-        return web.json_response(
-            {
-                "ok": True,
-                "message": "Connection succeeded",
-                "model_count": len(cache.models),
-            }
-        )
+        result = {"ok": True, "message": "Connection succeeded", "model_count": len(cache.models)}
+        if body.get("include_models") is True:
+            result["catalogue"] = {**self._provider_models_response(cache), "cached": False}
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def _handle_quick_ask(self, request: web.Request) -> web.StreamResponse:
         """Ephemeral side-question chat that never touches session history, memory, or tools."""

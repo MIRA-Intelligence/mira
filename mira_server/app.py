@@ -548,31 +548,26 @@ class MiraServer:
         return web.json_response(_models_payload(cache, cached=False))
 
     async def _team_provider_test(self, request: web.Request, name: str) -> web.Response:
+        from mira_engine.config.ui_runtime import provider_test_config
         from mira_engine.providers.model_fetch import ModelFetchError, fetch_provider_models
 
-        config = self.team.engine_config()
-        resolved = self._resolve_team_provider_name(config, name)
-        if resolved is None:
-            return web.json_response({"error": f"unknown provider: {name}"}, status=400)
         body = await self._config_body(request)
-        body = body if isinstance(body, dict) else {}
-        provider_cfg = config.providers.entry(resolved)
-        if provider_cfg is None:
-            return web.json_response({"error": f"unknown provider: {name}"}, status=400)
-        # Transient credentials for this test only, never saved.
-        api_key = body.get("api_key")
-        if isinstance(api_key, str) and api_key.strip():
-            provider_cfg.api_key = api_key.strip()
-        if "api_base" in body:
-            api_base = body["api_base"]
-            provider_cfg.api_base = None if api_base in (None, "") else str(api_base).strip()
+        if not isinstance(body, dict):
+            return web.json_response({"error": "request body must be an object"}, status=400)
+        try:
+            config, resolved = provider_test_config(self.team.engine_config(), name, body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         try:
             cache = await fetch_provider_models(config, resolved)
         except ModelFetchError as exc:
             return web.json_response({"ok": False, "message": str(exc)})
         except Exception as exc:  # noqa: BLE001 - report failure to the app
             return web.json_response({"ok": False, "message": f"connection failed: {exc}"})
-        return web.json_response({"ok": True, "message": "Connection succeeded", "model_count": len(cache.models)})
+        result = {"ok": True, "message": "Connection succeeded", "model_count": len(cache.models)}
+        if body.get("include_models") is True:
+            result["catalogue"] = _models_payload(cache, cached=False)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def push_team_layer(self, name: str, handle: EngineHandle) -> None:
         """Give one engine the current team layer (on start, attach and every change)."""
