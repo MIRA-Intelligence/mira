@@ -3517,6 +3517,54 @@ async def test_handle_provider_test_reports_success(
     assert captured["api_key"] == "sk-transient"
 
 
+@pytest.mark.parametrize(("name", "fields", "expected_key", "expected_base"), [
+    ("custom", {"api_key": " draft-key ", "api_base": " https://draft.example/v1 "}, "draft-key", "https://draft.example/v1"),
+    ("custom", {"api_key": "  "}, "saved-key", "https://saved.example/v1"),
+    ("custom_new", {"api_base": "https://draft.example/v1"}, "", "https://draft.example/v1"),
+    ("deepseek", {"api_key": "typed-key", "api_base": None}, "typed-key", "https://api.deepseek.com/v1"),
+])
+async def test_provider_test_can_preview_models_without_changing_config_or_cache(
+    ui_channel, tmp_path, monkeypatch, name, fields, expected_key, expected_base,
+):
+    from mira_engine.providers import model_fetch
+
+    config = Config()
+    config.providers.custom.api_key = "saved-key"
+    config.providers.custom.api_base = "https://saved.example/v1"
+    config.providers.deepseek.api_base = "https://other.example/v1"
+    original = config.model_dump()
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(ui_channel_mod.config_loader, "get_config_path", lambda: config_path)
+    monkeypatch.setattr(ui_channel_mod.config_loader, "load_config", lambda path: config)
+    existing = model_fetch.model_cache_path(name, config_path)
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("old-cache", encoding="utf-8")
+    upstream = AsyncMock(return_value={"data": [{"id": "demo-model"}]})
+    monkeypatch.setattr(model_fetch, "_get_json", upstream)
+
+    req = MagicMock(spec=web.Request)
+    req.match_info = {"name": name}
+    req.json = AsyncMock(return_value={**fields, "include_models": True})
+    resp = await ui_channel._handle_provider_test(req)
+    assert resp.status == 200 and resp.headers["Cache-Control"] == "no-store"
+    body = json.loads(resp.text)
+    assert body["ok"] and body["model_count"] == 1
+    catalogue = body["catalogue"]
+    assert catalogue["provider"] == name and catalogue["cached"] is False
+    assert catalogue["models"] == [catalogue["model_details"][0]["config_model"]]
+    assert catalogue["model_details"][0]["id"] == "demo-model"
+    upstream.assert_awaited_once()
+    assert upstream.await_args.args[0] == expected_base + "/models"
+    assert upstream.await_args.kwargs["headers"].get("Authorization") == (
+        f"Bearer {expected_key}" if expected_key else None
+    )
+    assert not any(key in resp.text for key in ("draft-key", "saved-key", "typed-key"))
+    assert existing.read_text(encoding="utf-8") == "old-cache"
+    assert config_path.read_text(encoding="utf-8") == "{}"
+    assert config.model_dump() == original
+
+
 async def test_handle_provider_test_reports_failure(
     ui_channel: UiChannel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

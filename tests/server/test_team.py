@@ -247,6 +247,29 @@ async def test_providers_administrators_turn_off_stay_the_users(harness: Harness
     assert harness.server.team.upstream("openrouter") is None
 
 
+async def test_admin_can_preview_an_unsaved_provider_without_publishing_it(harness: Harness, provider: FakeProvider):
+    from mira_engine.providers.model_fetch import model_cache_path
+
+    base = await provider.start()
+    admin = await harness.login("bob")
+    await _set_team_provider(harness, admin, base)
+    before = harness.server.team.path.read_bytes()
+    for name in ("custom", "custom_new"):
+        resp = await harness.client.post(
+            f"/api/providers/{name}/test",
+            json={"api_base": base, "api_key": "temporary", "include_models": True},
+            headers=harness.bearer(admin),
+        )
+        data = await resp.json()
+        assert resp.status == 200 and data["ok"] and data["model_count"] == 2
+        assert data["catalogue"]["models"] == ["team-model-a", "team-model-b"]
+        assert provider.requests[-1]["headers"]["Authorization"] == "Bearer temporary"
+        assert not model_cache_path(name, harness.server.team.path).exists()
+    assert harness.server.team.path.read_bytes() == before
+    assert "custom_new" not in harness.server.team.engine_config().providers.custom_providers
+    assert harness.server.team.engine_config().providers.custom.api_key == TEAM_KEY
+
+
 async def test_admin_tests_and_lists_models_with_the_team_key(harness: Harness, provider: FakeProvider) -> None:
     base = await provider.start()
     admin = await harness.login("bob")
