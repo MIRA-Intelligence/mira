@@ -332,9 +332,8 @@ jobs:
                       proc.wait(timeout=10)
           PY
 
-      - name: Smoke test Windows desktop session
-        if: runner.os == 'Windows'
-        run: python scripts/smoke_desktop_session.py dist/mira-engine/mira-engine.exe
+      - name: Smoke test desktop startup with and without LiteLLM
+        run: python scripts/smoke_desktop_session.py ${{ runner.os == 'Windows' && 'dist/mira-engine/mira-engine.exe' || 'dist/mira-engine' }}
 
       # Keep the standalone executable. The desktop app needs a relocatable
       # directory so service commands never unpack the runtime on startup.
@@ -361,6 +360,7 @@ jobs:
           MIRA_FROZEN_ENGINE: build/mac-dist/mira-engine/mira-engine
         run: |
           python scripts/smoke_frozen_tls.py
+          python scripts/smoke_desktop_session.py "$MIRA_FROZEN_ENGINE"
           # Typer can still split option names with ANSI styling under GITHUB_ACTIONS.
           help_text=$(TERM=dumb NO_COLOR=1 COLUMNS=120 "$MIRA_FROZEN_ENGINE" install-service --help)
           grep -F -- '--checked-update' <<< "$help_text"

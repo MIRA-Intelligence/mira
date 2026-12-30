@@ -1,11 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata, get_package_paths
 
 
 # Optional: a pre-fetched ``uv`` binary placed under ``bundled/`` (see
@@ -18,6 +19,15 @@ _extra_binaries = [(str(_BUNDLED_UV), ".")] if _BUNDLED_UV.exists() else []
 # uv runs this file with its own Python, outside the frozen archive.
 _totalseg_dir = "mira_engine/mcp_hub/_totalseg_windows"
 _totalseg_data = [(f"{_totalseg_dir}/sitecustomize.py", _totalseg_dir)] if sys.platform == "win32" else []
+
+# LiteLLM's native extension imports host callbacks (including model_cost) by
+# name. Scan the wheel without importing LiteLLM. Older wheels have no host/.
+_site, _litellm = get_package_paths("litellm")
+_litellm_hosts = [
+    ".".join(path.relative_to(_site).with_suffix("").parts)
+    for path in sorted((Path(_litellm) / "rust_bridge" / "host").rglob("*.py"))
+    if path.name != "__init__.py"
+]
 
 
 # A frozen Engine ships the public text, without the documentation website.
@@ -47,7 +57,7 @@ a = Analysis(
     ),
     # The certifi hook collects cacert.pem for machines without the
     # OpenSSL trust paths compiled into the build runner's Python.
-    hiddenimports=['mira_engine.channels.ui', 'tiktoken_ext.openai_public', 'certifi'],
+    hiddenimports=['mira_engine.channels.ui', 'tiktoken_ext.openai_public', 'certifi', *_litellm_hosts],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -93,6 +103,16 @@ if sys.platform == "win32" or mac_bundle:
         upx_exclude=[],
         name="mira-engine",
     )
+    if sys.platform == "win32":
+        # Some Windows wheels ship tiktoken's text tables with CRLF. Its
+        # integrity check expects LF and otherwise deletes the cache and
+        # retries the download. Only normalize the copies in the bundle.
+        _tokenizers = Path(DISTPATH) / "mira-engine/_internal/litellm/litellm_core_utils/tokenizers"
+        for table in _tokenizers.glob("*"):
+            if table.is_file() and re.fullmatch(r"[0-9a-f]{40}", table.name):
+                data = table.read_bytes()
+                if b"\r\n" in data:
+                    table.write_bytes(data.replace(b"\r\n", b"\n"))
 else:
     exe = EXE(
         pyz,
