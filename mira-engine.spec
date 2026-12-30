@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -102,6 +103,16 @@ if sys.platform == "win32" or mac_bundle:
         upx_exclude=[],
         name="mira-engine",
     )
+    if sys.platform == "win32":
+        # Some Windows wheels ship tiktoken's text tables with CRLF. Its
+        # integrity check expects LF and otherwise deletes the cache and
+        # retries the download. Only normalize the copies in the bundle.
+        _tokenizers = Path(DISTPATH) / "mira-engine/_internal/litellm/litellm_core_utils/tokenizers"
+        for table in _tokenizers.glob("*"):
+            if table.is_file() and re.fullmatch(r"[0-9a-f]{40}", table.name):
+                data = table.read_bytes()
+                if b"\r\n" in data:
+                    table.write_bytes(data.replace(b"\r\n", b"\n"))
 else:
     exe = EXE(
         pyz,

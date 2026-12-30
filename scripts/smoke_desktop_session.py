@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import shutil
 import socket
 import subprocess
 import sys
@@ -11,6 +12,21 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
+from unittest.mock import patch
+
+
+def check_offline_tokenizers(internal: Path) -> None:
+    import tiktoken
+
+    # tiktoken deletes bad cache entries before downloading. Probe a copy so
+    # a failed check cannot modify the artifact or use the runner's cache.
+    with tempfile.TemporaryDirectory() as tmp:
+        shutil.copytree(internal / "litellm/litellm_core_utils/tokenizers", tmp, dirs_exist_ok=True)
+        with patch.dict(os.environ, TIKTOKEN_CACHE_DIR=tmp), patch(
+            "tiktoken.load.read_file", side_effect=AssertionError("Bundled tokenizer requires a download")
+        ):
+            for name in ("cl100k_base", "o200k_base", "p50k_base"):
+                tiktoken.get_encoding(name)
 
 
 def check_session(*, with_openai: bool):
@@ -80,3 +96,7 @@ def check_session(*, with_openai: bool):
 if __name__ == "__main__":
     check_session(with_openai=False)
     check_session(with_openai=True)
+    if len(sys.argv) == 2:
+        internal = Path(sys.argv[1]).resolve().parent / "_internal"
+        if internal.is_dir():
+            check_offline_tokenizers(internal)
